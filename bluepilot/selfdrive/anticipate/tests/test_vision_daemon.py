@@ -12,6 +12,8 @@ from unittest import mock
 import numpy as np
 
 from bluepilot.selfdrive.anticipate.model_tools import (
+  COMMA4_FAST_STAGE1_INPUT_HW,
+  COMMA4_STAGE1_INPUT_HW,
   DEFAULT_STAGE1_INPUT_HW,
   STAGE1_MUTCD_CLASSES,
   ModelManifest,
@@ -162,12 +164,12 @@ class TestStage1Detector(unittest.TestCase):
   def test_yolo_decode_nms_and_phase_gating(self) -> None:
     cropper = HorizonCropper()
     meta = cropper.compute_meta()
-    # 0=stop_sign, 1=traffic_light, 2=vehicle_rear, 3=speed_limit_sign
+    # 0=stop_sign, 1=traffic_light, 2=vehicle_rear, 3=speed_limit_sign (in 384x192 input coords)
     raw_out = self._build_yolo11_tensor([
-      (320.0, 192.0, 24.0, 24.0, 0, 0.91),  # stop_sign high conf
-      (322.0, 193.0, 24.0, 24.0, 0, 0.72),  # duplicate overlapping stop_sign -> suppressed by NMS
-      (280.0, 110.0, 14.0, 30.0, 1, 0.88),  # traffic_light
-      (420.0, 210.0, 18.0, 22.0, 3, 0.85),  # speed_limit_sign
+      (192.0, 96.0, 18.0, 18.0, 0, 0.91),   # stop_sign high conf
+      (193.0, 97.0, 18.0, 18.0, 0, 0.72),   # duplicate overlapping stop_sign -> suppressed by NMS
+      (150.0, 56.0, 10.0, 22.0, 1, 0.88),   # traffic_light
+      (260.0, 110.0, 14.0, 18.0, 3, 0.85),  # speed_limit_sign
     ])
 
     det_p1 = Stage1Detector(Stage1Config(phase=1))
@@ -197,12 +199,12 @@ class TestStage1Detector(unittest.TestCase):
     # Pretrained YOLO11n COCO 80-class output: [1, 4 + 80, N] = [1, 84, 8]
     tensor = np.zeros((1, 84, 8), dtype=np.float32)
     entries = [
-      (320.0, 192.0, 20.0, 20.0, 11, 0.91),  # COCO 11 -> stop_sign
-      (250.0, 110.0, 14.0, 28.0, 9, 0.88),   # COCO 9  -> traffic_light
-      (400.0, 210.0, 56.0, 44.0, 2, 0.84),   # COCO 2  -> vehicle_rear (car)
-      (402.0, 211.0, 56.0, 44.0, 7, 0.72),   # COCO 7  -> vehicle_rear (truck overlapping car -> NMS suppressed)
-      (160.0, 220.0, 16.0, 42.0, 0, 0.81),   # COCO 0  -> pedestrian
-      (500.0, 200.0, 30.0, 30.0, 58, 0.95),  # COCO 58 -> potted plant (unmapped -> ignored)
+      (192.0, 96.0, 16.0, 16.0, 11, 0.91),  # COCO 11 -> stop_sign
+      (150.0, 56.0, 10.0, 20.0, 9, 0.88),   # COCO 9  -> traffic_light
+      (240.0, 110.0, 36.0, 28.0, 2, 0.84),  # COCO 2  -> vehicle_rear (car)
+      (241.0, 111.0, 36.0, 28.0, 7, 0.72),  # COCO 7  -> vehicle_rear (truck overlapping car -> NMS suppressed)
+      (96.0, 118.0, 12.0, 28.0, 0, 0.81),   # COCO 0  -> pedestrian
+      (310.0, 104.0, 20.0, 20.0, 58, 0.95), # COCO 58 -> potted plant (unmapped -> ignored)
     ]
     for idx, (cx, cy, bw, bh, cid, conf) in enumerate(entries):
       tensor[0, 0, idx] = cx
@@ -345,17 +347,17 @@ class TestOpenCvDnnCpuBackend(unittest.TestCase):
   def _build_yolo_stop_and_tl(self) -> np.ndarray:
     num_classes = len(STAGE1_MUTCD_CLASSES)
     tensor = np.zeros((1, 4 + num_classes, 4), dtype=np.float32)
-    # Candidate 0: stop_sign at center of 640x384 model input
-    tensor[0, 0, 0] = 320.0
-    tensor[0, 1, 0] = 192.0
-    tensor[0, 2, 0] = 24.0
-    tensor[0, 3, 0] = 24.0
+    # Candidate 0: stop_sign at center of 384x192 (COMMA4_STAGE1_INPUT_HW) model input
+    tensor[0, 0, 0] = 192.0
+    tensor[0, 1, 0] = 96.0
+    tensor[0, 2, 0] = 18.0
+    tensor[0, 3, 0] = 18.0
     tensor[0, 4 + 0, 0] = 0.92
     # Candidate 1: traffic_light
-    tensor[0, 0, 1] = 260.0
-    tensor[0, 1, 1] = 110.0
-    tensor[0, 2, 1] = 12.0
-    tensor[0, 3, 1] = 28.0
+    tensor[0, 0, 1] = 140.0
+    tensor[0, 1, 1] = 56.0
+    tensor[0, 2, 1] = 10.0
+    tensor[0, 3, 1] = 22.0
     tensor[0, 4 + 1, 1] = 0.87
     return tensor
 
@@ -383,17 +385,17 @@ class TestOpenCvDnnCpuBackend(unittest.TestCase):
         crop, meta = HorizonCropper().crop(frame)
         dets = detector.detect(crop, meta)
 
-        # Verify blobFromImage preprocessing params (size=(W, H), 1/255, RGB swapRB=False)
+        # Verify blobFromImage preprocessing params (size=(W, H)=(384, 192), 1/255, RGB swapRB=False)
         blob_calls = rec["blob_calls"]
         assert isinstance(blob_calls, list) and len(blob_calls) == 1
-        self.assertEqual(blob_calls[0]["size"], (640, 384))
+        self.assertEqual(blob_calls[0]["size"], (384, 192))
         self.assertAlmostEqual(blob_calls[0]["scalefactor"], 1.0 / 255.0, places=6)
         self.assertFalse(blob_calls[0]["swapRB"])
         self.assertFalse(blob_calls[0]["crop"])
 
         inputs = rec["inputs"]
         assert isinstance(inputs, list) and len(inputs) == 1
-        self.assertEqual(inputs[0].shape, (1, 3, 384, 640))
+        self.assertEqual(inputs[0].shape, (1, 3, 192, 384))
         self.assertAlmostEqual(float(np.mean(inputs[0])), 128.0 / 255.0, places=3)
 
         # Verify YOLO detections decoded and remapped back into full-frame coordinates
@@ -739,6 +741,77 @@ class TestComputeWatchdog(unittest.TestCase):
     self.assertIsInstance(applied, bool)
     self.assertIsInstance(detail, str)
 
+  def test_cpu_isolation_partial_online_cores_and_gold_repin(self) -> None:
+    """Verify AGNOS 16 offroad Silver-only cores (0-3) never raise EINVAL and re-pin when Gold cores come online."""
+    with tempfile.TemporaryDirectory() as tmp:
+      online_file = Path(tmp) / "online"
+      # Phase A: Offroad AGNOS 16 has only Silver cores 0-3 online (Gold 4-7 offline!)
+      online_file.write_text("0-3\n", encoding="utf-8")
+      current_mask: set[int] = {0, 1, 2, 3}
+      online_set: set[int] = {0, 1, 2, 3}
+      pin_history: list[set[int]] = []
+
+      def _fake_getaffinity(_pid: int) -> set[int]:
+        return set(current_mask)
+
+      def _fake_setaffinity(_pid: int, cpus: set[int]) -> None:
+        nonlocal current_mask
+        if not cpus.issubset(online_set):
+          raise OSError(22, "Invalid argument")
+        current_mask = set(cpus)
+        pin_history.append(set(cpus))
+
+      wd = ComputeWatchdog(WatchdogConfig(
+        cpu_cores=(4, 5, 6),
+        repin_interval_s=5.0,
+        sysfs_cpu_online_path=str(online_file),
+      ))
+      with (
+        mock.patch("os.sched_getaffinity", side_effect=_fake_getaffinity, create=True),
+        mock.patch("os.sched_setaffinity", side_effect=_fake_setaffinity, create=True),
+        mock.patch("os.nice", return_value=10, create=True),
+      ):
+        applied, detail = wd.apply_cpu_isolation()
+        self.assertTrue(applied)
+        self.assertEqual(wd.pinned_cores, (2, 3))
+        self.assertIn("affinity=[2, 3]", detail)
+        self.assertEqual(pin_history[-1], {2, 3})
+
+        # Phase B: Onroad Gold cores 4-5 come online (6 still offline) -> re-pin intersects cleanly!
+        online_set.update({4, 5})
+        online_file.write_text("0-5\n", encoding="utf-8")
+        promoted = wd.repin_cpu_cores(timestamp_s=10.0)
+        self.assertTrue(promoted)
+        self.assertEqual(wd.pinned_cores, (4, 5))
+        self.assertEqual(pin_history[-1], {4, 5})
+
+        # Phase C: Full Gold cluster 4-7 online -> watchdog.update() auto-promotes after repin_interval_s
+        online_set.update({6, 7})
+        online_file.write_text("0-7\n", encoding="utf-8")
+        wd.update(health=HealthSnapshot(cpu_temp_c=60.0), timestamp_s=16.0)
+        self.assertEqual(wd.pinned_cores, (4, 5, 6))
+        self.assertEqual(pin_history[-1], {4, 5, 6})
+
+      # Hotplug race: sched_setaffinity throws EINVAL on chosen cores -> falls back without crashing
+      wd_race = ComputeWatchdog(WatchdogConfig(cpu_cores=(4, 5), sysfs_cpu_online_path=str(online_file)))
+      race_calls: list[set[int]] = []
+
+      def _racy_setaffinity(_pid: int, cpus: set[int]) -> None:
+        race_calls.append(set(cpus))
+        if 4 in cpus or 5 in cpus:
+          raise OSError(22, "Invalid argument")
+
+      with (
+        mock.patch("os.sched_getaffinity", return_value={0, 1, 2, 3, 4, 5}, create=True),
+        mock.patch("os.sched_setaffinity", side_effect=_racy_setaffinity, create=True),
+        mock.patch("os.nice", return_value=10, create=True),
+      ):
+        applied_race, detail_race = wd_race.apply_cpu_isolation()
+        self.assertTrue(applied_race)
+        self.assertEqual(wd_race.pinned_cores, (2, 3))
+        self.assertIn("affinity_fallback=[2, 3]", detail_race)
+        self.assertEqual(len(race_calls), 2)
+
 
 class TestSignVisionPipelineAndRunner(unittest.TestCase):
   def test_pipeline_skips_inference_when_watchdog_disabled(self) -> None:
@@ -820,11 +893,14 @@ class TestModelToolsManifest(unittest.TestCase):
       self.assertFalse(bad_res.results[0].sha256_ok)
 
   def test_manifest_template_and_calibration_tensors(self) -> None:
+    self.assertEqual(COMMA4_STAGE1_INPUT_HW, (192, 384))
+    self.assertEqual(COMMA4_FAST_STAGE1_INPUT_HW, (160, 320))
+    self.assertEqual(DEFAULT_STAGE1_INPUT_HW, (192, 384))
     tpl = default_maverick_manifest_template()
     self.assertEqual(len(tpl.artifacts), 3)
     samples = list(iter_calibration_tensors("images", DEFAULT_STAGE1_INPUT_HW, max_samples=3))
     self.assertEqual(len(samples), 3)
-    self.assertEqual(samples[0]["images"].shape, (1, 3, 384, 640))
+    self.assertEqual(samples[0]["images"].shape, (1, 3, 192, 384))
     dummy_rgb = np.full((120, 200, 3), 127, dtype=np.uint8)
     nchw = preprocess_image_nchw(dummy_rgb, (64, 64))
     self.assertEqual(nchw.shape, (1, 3, 64, 64))

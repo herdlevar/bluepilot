@@ -29,7 +29,8 @@ from typing import Any
 import numpy as np
 
 from .model_tools import (
-  DEFAULT_STAGE1_INPUT_HW,
+  COMMA4_FAST_STAGE1_INPUT_HW as COMMA4_FAST_STAGE1_INPUT_HW,
+  COMMA4_STAGE1_INPUT_HW as COMMA4_STAGE1_INPUT_HW,
   DEFAULT_STAGE2_SL_INPUT_HW,
   DEFAULT_STAGE2_TL_INPUT_HW,
   STAGE1_MUTCD_CLASSES,
@@ -362,7 +363,7 @@ def nms_boxes(
 @dataclass
 class Stage1Config:
   model_path: str | Path | None = None
-  input_hw: tuple[int, int] = DEFAULT_STAGE1_INPUT_HW
+  input_hw: tuple[int, int] = COMMA4_STAGE1_INPUT_HW
   classes: tuple[str, ...] = STAGE1_MUTCD_CLASSES
   phase: int = 2
   active_classes: frozenset[str] | None = None
@@ -1353,6 +1354,8 @@ class HealthSnapshot:
 class WatchdogConfig:
   cpu_cores: tuple[int, ...] = (4, 5)
   nice_increment: int = 10
+  repin_interval_s: float = 5.0
+  sysfs_cpu_online_path: str = "/sys/devices/system/cpu/online"
   full_hz: float = 10.0
   throttled_hz: float = 4.0
   temp_warn_c: float = 78.0
@@ -1373,6 +1376,31 @@ class WatchdogConfig:
   disable_recovery_hold_s: float = 10.0
 
 
+def _parse_linux_cpu_list(spec: str) -> set[int]:
+  """Parse a Linux sysfs CPU range list such as `'0-3'`, `'0-7'`, or `'0-3,5,7'`."""
+  cpus: set[int] = set()
+  for token in spec.strip().split(","):
+    part = token.strip()
+    if not part:
+      continue
+    if "-" in part:
+      bounds = part.split("-", 1)
+      try:
+        lo, hi = int(bounds[0]), int(bounds[1])
+      except ValueError:
+        continue
+      if 0 <= lo <= hi <= 1024:
+        cpus.update(range(lo, hi + 1))
+    else:
+      try:
+        val = int(part)
+      except ValueError:
+        continue
+      if 0 <= val <= 1024:
+        cpus.add(val)
+  return cpus
+
+
 class ComputeWatchdog:
   """CPU isolation + thermal, `modeld`, and latency throttle watchdog (`FULL_10HZ -> THROTTLED_4HZ -> DISABLED`)."""
 
@@ -1387,6 +1415,10 @@ class ComputeWatchdog:
     self._last_health: HealthSnapshot = HealthSnapshot()
     self.isolation_applied: bool = False
     self.isolation_detail: str = "not_applied"
+    self.pinned_cores: tuple[int, ...] = ()
+    self._preferred_cores_pinned: bool = False
+    self._isolation_requested: bool = False
+    self._last_repin_check_ts: float = -1e9
 
   @property
   def mode(self) -> WatchdogMode:
@@ -1400,8 +1432,95 @@ class ComputeWatchdog:
       return self.config.throttled_hz
     return 0.0
 
+  def _read_sysfs_online_cpus(self) -> set[int]:
+    try:
+      p = Path(self.config.sysfs_cpu_online_path)
+      if p.is_file():
+        return _parse_linux_cpu_list(p.read_text(encoding="utf-8"))
+    except OSError:
+      pass
+    return set()
+
+  def _select_available_cores(self, *, allow_sysfs_expansion: bool = False) -> list[int]:
+    """Select preferred Kryo 385 cores intersected with actually online CPUs (never raising EINVAL)."""
+    allowed = set(os.sched_getaffinity(0)) if hasattr(os, "sched_getaffinity") else set()
+    sysfs_online = self._read_sysfs_online_cpus()
+
+    if allow_sysfs_expansion and sysfs_online:
+      # When Gold cores 4-7 hotplug online onroad, `sched_getaffinity(0)` still reflects our
+      # earlier Silver-core mask; check sysfs online CPUs so we can promote back onto Gold cores.
+      available = sysfs_online
+    elif allowed and sysfs_online:
+      available = (allowed & sysfs_online) or allowed
+    else:
+      available = allowed or sysfs_online
+
+    if not available:
+      return []
+
+    requested = set(self.config.cpu_cores)
+    chosen = sorted(available & requested)
+    if not chosen:
+      # Avoid core 7 (reserved for modeld SCHED_FIFO on SDM845) when other online cores exist
+      non_modeld = sorted(c for c in available if c != 7)
+      pool = non_modeld if non_modeld else sorted(available)
+      chosen = pool[-min(2, len(pool)):]
+    return chosen
+
+  def _try_pin_cores(self, chosen: list[int], fallback_pool: set[int]) -> tuple[bool, tuple[int, ...], str]:
+    """Apply `os.sched_setaffinity` safely, falling back gracefully on hotplug race `OSError`."""
+    if not chosen or not hasattr(os, "sched_setaffinity"):
+      return False, (), "affinity=unsupported_os"
+
+    try:
+      os.sched_setaffinity(0, set(chosen))
+      return True, tuple(chosen), f"affinity={chosen}"
+    except OSError as exc:
+      # Hotplug race: a core may have just gone offline; retry with remaining online cores
+      remaining = sorted(c for c in fallback_pool if c not in chosen and c != 7)
+      if remaining:
+        retry = remaining[-min(2, len(remaining)):]
+        try:
+          os.sched_setaffinity(0, set(retry))
+          return True, tuple(retry), f"affinity_fallback={retry}"
+        except OSError as retry_exc:
+          return False, (), f"affinity_err={retry_exc}"
+      return False, (), f"affinity_err={exc}"
+
+  def repin_cpu_cores(self, timestamp_s: float | None = None) -> bool:
+    """Re-attempt pinning to preferred Gold cores (e.g. when AGNOS brings cores 4-7 online onroad)."""
+    now_s = timestamp_s if timestamp_s is not None else time.monotonic()
+    self._last_repin_check_ts = now_s
+    if not hasattr(os, "sched_setaffinity") or not hasattr(os, "sched_getaffinity"):
+      return False
+
+    try:
+      chosen = self._select_available_cores(allow_sysfs_expansion=True)
+    except OSError:
+      return False
+    if not chosen or tuple(chosen) == self.pinned_cores:
+      return False
+
+    requested = set(self.config.cpu_cores)
+    # Only promote if the new selection improves overlap with preferred Gold cores
+    cur_overlap = len(set(self.pinned_cores) & requested)
+    new_overlap = len(set(chosen) & requested)
+    if self.pinned_cores and new_overlap <= cur_overlap:
+      return False
+
+    sysfs_online = self._read_sysfs_online_cpus()
+    fallback_pool = sysfs_online or set(os.sched_getaffinity(0))
+    ok, pinned_tuple, detail = self._try_pin_cores(chosen, fallback_pool)
+    if ok:
+      self.pinned_cores = pinned_tuple
+      self._preferred_cores_pinned = bool(requested) and requested.issubset(set(pinned_tuple))
+      self.isolation_applied = True
+      self.isolation_detail = detail
+    return ok
+
   def apply_cpu_isolation(self) -> tuple[bool, str]:
-    """Pin process to non-modeld Kryo 385 CPU cores and lower scheduling priority (`os.nice(10)`)."""
+    """Pin process to online non-modeld Kryo 385 CPU cores and lower priority (`os.nice(10)`)."""
+    self._isolation_requested = True
     notes: list[str] = []
     pinned = False
     niced = False
@@ -1409,17 +1528,15 @@ class ComputeWatchdog:
     if hasattr(os, "sched_setaffinity") and hasattr(os, "sched_getaffinity"):
       try:
         allowed = set(os.sched_getaffinity(0))
-        requested = set(self.config.cpu_cores)
-        chosen = sorted(allowed & requested)
-        if not chosen and allowed:
-          # Avoid highest core (modeld uses core 7 on SDM845) if multiple cores exist
-          sorted_allowed = sorted(allowed)
-          chosen = sorted_allowed[:-1] if len(sorted_allowed) > 1 else sorted_allowed
-          chosen = chosen[-min(2, len(chosen)):]
-        if chosen:
-          os.sched_setaffinity(0, set(chosen))
-          pinned = True
-          notes.append(f"affinity={chosen}")
+        sysfs_online = self._read_sysfs_online_cpus()
+        fallback_pool = (allowed & sysfs_online) if (allowed and sysfs_online) else (allowed or sysfs_online)
+        chosen = self._select_available_cores(allow_sysfs_expansion=False)
+        pinned, pinned_tuple, pin_note = self._try_pin_cores(chosen, fallback_pool)
+        notes.append(pin_note)
+        if pinned:
+          self.pinned_cores = pinned_tuple
+          requested = set(self.config.cpu_cores)
+          self._preferred_cores_pinned = bool(requested) and requested.issubset(set(pinned_tuple))
       except OSError as exc:
         notes.append(f"affinity_err={exc}")
     else:
@@ -1470,6 +1587,12 @@ class ComputeWatchdog:
     now_s = timestamp_s if timestamp_s is not None else (
       health.timestamp_s if (health is not None and health.timestamp_s > 0.0) else time.monotonic()
     )
+    if (
+      self._isolation_requested
+      and not self._preferred_cores_pinned
+      and (now_s - self._last_repin_check_ts) >= self.config.repin_interval_s
+    ):
+      self.repin_cpu_cores(now_s)
     if health is not None:
       self._last_health = health
     if infer_ms is not None:

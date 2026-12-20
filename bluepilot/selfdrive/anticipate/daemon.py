@@ -17,6 +17,7 @@ from collections.abc import Mapping, Sequence
 import json
 import logging
 import math
+from pathlib import Path
 import time
 from typing import Any
 
@@ -46,12 +47,16 @@ try:
   from bluepilot.selfdrive.anticipate.vision_daemon import (
     HealthSnapshot,
     SignVisionPipeline,
+    Stage1Config,
+    Stage1Detector,
     VisionIpcRunner,
     render_annotated_frame,
   )
 except Exception:  # pragma: no cover - optional when numpy/vision deps absent
   HealthSnapshot = None  # type: ignore[assignment,misc]
   SignVisionPipeline = None  # type: ignore[assignment,misc]
+  Stage1Config = None  # type: ignore[assignment,misc]
+  Stage1Detector = None  # type: ignore[assignment,misc]
   VisionIpcRunner = None  # type: ignore[assignment,misc]
   render_annotated_frame = None  # type: ignore[assignment]
 
@@ -61,6 +66,10 @@ ANTICIPATE_HZ = 10.0
 ANTICIPATE_DT_S = 1.0 / ANTICIPATE_HZ
 PARAM_REFRESH_INTERVAL_S = 1.0
 DEFAULT_OSM_INDEX_PATH = "/data/media/0/osm/maverick_stops.sqlite"
+DEFAULT_STAGE1_MODEL_CANDIDATES: tuple[tuple[str, tuple[int, int]], ...] = (
+  ("/data/media/0/models/yolo11n_192x384_fp32.onnx", (192, 384)),
+  ("/data/media/0/models/yolo11n_384x640_fp32.onnx", (384, 640)),
+)
 V_CRUISE_UNSET_KPH = 250.0
 KPH_TO_MPS = 1.0 / 3.6
 
@@ -594,6 +603,30 @@ def populate_anticipate_state_msg(msg_struct: Any, decision: AnticipateDecision)
   return msg_struct
 
 
+def discover_stage1_config(
+  candidates: Sequence[tuple[str | Path, tuple[int, int]]] = DEFAULT_STAGE1_MODEL_CANDIDATES,
+  *,
+  phase: int = 1,
+  conf_threshold: float = 0.30,
+  preferred_backend: str = "auto",
+) -> Any:
+  """Auto-discover an on-device Stage-1 ONNX model, preferring fast SD845 192x384 first."""
+  if Stage1Config is None:
+    return None
+  for raw_path, input_hw in candidates:
+    path = Path(raw_path)
+    if path.is_file():
+      logger.info("Auto-discovered Stage-1 ONNX model: %s (input_hw=%s)", path, input_hw)
+      return Stage1Config(
+        model_path=str(path),
+        input_hw=(int(input_hw[0]), int(input_hw[1])),
+        phase=int(phase),
+        conf_threshold=float(conf_threshold),
+        preferred_backend=preferred_backend,
+      )
+  return Stage1Config(model_path=None)
+
+
 class AnticipateDaemon:
   """Main 10 Hz coordinator wiring OSM map anchor, CPU vision, planner, cereal, and optional HUD."""
 
@@ -646,7 +679,9 @@ class AnticipateDaemon:
     if vision_pipeline is not None:
       self.vision_pipeline = vision_pipeline
     elif SignVisionPipeline is not None:
-      self.vision_pipeline = SignVisionPipeline(apply_isolation=apply_cpu_isolation)
+      stage1_cfg = discover_stage1_config()
+      stage1 = Stage1Detector(config=stage1_cfg) if (Stage1Detector is not None and stage1_cfg is not None) else None
+      self.vision_pipeline = SignVisionPipeline(stage1=stage1, apply_isolation=apply_cpu_isolation)
     else:
       self.vision_pipeline = None
 

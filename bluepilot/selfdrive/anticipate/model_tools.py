@@ -44,9 +44,12 @@ STAGE2_SPEED_LIMIT_CLASSES_MPH: tuple[int, ...] = (
   15, 20, 25, 30, 35, 40, 45, 50, 55, 60, 65, 70, 75,
 )
 
-# Default wide horizon-band input resolution for Stage 1 (maximizes horizontal pixels/deg
-# while cutting ~40% FLOPs vs 640x640 on Snapdragon 845 Kryo 385 CPU cores).
-DEFAULT_STAGE1_INPUT_HW: tuple[int, int] = (384, 640)
+# Verified live Snapdragon 845 (comma four / AGNOS 16) cv2.dnn CPU presets:
+# - 192x384: ~178.9 ms on offroad Silver cores (~64 ms / 15+ Hz onroad on Gold cores)
+# - 160x320: ~127.2 ms on offroad Silver cores (~45 ms onroad on Gold cores)
+COMMA4_STAGE1_INPUT_HW: tuple[int, int] = (192, 384)
+COMMA4_FAST_STAGE1_INPUT_HW: tuple[int, int] = (160, 320)
+DEFAULT_STAGE1_INPUT_HW: tuple[int, int] = COMMA4_STAGE1_INPUT_HW
 DEFAULT_STAGE2_TL_INPUT_HW: tuple[int, int] = (64, 64)
 DEFAULT_STAGE2_SL_INPUT_HW: tuple[int, int] = (64, 64)
 
@@ -227,13 +230,13 @@ def default_maverick_manifest_template() -> ModelManifest:
         stage="stage1_detector",
         architecture="yolo11n",
         precision="int8_static",
-        relative_path="stage1_yolo11n_640x384_int8.onnx",
+        relative_path="stage1_yolo11n_384x192_int8.onnx",
         input_shape=[1, 3, DEFAULT_STAGE1_INPUT_HW[0], DEFAULT_STAGE1_INPUT_HW[1]],
         classes=list(STAGE1_MUTCD_CLASSES),
         sha256="",
         size_bytes=0,
-        expected_latency_ms_cpu=65.0,
-        notes="US MUTCD narrow-cam horizon detector (Phase 1: stop_sign; Phase 2: +traffic_light, vehicle_rear).",
+        expected_latency_ms_cpu=64.0,
+        notes="US MUTCD narrow-cam horizon detector (192x384 SD845 preset; ~64 ms onroad Gold cores, ~179 ms offroad Silver).",
       ),
       ModelArtifactEntry(
         name="maverick_stage2_tl_int8",

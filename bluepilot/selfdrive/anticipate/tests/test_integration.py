@@ -19,6 +19,7 @@ import json
 import math
 from pathlib import Path
 import re
+import tempfile
 from types import SimpleNamespace
 import unittest
 from urllib.request import urlopen
@@ -26,6 +27,7 @@ from urllib.request import urlopen
 from bluepilot.selfdrive.anticipate.daemon import (
   AnticipateDaemon,
   _DictParamsFallback,
+  discover_stage1_config,
   extract_upcoming_curves,
   populate_anticipate_state_msg,
 )
@@ -468,6 +470,38 @@ class TestEndToEndDaemonPipeline(unittest.TestCase):
       timestamp_s=50.0,
     )
     self.assertEqual(cue, AudioCue.SOFT_LOCK_TICK)
+
+  def test_stage1_onnx_auto_discovery_priority_and_noop_fallback(self) -> None:
+    with tempfile.TemporaryDirectory() as tmpdir:
+      fast_path = Path(tmpdir) / "yolo11n_192x384_fp32.onnx"
+      wide_path = Path(tmpdir) / "yolo11n_384x640_fp32.onnx"
+      candidates = (
+        (fast_path, (192, 384)),
+        (wide_path, (384, 640)),
+      )
+
+      # Neither exists -> graceful no-op config
+      cfg_none = discover_stage1_config(candidates)
+      self.assertIsNotNone(cfg_none)
+      self.assertIsNone(cfg_none.model_path)
+
+      # Only 384x640 exists -> fallback selected
+      wide_path.write_bytes(b"fake-onnx-wide")
+      cfg_wide = discover_stage1_config(candidates)
+      self.assertEqual(Path(cfg_wide.model_path), wide_path)
+      self.assertEqual(cfg_wide.input_hw, (384, 640))
+      self.assertEqual(cfg_wide.phase, 1)
+      self.assertAlmostEqual(cfg_wide.conf_threshold, 0.30)
+      self.assertEqual(cfg_wide.preferred_backend, "auto")
+
+      # Both exist -> fast 192x384 preferred first
+      fast_path.write_bytes(b"fake-onnx-fast")
+      cfg_fast = discover_stage1_config(candidates)
+      self.assertEqual(Path(cfg_fast.model_path), fast_path)
+      self.assertEqual(cfg_fast.input_hw, (192, 384))
+      self.assertEqual(cfg_fast.phase, 1)
+      self.assertAlmostEqual(cfg_fast.conf_threshold, 0.30)
+      self.assertEqual(cfg_fast.preferred_backend, "auto")
 
 
 def _build_ego_for_curve(v_ego: float):
