@@ -1221,6 +1221,18 @@ class _ControlCenterHandler(BaseHTTPRequestHandler):
       self._send_json(HTTPStatus.OK, cc.get_models_payload())
       return
 
+    if route == "/api/dataset/approved":
+      split_filter = qs.get("split", [None])[0]
+      if split_filter is not None and split_filter not in VALID_REVIEW_SPLITS:
+        self._send_json(HTTPStatus.BAD_REQUEST, {"ok": False, "error": f"invalid split: {split_filter}"})
+        return
+      try:
+        limit = max(1, min(50_000, int(qs.get("limit", ["5000"])[0])))
+      except ValueError:
+        limit = 5000
+      self._send_json(HTTPStatus.OK, cc.get_approved_dataset_payload(split=split_filter, limit=limit))
+      return
+
     if route == "/api/sync":
       self._send_json(HTTPStatus.OK, cc.get_sync_payload())
       return
@@ -1253,6 +1265,12 @@ class _ControlCenterHandler(BaseHTTPRequestHandler):
     body, err = self._read_json_body()
     if err is not None or body is None:
       self._send_json(HTTPStatus.BAD_REQUEST, {"ok": False, "error": err or "invalid request"})
+      return
+
+    # POST /api/models/register (remote RTX 5080 trainer registers ONNX without touching SQLite over SMB)
+    if route == "/api/models/register":
+      status_code, payload = cc.register_model(body)
+      self._send_json(status_code, payload)
       return
 
     # POST /api/review/<id>/decide
@@ -1401,6 +1419,92 @@ class FlywheelControlCenter:
       "ready_for_retrain": usable >= int(self.cfg.min_approved_for_retrain),
       "gpu": self.gpu_guard.get_gpu_status(),
       "jobs": self.jobs.list_jobs(limit=20),
+    }
+
+  def register_model(self, body: dict[str, Any]) -> tuple[HTTPStatus, dict[str, Any]]:
+    """Validate and register a newly trained ONNX model version over HTTP (no SMB SQLite)."""
+    version_id = body.get("version_id")
+    onnx_path = body.get("onnx_path")
+    sha256 = body.get("sha256")
+
+    if not isinstance(version_id, str) or not version_id.strip():
+      return HTTPStatus.BAD_REQUEST, {"ok": False, "error": "version_id must be a non-empty string"}
+    if not isinstance(onnx_path, str) or not onnx_path.strip():
+      return HTTPStatus.BAD_REQUEST, {"ok": False, "error": "onnx_path must be a non-empty string"}
+    if not isinstance(sha256, str) or not sha256.strip():
+      return HTTPStatus.BAD_REQUEST, {"ok": False, "error": "sha256 must be a non-empty hex string"}
+
+    sha_clean = sha256.strip().lower()
+    if len(sha_clean) < 8 or any(ch not in "0123456789abcdef" for ch in sha_clean):
+      return HTTPStatus.BAD_REQUEST, {"ok": False, "error": "sha256 must be a valid hex digest"}
+
+    metrics = body.get("metrics")
+    if metrics is None:
+      metrics = {}
+    elif not isinstance(metrics, dict):
+      return HTTPStatus.BAD_REQUEST, {"ok": False, "error": "metrics must be a JSON object"}
+
+    gates_passed = bool(body.get("gates_passed", False))
+    promoted = bool(body.get("promoted", False))
+    active_on_device = bool(body.get("active_on_device", False))
+
+    model = self.db.add_model_version(
+      version_id.strip(),
+      onnx_path.strip(),
+      sha_clean,
+      metrics=metrics,
+      gates_passed=gates_passed,
+      promoted=promoted,
+      active_on_device=active_on_device,
+    )
+    return HTTPStatus.CREATED, {
+      "ok": True,
+      "model": model,
+      "active_model": self.db.get_active_model_version(),
+    }
+
+  def get_approved_dataset_payload(
+    self,
+    *,
+    split: str | None = None,
+    limit: int = 5000,
+  ) -> dict[str, Any]:
+    """Export approved + hard-negative review records over HTTP for remote RTX 5080 training."""
+    approved = self.db.list_review_items(status="approved", split=split, limit=limit)
+    hard_negs = self.db.list_review_items(status="hard_negative", split=split, limit=limit)
+    hot_resolved = self.cfg.hot_root.resolve()
+
+    by_split = {"train": 0, "val": 0, "golden": 0}
+    items: list[dict[str, Any]] = []
+    for raw in (*approved, *hard_negs):
+      rec = dict(raw)
+      rec["media_url"] = f"/media/{rec['item_id']}"
+      rel_path: str | None = None
+      img_str = rec.get("image_path")
+      if img_str:
+        try:
+          resolved = Path(img_str).resolve()
+          if resolved.is_relative_to(hot_resolved):
+            rel_path = resolved.relative_to(hot_resolved).as_posix()
+        except (OSError, ValueError):
+          rel_path = None
+      rec["relative_image_path"] = rel_path
+      sp = str(rec.get("split", "train"))
+      if sp in by_split:
+        by_split[sp] += 1
+      items.append(rec)
+
+    return {
+      "ok": True,
+      "wa_mutcd_classes": list(self.cfg.wa_mutcd_classes),
+      "class_to_id": self.cfg.class_to_id,
+      "counts": {
+        "approved": len(approved),
+        "hard_negative": len(hard_negs),
+        "total": len(items),
+        "by_split": by_split,
+      },
+      "items": items,
     }
 
   def get_sync_payload(self) -> dict[str, Any]:

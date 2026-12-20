@@ -1,0 +1,57 @@
+# Maverick Continuous Self-Improving Flywheel container image (CPU-first, slim)
+# Build from repository root:
+#   docker build -f docker/Dockerfile.flywheel -t maverick-flywheel:latest .
+FROM python:3.12-slim
+
+ENV DEBIAN_FRONTEND=noninteractive \
+    PYTHONUNBUFFERED=1 \
+    PYTHONDONTWRITEBYTECODE=1 \
+    PYTHONPATH=/app \
+    TZ=America/Los_Angeles \
+    MAVERICK_FLYWHEEL_HOT_ROOT=/data/maverick \
+    MAVERICK_FLYWHEEL_COLD_ROOT=/data/maverick/routes
+
+RUN apt-get update && apt-get install -y --no-install-recommends \
+      ca-certificates \
+      curl \
+      git \
+      libgl1 \
+      libglib2.0-0 \
+      openssh-client \
+      tzdata \
+    && rm -rf /var/lib/apt/lists/*
+
+RUN pip install --no-cache-dir --upgrade pip \
+    && pip install --no-cache-dir \
+      numpy \
+      opencv-python-headless \
+      onnxruntime \
+      pillow \
+      zstandard \
+      osmium
+
+# Configure non-interactive SSH client for comma four (192.168.86.128) & GitHub remotes
+RUN mkdir -p /root/.ssh /run/maverick_ssh && chmod 700 /root/.ssh \
+    && git config --global --add safe.directory '*' \
+    && git config --global user.name "Maverick Flywheel" \
+    && git config --global user.email "maverick-flywheel@local" \
+    && printf '%s\n' \
+      'Host *' \
+      '  StrictHostKeyChecking accept-new' \
+      '  UserKnownHostsFile /root/.ssh/known_hosts' \
+      '  IdentityFile /root/.ssh/id_ed25519' \
+      '  ServerAliveInterval 15' \
+      '  ConnectTimeout 10' \
+      '  BatchMode yes' \
+      > /root/.ssh/config \
+    && chmod 600 /root/.ssh/config
+
+WORKDIR /app
+COPY . /app
+RUN tr -d '\r' < /app/docker/entrypoint.sh > /usr/local/bin/flywheel-entrypoint.sh \
+    && chmod +x /usr/local/bin/flywheel-entrypoint.sh
+
+EXPOSE 8095
+
+ENTRYPOINT ["/usr/local/bin/flywheel-entrypoint.sh"]
+CMD ["python", "-m", "flywheel.control_center", "--host", "0.0.0.0", "--port", "8095", "--hot-root", "/data/maverick", "--init-dirs"]

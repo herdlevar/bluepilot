@@ -408,6 +408,107 @@ class TestFlywheelControlCenter(unittest.TestCase):
     self.assertTrue(info["available"])
     self.assertGreater(info["total_gb"], 0.0)
 
+  def test_remote_model_register_endpoint_validation_and_persistence(self) -> None:
+    # Missing required fields -> 400
+    st, _, raw = _request(self.center.port, "POST", "/api/models/register", {"version_id": "v003"})
+    self.assertEqual(st, 400)
+    self.assertFalse(json.loads(raw.decode("utf-8"))["ok"])
+
+    # Invalid hex digest -> 400
+    st, _, _ = _request(
+      self.center.port,
+      "POST",
+      "/api/models/register",
+      {"version_id": "v003", "onnx_path": "/data/maverick/models/v003.onnx", "sha256": "not-hex!"},
+    )
+    self.assertEqual(st, 400)
+
+    # Non-dict metrics -> 400
+    st, _, _ = _request(
+      self.center.port,
+      "POST",
+      "/api/models/register",
+      {
+        "version_id": "v003",
+        "onnx_path": "/data/maverick/models/v003.onnx",
+        "sha256": "d" * 64,
+        "metrics": ["bad"],
+      },
+    )
+    self.assertEqual(st, 400)
+
+    # Valid registration from remote RTX 5080 trainer -> 201 Created
+    st, _, raw = _request(
+      self.center.port,
+      "POST",
+      "/api/models/register",
+      {
+        "version_id": "v003-wa-rtx5080",
+        "onnx_path": "/data/maverick/models/v003-wa-rtx5080.onnx",
+        "sha256": "DEADBEEF" * 8,
+        "metrics": {"map50": 0.93, "recall": 0.97, "fp_per_100mi": 0.1},
+        "gates_passed": True,
+        "promoted": True,
+      },
+    )
+    self.assertEqual(st, 201)
+    created = json.loads(raw.decode("utf-8"))
+    self.assertTrue(created["ok"])
+    self.assertEqual(created["model"]["version_id"], "v003-wa-rtx5080")
+    self.assertEqual(created["model"]["sha256"], "deadbeef" * 8)
+    self.assertTrue(created["model"]["gates_passed"])
+    self.assertTrue(created["model"]["promoted"])
+    self.assertFalse(created["model"]["active_on_device"])
+    self.assertAlmostEqual(created["model"]["metrics"]["map50"], 0.93, places=2)
+
+    # Confirm visible in GET /api/models
+    st, _, raw = _request(self.center.port, "GET", "/api/models")
+    self.assertEqual(st, 200)
+    ids = [v["version_id"] for v in json.loads(raw.decode("utf-8"))["versions"]]
+    self.assertIn("v003-wa-rtx5080", ids)
+
+  def test_approved_dataset_manifest_endpoint_filters_and_enriches(self) -> None:
+    # Decide items: rev-1 approved (train), rev-2 hard_negative (golden), rev-3 rejected
+    st, _, _ = _request(self.center.port, "POST", "/api/review/rev-1/decide", {"status": "approved", "split": "train"})
+    self.assertEqual(st, 200)
+    st, _, _ = _request(self.center.port, "POST", "/api/review/rev-2/decide", {"status": "hard_negative", "split": "golden"})
+    self.assertEqual(st, 200)
+    st, _, _ = _request(self.center.port, "POST", "/api/review/rev-3/decide", {"status": "rejected"})
+    self.assertEqual(st, 200)
+    # Add a still-pending item that MUST NOT appear in /api/dataset/approved
+    self.db.add_review_item("rev-4-pending", "clip-1", self.img1, "gas_override", [])
+
+    # Full approved + hard_negative manifest
+    st, _, raw = _request(self.center.port, "GET", "/api/dataset/approved")
+    self.assertEqual(st, 200)
+    data = json.loads(raw.decode("utf-8"))
+    self.assertTrue(data["ok"])
+    self.assertEqual(data["counts"]["approved"], 1)
+    self.assertEqual(data["counts"]["hard_negative"], 1)
+    self.assertEqual(data["counts"]["total"], 2)
+    self.assertEqual(data["counts"]["by_split"], {"train": 1, "val": 0, "golden": 1})
+    self.assertIn("stop_sign", data["class_to_id"])
+    self.assertIn("stop_ahead_w3_1", data["wa_mutcd_classes"])
+
+    by_id = {item["item_id"]: item for item in data["items"]}
+    self.assertEqual(set(by_id.keys()), {"rev-1", "rev-2"})
+    self.assertEqual(by_id["rev-1"]["media_url"], "/media/rev-1")
+    self.assertEqual(by_id["rev-1"]["relative_image_path"], "mined/seg_001_f100.png")
+    self.assertEqual(len(by_id["rev-1"]["approved_boxes"]), 1)
+    self.assertEqual(by_id["rev-2"]["approved_boxes"], [])
+    self.assertEqual(by_id["rev-2"]["relative_image_path"], "mined/seg_001_f200.png")
+
+    # Split filtering (?split=golden)
+    st, _, raw = _request(self.center.port, "GET", "/api/dataset/approved?split=golden")
+    self.assertEqual(st, 200)
+    golden = json.loads(raw.decode("utf-8"))
+    self.assertEqual(golden["counts"]["total"], 1)
+    self.assertEqual(golden["items"][0]["item_id"], "rev-2")
+
+    # Invalid split -> 400
+    st, _, _ = _request(self.center.port, "GET", "/api/dataset/approved?split=bogus")
+    self.assertEqual(st, 400)
+
 
 if __name__ == "__main__":
   unittest.main()

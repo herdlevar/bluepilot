@@ -1,0 +1,115 @@
+# Maverick Continuous Self-Improving Flywheel — Always-On Server Stack (nr200)
+#
+# Architectural invariant: nr200 is the SOLE owner of /data/maverick/flywheel.sqlite
+# (mapped from E:\MaverickPilot). Remote GPU hosts (e.g. RTX 5080 gaming PC) NEVER
+# open SQLite over SMB — they read static exported datasets and register trained
+# models over HTTP via POST http://nr200:8095/api/models/register.
+#
+# Usage:
+#   docker compose -f docker/docker-compose.flywheel.yml up -d --build
+#   # Optional NVIDIA GPU host profile:
+#   docker compose -f docker/docker-compose.flywheel.yml --profile gpu up -d --build
+
+x-flywheel-common: &flywheel-common
+  build:
+    context: ..
+    dockerfile: docker/Dockerfile.flywheel
+  image: maverick-flywheel:latest
+  restart: unless-stopped
+  environment:
+    TZ: America/Los_Angeles
+    PYTHONPATH: /app
+    MAVERICK_FLYWHEEL_HOT_ROOT: /data/maverick
+    MAVERICK_FLYWHEEL_COLD_ROOT: /data/maverick/routes
+    MAVERICK_COMMA_IP: ${MAVERICK_COMMA_IP:-192.168.86.128}
+    MAVERICK_FLYWHEEL_PORT: "8095"
+  volumes:
+    - ${MAVERICK_DATA_DIR:-E:/MaverickPilot}:/data/maverick
+    - ${MAVERICK_SSH_KEY:-C:/Users/freez/.ssh/maverick_id_ed25519}:/run/maverick_ssh/id_ed25519:ro
+
+services:
+  control-center:
+    <<: *flywheel-common
+    container_name: maverick-control-center
+    ports:
+      - "8095:8095"
+    command:
+      - python
+      - -m
+      - flywheel.control_center
+      - --host
+      - 0.0.0.0
+      - --port
+      - "8095"
+      - --hot-root
+      - /data/maverick
+      - --init-dirs
+    healthcheck:
+      test: ["CMD", "curl", "-fsS", "http://127.0.0.1:8095/health"]
+      interval: 30s
+      timeout: 5s
+      retries: 3
+      start_period: 10s
+
+  route-watcher:
+    <<: *flywheel-common
+    container_name: maverick-route-watcher
+    depends_on:
+      control-center:
+        condition: service_healthy
+    command:
+      - python
+      - -m
+      - flywheel.route_watcher
+      - --interval
+      - "300"
+      - --comma-ip
+      - ${MAVERICK_COMMA_IP:-192.168.86.128}
+      - --hot-root
+      - /data/maverick
+      - --cold-root
+      - /data/maverick/routes
+
+  sync-scheduler:
+    <<: *flywheel-common
+    container_name: maverick-sync-scheduler
+    depends_on:
+      control-center:
+        condition: service_healthy
+    command:
+      - python
+      - -m
+      - flywheel.sync_daemon
+      - --poll-interval
+      - "30"
+      - --hot-root
+      - /data/maverick
+      - --comma-ip
+      - ${MAVERICK_COMMA_IP:-192.168.86.128}
+
+  # Optional NVIDIA GPU trainer service (enable via `--profile gpu` on GPU hosts)
+  night-owl-trainer:
+    <<: *flywheel-common
+    container_name: maverick-night-owl-trainer
+    profiles:
+      - gpu
+    depends_on:
+      control-center:
+        condition: service_healthy
+    command:
+      - python
+      - -m
+      - flywheel.teacher_trainer
+      - --mode
+      - night-owl
+      - --hot-root
+      - /data/maverick
+      - --comma-ip
+      - ${MAVERICK_COMMA_IP:-192.168.86.128}
+    deploy:
+      resources:
+        reservations:
+          devices:
+            - driver: nvidia
+              count: 1
+              capabilities: [gpu]

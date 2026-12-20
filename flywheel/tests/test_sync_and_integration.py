@@ -1,6 +1,7 @@
 """Unit and cross-module integration tests for BluePilot sync, OSM refresh, and Flywheel."""
 from __future__ import annotations
 
+from datetime import datetime
 import json
 import os
 from pathlib import Path
@@ -21,6 +22,7 @@ from flywheel.gpu_lock import PoliteGpuGuard
 from flywheel.hard_case_miner import save_rgb_png
 from flywheel.osm_refresh import DeviceVoltageProbe, run_osm_refresh, validate_osm_index
 from flywheel.storage import FlywheelDB, ensure_directories
+from flywheel.sync_daemon import FlywheelSyncDaemon, SyncScheduleConfig, main as sync_daemon_main
 from flywheel.teacher_trainer import export_approved_dataset, run_teacher_pass
 
 REPO_ROOT = Path(__file__).resolve().parents[2]
@@ -487,6 +489,146 @@ class TestFlywheelEndToEndCrossModule(unittest.TestCase):
         export_res = export_approved_dataset(db, cfg)
         self.assertEqual(export_res.approved_count, 1)
         self.assertTrue(Path(export_res.dataset_yaml).is_file())
+
+
+class TestSyncDaemonAndContainerStack(unittest.TestCase):
+  def test_sync_daemon_weekly_monthly_dedup_dry_run_and_fault_isolation(self) -> None:
+    with tempfile.TemporaryDirectory() as tmpdir:
+      base = Path(tmpdir)
+      cfg = FlywheelConfig(
+        repo_root=REPO_ROOT,
+        hot_root=base / "hot",
+        cold_routes_root=base / "cold",
+        gpu_lock_file=base / "gpu_work.lock",
+      )
+      ensure_directories(cfg, include_cold=False)
+      sync_calls: list[str] = []
+      osm_calls: list[str] = []
+
+      with FlywheelDB(cfg.db_path) as db:
+        daemon = FlywheelSyncDaemon(
+          cfg,
+          db=db,
+          schedule=SyncScheduleConfig(sync_weekday=6, sync_hour=3, sync_minute=30, osm_day=1, osm_hour=4, osm_minute=0),
+          sync_fn=lambda _d, _c: sync_calls.append("sync") or {"status": "up_to_date"},
+          osm_fn=lambda _d, _c: osm_calls.append("osm") or {"status": "pushed"},
+        )
+
+        # Wednesday noon -> neither job due
+        rep_idle = daemon.tick(now=datetime(2026, 12, 16, 12, 0))
+        self.assertFalse(rep_idle["sync_due"])
+        self.assertFalse(rep_idle["osm_due"])
+        self.assertEqual(len(sync_calls), 0)
+        self.assertEqual(len(osm_calls), 0)
+
+        # Sunday 03:35 dry-run -> sync_due=True but nothing executed
+        rep_dry = daemon.tick(now=datetime(2026, 12, 20, 3, 35), dry_run=True)
+        self.assertTrue(rep_dry["sync_due"])
+        self.assertFalse(rep_dry["sync_ran"])
+        self.assertEqual(len(sync_calls), 0)
+
+        # Sunday 03:35 live -> fires once; second tick at 03:50 same week is deduplicated
+        rep_sun = daemon.tick(now=datetime(2026, 12, 20, 3, 35))
+        self.assertTrue(rep_sun["sync_ran"])
+        self.assertEqual(len(sync_calls), 1)
+        rep_sun_dup = daemon.tick(now=datetime(2026, 12, 20, 3, 50))
+        self.assertFalse(rep_sun_dup["sync_due"])
+        self.assertFalse(rep_sun_dup["sync_ran"])
+        self.assertEqual(len(sync_calls), 1)
+
+        # Next Sunday fires again
+        rep_next_sun = daemon.tick(now=datetime(2026, 12, 27, 3, 31))
+        self.assertTrue(rep_next_sun["sync_ran"])
+        self.assertEqual(len(sync_calls), 2)
+
+        # 1st of month at 04:05 -> OSM fires once, deduped same month, fires next month
+        rep_osm = daemon.tick(now=datetime(2027, 1, 1, 4, 5))
+        self.assertTrue(rep_osm["osm_ran"])
+        self.assertEqual(len(osm_calls), 1)
+        rep_osm_dup = daemon.tick(now=datetime(2027, 1, 1, 4, 25))
+        self.assertFalse(rep_osm_dup["osm_ran"])
+        self.assertEqual(len(osm_calls), 1)
+        rep_osm_next = daemon.tick(now=datetime(2027, 2, 1, 4, 10))
+        self.assertTrue(rep_osm_next["osm_ran"])
+        self.assertEqual(len(osm_calls), 2)
+
+        # Fault isolation: failing sync_fn does not prevent osm_fn on a Sunday the 1st
+        def failing_sync(_d, _c):
+          raise RuntimeError("transient git error")
+
+        fault_daemon = FlywheelSyncDaemon(
+          cfg,
+          db=db,
+          sync_fn=failing_sync,
+          osm_fn=lambda _d, _c: {"status": "pushed"},
+        )
+        # 2026-11-01 is a Sunday; at 04:05 both Sunday 03:30..04:29 and 1st 04:00..04:59 are due
+        rep_both = fault_daemon.tick(now=datetime(2026, 11, 1, 4, 5))
+        self.assertFalse(rep_both["sync_ran"])
+        self.assertTrue(rep_both["osm_ran"])
+        self.assertEqual(len(rep_both["errors"]), 1)
+
+      # CLI --once --dry-run exits cleanly
+      rc = sync_daemon_main(["--once", "--dry-run", "--hot-root", str(cfg.hot_root)])
+      self.assertEqual(rc, 0)
+
+  def test_docker_compose_dockerfile_and_deploy_nr200_contracts(self) -> None:
+    dockerfile = (REPO_ROOT / "docker" / "Dockerfile.flywheel").read_text(encoding="utf-8")
+    for token in (
+      "FROM python:3.12-slim",
+      "git",
+      "openssh-client",
+      "curl",
+      "libgl1",
+      "libglib2.0-0",
+      "opencv-python-headless",
+      "onnxruntime",
+      "pillow",
+      "zstandard",
+      "osmium",
+      "numpy",
+      "StrictHostKeyChecking accept-new",
+      "EXPOSE 8095",
+    ):
+      with self.subTest(dockerfile_token=token):
+        self.assertIn(token, dockerfile)
+
+    compose = (REPO_ROOT / "docker" / "docker-compose.flywheel.yml").read_text(encoding="utf-8")
+    for token in (
+      "restart: unless-stopped",
+      "${MAVERICK_DATA_DIR:-E:/MaverickPilot}:/data/maverick",
+      "${MAVERICK_SSH_KEY:-C:/Users/freez/.ssh/maverick_id_ed25519}:/run/maverick_ssh/id_ed25519:ro",
+      "control-center:",
+      '"8095:8095"',
+      "flywheel.control_center",
+      "http://127.0.0.1:8095/health",
+      "route-watcher:",
+      "flywheel.route_watcher",
+      "sync-scheduler:",
+      "flywheel.sync_daemon",
+      "night-owl-trainer:",
+      "- gpu",
+    ):
+      with self.subTest(compose_token=token):
+        self.assertIn(token, compose)
+
+    deploy_ps1 = (REPO_ROOT / "scripts" / "deploy_nr200.ps1").read_text(encoding="utf-8")
+    for token in (
+      '$HostName = "192.168.86.58"',
+      '$User = "freez"',
+      '$RemoteShareDir = "Z:\\MaverickPilot\\app"',
+      '$ServerBashDir = "/e/MaverickPilot/app"',
+      '$DataDir = "/e/MaverickPilot"',
+      '"Auto", "Docker", "Native"',
+      "8095",
+      "yolo11n_192x384_fp32.onnx",
+      "wa_maverick_stops.sqlite",
+      "docker/docker-compose.flywheel.yml",
+      "/health",
+      "/api/models/register",
+    ):
+      with self.subTest(deploy_token=token):
+        self.assertIn(token, deploy_ps1)
 
 
 if __name__ == "__main__":
