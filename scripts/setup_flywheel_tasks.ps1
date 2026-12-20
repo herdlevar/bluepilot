@@ -216,8 +216,10 @@ function Invoke-Install {
   if ($DryRun) {
     Write-Host "  [DryRun] Register monthly task 'Maverick-OSMRefresh-Monthly' (1st @ 04:00)"
   } else {
-    $osmCmd = "cmd.exe /c `"cd /d $RepoRoot && set PYTHONPATH=$RepoRoot&& \`"$pyPath\`" -m flywheel.osm_refresh >> \`"$osmLog\`" 2>&1`""
-    & schtasks.exe /Create /F /SC MONTHLY /D 1 /ST 04:00 /TN "Maverick-OSMRefresh-Monthly" /TR $osmCmd | Out-Null
+    $osmScript = Join-Path $HotRoot "run_osm_refresh.cmd"
+    $osmBody = "@echo off`r`ncd /d `"$RepoRoot`"`r`nset PYTHONPATH=$RepoRoot`r`n`"$pyPath`" -m flywheel.osm_refresh --comma-ip $CommaIp >> `"$osmLog`" 2>&1`r`n"
+    Set-Content -Path $osmScript -Value $osmBody -Encoding ASCII
+    & schtasks.exe /Create /F /SC MONTHLY /D 1 /ST 04:00 /TN "Maverick-OSMRefresh-Monthly" /TR "`"$osmScript`"" | Out-Null
     if ($LASTEXITCODE -ne 0) {
       throw "schtasks.exe failed creating Maverick-OSMRefresh-Monthly (exit $LASTEXITCODE)"
     }
