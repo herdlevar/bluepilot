@@ -5,6 +5,11 @@ from openpilot.common.params import Params
 from openpilot.common.hardware import HARDWARE
 from openpilot.common.swaglog import cloudlog
 from openpilot.sunnypilot.system.statsd import statlog
+# BluePilot: Maverick Hybrid smart OBD power manager (opt-in via MaverickSmartPower)
+from openpilot.common.bluepilot import is_bluepilot
+if is_bluepilot():
+  from bluepilot.system.hardware.maverick_power import MaverickPowerPolicy
+# End BluePilot
 
 CAR_VOLTAGE_LOW_PASS_K = 0.011 # LPF gain for 45s tau (dt/tau / (dt/tau + 1))
 
@@ -33,6 +38,9 @@ class PowerMonitoring:
 
     # Reset capacity if it's low
     self.car_battery_capacity_uWh = max((CAR_BATTERY_CAPACITY_uWh / 10), car_battery_capacity_uWh)
+    # BluePilot: Maverick Hybrid smart OBD power manager (opt-in via MaverickSmartPower)
+    self._maverick_policy = MaverickPowerPolicy(params=self.params) if is_bluepilot() else None
+    # End BluePilot
 
   # Calculation tick
   def calculate(self, voltage: float | None, ignition: bool):
@@ -45,12 +53,20 @@ class PowerMonitoring:
           self.last_measurement_time = None
           self.next_pulsed_measurement_time = None
           self.power_used_uWh = 0
+        # BluePilot: reset Maverick smart power policy when disconnected from vehicle
+        if self._maverick_policy is not None and self._maverick_policy.is_enabled():
+          self._maverick_policy.update(None, ignition, now=now, power_used_uwh=0.0)
+        # End BluePilot
         return
 
       # Low-pass battery voltage
       self.car_voltage_instant_mV = voltage
       self.car_voltage_mV = ((voltage * CAR_VOLTAGE_LOW_PASS_K) + (self.car_voltage_mV * (1 - CAR_VOLTAGE_LOW_PASS_K)))
       statlog.gauge("car_voltage", self.car_voltage_mV / 1e3)
+      # BluePilot: feed voltage & ignition sample to Maverick smart power policy
+      if self._maverick_policy is not None and self._maverick_policy.is_enabled():
+        self._maverick_policy.update(voltage, ignition, now=now, power_used_uwh=self.power_used_uWh)
+      # End BluePilot
 
       # Cap the car battery power and save it in a param every 10-ish seconds
       self.car_battery_capacity_uWh = max(self.car_battery_capacity_uWh, 0)
@@ -80,6 +96,10 @@ class PowerMonitoring:
 
         # Do the integration
         self._perform_integration(now, current_power)
+      # BluePilot: sync integrated offroad energy to Maverick smart power policy
+      if self._maverick_policy is not None and self._maverick_policy.is_enabled():
+        self._maverick_policy.set_power_used(self.power_used_uWh)
+      # End BluePilot
     except Exception:
       cloudlog.exception("Power monitoring calculation failed")
 
@@ -114,9 +134,25 @@ class PowerMonitoring:
   # See if we need to shutdown
   def should_shutdown(self, ignition: bool, in_car: bool, offroad_timestamp: float | None, started_seen: bool):
     if offroad_timestamp is None:
+      # BluePilot: auto-reset MaverickDevStayAwake on ignition before offroad_timestamp is set
+      if ignition and self._maverick_policy is not None and self._maverick_policy.is_enabled():
+        self._maverick_policy.should_shutdown(ignition, in_car, offroad_timestamp, started_seen, power_used_uwh=self.power_used_uWh)
+      # End BluePilot
       return False
 
     now = time.monotonic()
+    # BluePilot: delegate offroad shutdown to Maverick smart OBD power policy when enabled
+    if self._maverick_policy is not None and self._maverick_policy.is_enabled():
+      return self._maverick_policy.should_shutdown(
+        ignition=ignition,
+        in_car=in_car,
+        offroad_timestamp=offroad_timestamp,
+        started_seen=started_seen,
+        now=now,
+        power_used_uwh=self.power_used_uWh,
+        fallback_voltage_mv=self.car_voltage_mV,
+      )
+    # End BluePilot
     should_shutdown = False
     offroad_time = (now - offroad_timestamp)
     low_voltage_shutdown = (self.car_voltage_mV < (VBATT_PAUSE_CHARGING * 1e3) and
@@ -131,3 +167,10 @@ class PowerMonitoring:
     should_shutdown |= self.params.get_bool("ForcePowerDown")
     should_shutdown &= started_seen or (now > MIN_ON_TIME_S)
     return should_shutdown
+
+  # BluePilot: expose Maverick smart power status for diagnostics/HUD
+  def get_power_status(self) -> dict | None:
+    if self._maverick_policy is not None:
+      return self._maverick_policy.get_power_status()
+    return None
+  # End BluePilot

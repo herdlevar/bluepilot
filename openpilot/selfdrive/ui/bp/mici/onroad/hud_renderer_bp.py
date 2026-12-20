@@ -23,6 +23,8 @@ from openpilot.system.ui.lib.application import gui_app
 from openpilot.bluepilot.ui.lib.bp_shaders import draw_shader_circle_gradient
 # BluePilot: Override upstream Mici torque bar with BP shared state math.
 from openpilot.selfdrive.ui.bp.mici.onroad.torque_bar_bp import TorqueBarBP as TorqueBar
+# BluePilot: Maverick Anticipatory Pilot 1.9" OLED onroad indicator
+from openpilot.selfdrive.ui.bp.mici.onroad.anticipate_indicator_mici import AnticipateIndicatorMici
 
 LateralMode = custom.ControllerStateBP.LateralMode
 
@@ -36,6 +38,7 @@ class MiciHudRendererBP(HudRendererSP):
     self._bp_params = Params()
     self._brakes_on = False
     self._power_flow = MiciPowerflowGauge()
+    self._anticipate_indicator = AnticipateIndicatorMici()
     self._txt_wheel_comma_3x = gui_app.texture("icons/chffr_wheel.png", self._txt_wheel.width, self._txt_wheel.height)
     self._animate_steering_wheel = self._bp_params.get_bool("BPAnimateSteeringWheel")
     self._wheel_icon_style = ensure_steering_wheel_icon_style_initialized(self._bp_params, SteeringWheelIconStyle.COMMA_4)
@@ -79,6 +82,10 @@ class MiciHudRendererBP(HudRendererSP):
       self.lateral_mode = sm['controllerStateBP'].activeLateralMode if sm.alive['controllerStateBP'] else None
 
     bp_ui_log.state("MiciHudRenderer", "brakes_on", self._brakes_on)
+
+  def _render(self, rect: rl.Rectangle) -> None:
+    super()._render(rect)
+    self._anticipate_indicator.render(rect)
 
   def _draw_steering_wheel(self, rect: rl.Rectangle) -> None:
     """Override to add brake status coloring to wheel icon, powerflow gauge, and lateral control overlay."""

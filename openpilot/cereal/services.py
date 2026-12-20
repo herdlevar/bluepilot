@@ -104,6 +104,8 @@ _services: dict[str, tuple] = {
   "onroadEventsBP": (True, 1., 1),
   # BluePilot: JetLink's big model as modeld saw it (D2 b), every model frame; qlog as modelDataV2SP
   "modelDataV2BP": (True, 20., 10),
+  # BluePilot: Maverick Anticipatory Pilot fused state (claims customReserved19 slot)
+  "anticipateState": (True, 10.),
   # End BluePilot
 
   # debug

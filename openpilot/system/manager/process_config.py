@@ -207,6 +207,13 @@ if is_bluepilot():
   procs += [
     RestartingPythonProcess(jetlink_adapter.OWNER, jetlink_adapter.__name__, jetlink_adapter.should_run),
   ]
+
+  # BluePilot: Maverick Anticipatory Pilot daemon (only runs onroad when AnticipateEnabled is True)
+  def _bp_anticipate_enabled(started, params, CP):
+    return only_onroad(started, params, CP) and params.get_bool("AnticipateEnabled")
+  procs += [
+    PythonProcess("anticipated", "bluepilot.selfdrive.anticipate.daemon", _bp_anticipate_enabled),
+  ]
   # End BluePilot
 
 if os.path.exists("../../sunnypilot/sunnylink/uploader.py"):

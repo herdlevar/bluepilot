@@ -1,0 +1,771 @@
+"""Comma four (MICI) 1.9-inch OLED glanceable indicator & audio cue mapper for Anticipatory Pilot.
+
+Follows BluePilot UI performance rules strictly:
+- Zero per-frame param, file, or USB reads inside `_render()`.
+- Cached params refresh only every `PARAM_REFRESH_FRAMES` (~1s at 60 FPS) inside `_update_state()`.
+- Ultra-glanceable vector icon + distance countdown + compact progress bar tailored to MICI's
+  536x240 OLED (476x240 onroad content rect, or narrower beside navigation).
+"""
+
+from __future__ import annotations
+
+from dataclasses import dataclass
+import math
+import time
+from typing import TYPE_CHECKING, Any
+
+from bluepilot.selfdrive.anticipate.types import (
+  AnticipateDecision,
+  AnticipateStateCode,
+  AudioCue,
+  StopKind,
+  TrafficLightState,
+  WatchdogMode,
+)
+
+if TYPE_CHECKING:
+  import pyray as rl
+  from openpilot.common.params import Params
+  from openpilot.selfdrive.ui.ui_state import ui_state
+  from openpilot.system.ui.lib.application import FontWeight, gui_app
+  from openpilot.system.ui.lib.text_measure import measure_text_cached
+  from openpilot.system.ui.widgets import Widget
+else:
+  try:
+    import pyray as rl
+    from openpilot.common.params import Params
+    from openpilot.selfdrive.ui.ui_state import ui_state
+    from openpilot.system.ui.lib.application import FontWeight, gui_app
+    from openpilot.system.ui.lib.text_measure import measure_text_cached
+    from openpilot.system.ui.widgets import Widget
+  except (ImportError, OSError):
+    rl = None
+    Params = None
+    ui_state = None
+    FontWeight = None
+    gui_app = None
+    measure_text_cached = None
+
+    class Widget:  # pragma: no cover - allows pure-Python imports on PC without raylib
+      def __init__(self) -> None:
+        self._rect = None
+
+
+PARAM_REFRESH_FRAMES = 60
+MAX_PROGRESS_DIST_M = 180.0
+METERS_TO_FEET = 3.28084
+MPS_TO_MPH = 2.23694
+MPS_TO_KPH = 3.6
+
+# RGBA color tuples (pure Python so visual math is testable without raylib)
+COLOR_CARD_BG = (12, 16, 22, 205)
+COLOR_CARD_BORDER = (55, 68, 84, 210)
+COLOR_BAR_TRACK = (32, 40, 52, 220)
+COLOR_AMBER = (255, 179, 0, 255)
+COLOR_YELLOW_FLASH = (250, 204, 21, 255)
+COLOR_RED = (239, 68, 68, 255)
+COLOR_GREEN = (34, 197, 94, 255)
+COLOR_TEAL = (20, 184, 166, 255)
+COLOR_WHITE = (255, 255, 255, 245)
+COLOR_DARK = (15, 20, 28, 240)
+COLOR_SHADOW_BG = (79, 70, 229, 220)
+COLOR_SHADOW_TEXT = (238, 242, 255, 255)
+
+OCTAGON_STOP_KINDS = frozenset({
+  StopKind.STOP_SIGN,
+  StopKind.GIVE_WAY,
+  StopKind.RAILWAY_CROSSING,
+})
+
+
+@dataclass(frozen=True, slots=True)
+class AudioCueSpec:
+  """Mapping from an Anticipate AudioCue to an openpilot/BluePilot AudibleAlert."""
+
+  cue: AudioCue
+  audible_alert: str
+  description: str
+  min_cooldown_s: float
+  volume_scale: float = 1.0
+
+
+AUDIO_CUE_SPECS: dict[AudioCue, AudioCueSpec] = {
+  AudioCue.NONE: AudioCueSpec(AudioCue.NONE, "none", "Silent", 0.0, 0.0),
+  AudioCue.SOFT_LOCK_TICK: AudioCueSpec(
+    AudioCue.SOFT_LOCK_TICK, "promptSingleLow", "Soft lock/coast tick", 2.5, 0.55,
+  ),
+  AudioCue.HOLD_CHIME: AudioCueSpec(
+    AudioCue.HOLD_CHIME, "prompt", "Gentle standstill hold double-chime", 4.0, 0.70,
+  ),
+  AudioCue.YELLOW_COMMIT_WARN: AudioCueSpec(
+    AudioCue.YELLOW_COMMIT_WARN, "warningSoft", "Yellow commit point-of-no-return tone", 3.0, 0.85,
+  ),
+  AudioCue.WATCHDOG_DEGRADED: AudioCueSpec(
+    AudioCue.WATCHDOG_DEGRADED, "warningSoft", "Vision watchdog degraded/disabled tone", 10.0, 0.80,
+  ),
+}
+
+
+class AnticipateAudioCueMapper:
+  """Pure-Python state-transition audio cue mapper with per-cue cooldown debouncing."""
+
+  def __init__(self, *, emit_in_shadow: bool = True) -> None:
+    self._emit_in_shadow = bool(emit_in_shadow)
+    self._prev_state: AnticipateStateCode = AnticipateStateCode.CLEAR
+    self._prev_watchdog: WatchdogMode = WatchdogMode.FULL_10HZ
+    self._last_cue_time: dict[AudioCue, float] = {}
+    self._initialized = False
+
+  def reset(self) -> None:
+    self._prev_state = AnticipateStateCode.CLEAR
+    self._prev_watchdog = WatchdogMode.FULL_10HZ
+    self._last_cue_time.clear()
+    self._initialized = False
+
+  @staticmethod
+  def cue_spec(cue: AudioCue) -> AudioCueSpec:
+    return AUDIO_CUE_SPECS.get(cue, AUDIO_CUE_SPECS[AudioCue.NONE])
+
+  @staticmethod
+  def to_audible_alert_name(cue: AudioCue) -> str:
+    return AUDIO_CUE_SPECS.get(cue, AUDIO_CUE_SPECS[AudioCue.NONE]).audible_alert
+
+  def _allow_cue(self, cue: AudioCue, now_s: float) -> bool:
+    if cue == AudioCue.NONE:
+      return False
+    spec = self.cue_spec(cue)
+    last_t = self._last_cue_time.get(cue)
+    if last_t is not None and (now_s - last_t) < spec.min_cooldown_s:
+      return False
+    self._last_cue_time[cue] = now_s
+    return True
+
+  def update(
+    self,
+    state: AnticipateStateCode | int,
+    *,
+    watchdog_mode: WatchdogMode | int = WatchdogMode.FULL_10HZ,
+    enabled: bool = True,
+    shadow_mode: bool = False,
+    timestamp_s: float | None = None,
+  ) -> AudioCue:
+    """Return the AudioCue to emit for this transition, or AudioCue.NONE."""
+    if not enabled:
+      self.reset()
+      return AudioCue.NONE
+
+    now_s = time.monotonic() if timestamp_s is None else float(timestamp_s)
+    cur_state = _coerce_state(state)
+    cur_watchdog = _coerce_watchdog(watchdog_mode)
+
+    if not self._initialized:
+      self._initialized = True
+      prev_state = AnticipateStateCode.CLEAR
+      prev_watchdog = WatchdogMode.FULL_10HZ
+    else:
+      prev_state = self._prev_state
+      prev_watchdog = self._prev_watchdog
+
+    self._prev_state = cur_state
+    self._prev_watchdog = cur_watchdog
+
+    if shadow_mode and not self._emit_in_shadow:
+      return AudioCue.NONE
+
+    candidate = AudioCue.NONE
+    # Highest priority: vision watchdog dropped to DISABLED.
+    if cur_watchdog == WatchdogMode.DISABLED and prev_watchdog != WatchdogMode.DISABLED:
+      candidate = AudioCue.WATCHDOG_DEGRADED
+    elif cur_state != prev_state:
+      if cur_state == AnticipateStateCode.YELLOW_COMMIT:
+        candidate = AudioCue.YELLOW_COMMIT_WARN
+      elif cur_state == AnticipateStateCode.STOPPED_HOLD:
+        candidate = AudioCue.HOLD_CHIME
+      elif cur_state == AnticipateStateCode.MAP_PRE_COAST and prev_state in (
+        AnticipateStateCode.CLEAR,
+        AnticipateStateCode.DRIVER_RELEASED_LATCHOUT,
+      ):
+        candidate = AudioCue.SOFT_LOCK_TICK
+      elif cur_state == AnticipateStateCode.VISION_CONFIRMED_BRAKING and prev_state in (
+        AnticipateStateCode.CLEAR,
+        AnticipateStateCode.MAP_PRE_COAST,
+        AnticipateStateCode.DRIVER_RELEASED_LATCHOUT,
+      ):
+        candidate = AudioCue.SOFT_LOCK_TICK
+
+    if self._allow_cue(candidate, now_s):
+      return candidate
+    return AudioCue.NONE
+
+  def update_from_decision(
+    self,
+    decision: AnticipateDecision | Any,
+    timestamp_s: float | None = None,
+  ) -> AudioCue:
+    snap = _extract_snapshot(decision)
+    ts = timestamp_s if timestamp_s is not None else snap.timestamp_s
+    return self.update(
+      snap.state,
+      watchdog_mode=snap.watchdog_mode,
+      enabled=snap.enabled,
+      shadow_mode=snap.shadow_mode,
+      timestamp_s=ts if ts > 0.0 else None,
+    )
+
+
+@dataclass(frozen=True, slots=True)
+class AnticipateSnapshot:
+  """Normalized snapshot parsed from either cereal camelCase or Python snake_case."""
+
+  valid: bool = False
+  enabled: bool = False
+  shadow_mode: bool = True
+  actuate: bool = False
+  state: AnticipateStateCode = AnticipateStateCode.CLEAR
+  stop_kind: StopKind = StopKind.NONE
+  light_state: TrafficLightState = TrafficLightState.UNKNOWN
+  map_dist_m: float = -1.0
+  vision_dist_m: float = -1.0
+  fused_dist_m: float = -1.0
+  confidence: float = 0.0
+  a_target_mps2: float = 0.0
+  watchdog_mode: WatchdogMode = WatchdogMode.FULL_10HZ
+  curve_active: bool = False
+  curve_v_target_mps: float = -1.0
+  timestamp_s: float = 0.0
+
+
+@dataclass(frozen=True, slots=True)
+class AnticipateVisualState:
+  """Pure-Python visual representation rendered by AnticipateIndicatorMici."""
+
+  visible: bool = False
+  mode_tag: str = "HIDDEN"
+  icon_shape: str = "none"  # "octagon", "circle", "proceed_arrow", "yellow_pass", "curve"
+  accent_rgba: tuple[int, int, int, int] = COLOR_AMBER
+  primary_text: str = ""
+  progress_ratio: float = 0.0
+  pulse_hz: float = 0.0
+  show_shadow_badge: bool = False
+  distance_m: float = -1.0
+  state: AnticipateStateCode = AnticipateStateCode.CLEAR
+
+
+@dataclass(frozen=True, slots=True)
+class IndicatorLayout:
+  """Exact pixel geometry for the MICI 1.9-inch OLED indicator card."""
+
+  card_x: float
+  card_y: float
+  card_w: float
+  card_h: float
+  icon_cx: float
+  icon_cy: float
+  icon_radius: float
+  text_x: float
+  text_cy: float
+  text_max_w: float
+  font_size: int
+  bar_x: float
+  bar_y: float
+  bar_w: float
+  bar_h: float
+  shadow_pill_x: float
+  shadow_pill_y: float
+  shadow_pill_w: float
+  shadow_pill_h: float
+  shadow_font_size: int
+  compact: bool
+
+
+def _normalize_enum_key(name: str) -> str:
+  """Normalize snake_case or capnp camelCase enum names to alphanumeric uppercase."""
+  return "".join(ch for ch in name if ch.isalnum()).upper()
+
+
+_STATE_BY_KEY = {_normalize_enum_key(m.name): m for m in AnticipateStateCode}
+_STOP_KIND_BY_KEY = {_normalize_enum_key(m.name): m for m in StopKind}
+_LIGHT_BY_KEY = {_normalize_enum_key(m.name): m for m in TrafficLightState}
+_WATCHDOG_BY_KEY = {_normalize_enum_key(m.name): m for m in WatchdogMode}
+
+
+def _coerce_enum(value: Any, enum_cls: Any, by_key: dict[str, Any], default: Any) -> Any:
+  if hasattr(value, "raw"):
+    value = value.raw
+  try:
+    return enum_cls(int(value))
+  except (ValueError, TypeError):
+    if isinstance(value, str):
+      return by_key.get(_normalize_enum_key(value), default)
+    return default
+
+
+def _coerce_state(value: Any) -> AnticipateStateCode:
+  return _coerce_enum(value, AnticipateStateCode, _STATE_BY_KEY, AnticipateStateCode.CLEAR)
+
+
+def _coerce_stop_kind(value: Any) -> StopKind:
+  return _coerce_enum(value, StopKind, _STOP_KIND_BY_KEY, StopKind.NONE)
+
+
+def _coerce_light_state(value: Any) -> TrafficLightState:
+  return _coerce_enum(value, TrafficLightState, _LIGHT_BY_KEY, TrafficLightState.UNKNOWN)
+
+
+def _coerce_watchdog(value: Any) -> WatchdogMode:
+  return _coerce_enum(value, WatchdogMode, _WATCHDOG_BY_KEY, WatchdogMode.FULL_10HZ)
+
+
+def _get_field(obj: Any, snake: str, camel: str, default: Any) -> Any:
+  if isinstance(obj, dict):
+    if snake in obj:
+      return obj[snake]
+    if camel in obj:
+      return obj[camel]
+    return default
+  if hasattr(obj, snake):
+    return getattr(obj, snake)
+  if hasattr(obj, camel):
+    return getattr(obj, camel)
+  return default
+
+
+def _extract_snapshot(msg: Any) -> AnticipateSnapshot:
+  if msg is None:
+    return AnticipateSnapshot()
+  if isinstance(msg, AnticipateSnapshot):
+    return msg
+  return AnticipateSnapshot(
+    valid=bool(_get_field(msg, "valid", "valid", True)),
+    enabled=bool(_get_field(msg, "enabled", "enabled", False)),
+    shadow_mode=bool(_get_field(msg, "shadow_mode", "shadowMode", True)),
+    actuate=bool(_get_field(msg, "actuate", "actuate", False)),
+    state=_coerce_state(_get_field(msg, "state", "state", AnticipateStateCode.CLEAR)),
+    stop_kind=_coerce_stop_kind(_get_field(msg, "stop_kind", "stopKind", StopKind.NONE)),
+    light_state=_coerce_light_state(_get_field(msg, "light_state", "lightState", TrafficLightState.UNKNOWN)),
+    map_dist_m=float(_get_field(msg, "map_dist_m", "mapDistM", -1.0)),
+    vision_dist_m=float(_get_field(msg, "vision_dist_m", "visionDistM", -1.0)),
+    fused_dist_m=float(_get_field(msg, "fused_dist_m", "fusedDistM", -1.0)),
+    confidence=float(_get_field(msg, "confidence", "confidence", 0.0)),
+    a_target_mps2=float(_get_field(msg, "a_target_mps2", "aTargetMps2", 0.0)),
+    watchdog_mode=_coerce_watchdog(_get_field(msg, "watchdog_mode", "watchdogMode", WatchdogMode.FULL_10HZ)),
+    curve_active=bool(_get_field(msg, "curve_active", "curveActive", False)),
+    curve_v_target_mps=float(_get_field(msg, "curve_v_target_mps", "curveVTargetMps", -1.0)),
+    timestamp_s=float(_get_field(msg, "timestamp_s", "timestampS", 0.0)),
+  )
+
+
+def format_distance_label(distance_m: float, *, metric: bool = True) -> str:
+  """Format compact distance string for the 1.9-inch OLED (`145m`, `62m`, or `ft`)."""
+  if not math.isfinite(distance_m) or distance_m < 0.0:
+    return "--"
+  if metric:
+    return f"{max(0, round(distance_m))}m"
+  feet = max(0, round(distance_m * METERS_TO_FEET))
+  return f"{feet}ft"
+
+
+def format_curve_speed_label(v_target_mps: float, *, metric: bool = True) -> str:
+  if not math.isfinite(v_target_mps) or v_target_mps < 0.0:
+    return "CRV"
+  if metric:
+    return f"{max(0, round(v_target_mps * MPS_TO_KPH))}"
+  return f"{max(0, round(v_target_mps * MPS_TO_MPH))}"
+
+
+def _resolve_distance_m(snap: AnticipateSnapshot) -> float:
+  for d in (snap.fused_dist_m, snap.vision_dist_m, snap.map_dist_m):
+    if math.isfinite(d) and d >= 0.0:
+      return d
+  return -1.0
+
+
+def _distance_progress(distance_m: float) -> float:
+  if not math.isfinite(distance_m) or distance_m < 0.0:
+    return 0.0
+  return max(0.0, min(1.0, 1.0 - (distance_m / MAX_PROGRESS_DIST_M)))
+
+
+def compute_indicator_visual(
+  snapshot: AnticipateSnapshot,
+  *,
+  enabled_override: bool | None = None,
+  shadow_override: bool | None = None,
+  metric: bool = True,
+) -> AnticipateVisualState:
+  """Pure state -> visual mapping for the comma four 1.9-inch OLED indicator."""
+  enabled = snapshot.enabled if enabled_override is None else (enabled_override and snapshot.enabled)
+  shadow = snapshot.shadow_mode if shadow_override is None else (shadow_override or snapshot.shadow_mode)
+
+  if not enabled or not snapshot.valid:
+    return AnticipateVisualState(visible=False, mode_tag="HIDDEN", state=AnticipateStateCode.CLEAR)
+
+  state = snapshot.state
+  dist_m = _resolve_distance_m(snapshot)
+
+  if state == AnticipateStateCode.MAP_PRE_COAST:
+    shape = "octagon" if snapshot.stop_kind in OCTAGON_STOP_KINDS else "circle"
+    return AnticipateVisualState(
+      visible=True,
+      mode_tag="MAP_PRE_COAST",
+      icon_shape=shape,
+      accent_rgba=COLOR_AMBER,
+      primary_text=format_distance_label(dist_m, metric=metric),
+      progress_ratio=_distance_progress(dist_m),
+      pulse_hz=0.0,
+      show_shadow_badge=shadow,
+      distance_m=dist_m,
+      state=state,
+    )
+
+  if state == AnticipateStateCode.VISION_CONFIRMED_BRAKING:
+    shape = "octagon" if snapshot.stop_kind in OCTAGON_STOP_KINDS else "circle"
+    return AnticipateVisualState(
+      visible=True,
+      mode_tag="VISION_CONFIRMED_BRAKING",
+      icon_shape=shape,
+      accent_rgba=COLOR_RED,
+      primary_text=format_distance_label(dist_m, metric=metric),
+      progress_ratio=_distance_progress(dist_m),
+      pulse_hz=0.0,
+      show_shadow_badge=shadow,
+      distance_m=dist_m,
+      state=state,
+    )
+
+  if state == AnticipateStateCode.STOPPED_HOLD:
+    return AnticipateVisualState(
+      visible=True,
+      mode_tag="STOPPED_HOLD",
+      icon_shape="proceed_arrow",
+      accent_rgba=COLOR_GREEN,
+      primary_text="GO / RES",
+      progress_ratio=1.0,
+      pulse_hz=1.6,
+      show_shadow_badge=shadow,
+      distance_m=0.0,
+      state=state,
+    )
+
+  if state == AnticipateStateCode.YELLOW_COMMIT:
+    return AnticipateVisualState(
+      visible=True,
+      mode_tag="YELLOW_COMMIT",
+      icon_shape="yellow_pass",
+      accent_rgba=COLOR_YELLOW_FLASH,
+      primary_text="PASS",
+      progress_ratio=1.0,
+      pulse_hz=4.0,
+      show_shadow_badge=shadow,
+      distance_m=dist_m,
+      state=state,
+    )
+
+  # Optional compact curve-regen indicator when road is CLEAR of stops/signals
+  if state == AnticipateStateCode.CLEAR and snapshot.curve_active:
+    return AnticipateVisualState(
+      visible=True,
+      mode_tag="CURVE_REGEN",
+      icon_shape="curve",
+      accent_rgba=COLOR_TEAL,
+      primary_text=format_curve_speed_label(snapshot.curve_v_target_mps, metric=metric),
+      progress_ratio=max(0.15, min(1.0, abs(snapshot.a_target_mps2) / 1.5)),
+      pulse_hz=0.0,
+      show_shadow_badge=shadow,
+      distance_m=-1.0,
+      state=state,
+    )
+
+  # CLEAR and DRIVER_RELEASED_LATCHOUT stay completely hidden (zero clutter)
+  return AnticipateVisualState(visible=False, mode_tag="HIDDEN", state=state)
+
+
+def compute_indicator_layout(
+  rect_x: float,
+  rect_y: float,
+  rect_w: float,
+  rect_h: float,
+  *,
+  primary_text: str = "",
+) -> IndicatorLayout:
+  """Compute top-right MICI OLED layout clear of borders, DM, wheel, and complication."""
+  compact = rect_w < 340.0
+  margin_right = 14.0 if compact else 24.0
+  margin_top = 14.0 if compact else 18.0
+  card_w = min(116.0, max(86.0, rect_w - 28.0)) if compact else 132.0
+  card_h = min(68.0, max(54.0, rect_h - 28.0)) if compact else 76.0
+
+  card_x = rect_x + max(4.0, rect_w - card_w - margin_right)
+  card_y = rect_y + margin_top
+
+  bar_h = 6.0
+  bar_pad_x = 10.0
+  bar_x = card_x + bar_pad_x
+  bar_y = card_y + card_h - bar_h - 7.0
+  bar_w = max(20.0, card_w - bar_pad_x * 2.0)
+
+  body_h = bar_y - card_y
+  icon_radius = 15.0 if compact else 18.0
+  icon_cx = card_x + 10.0 + icon_radius
+  icon_cy = card_y + body_h * 0.54
+
+  text_x = icon_cx + icon_radius + 8.0
+  text_max_w = max(24.0, (card_x + card_w - 8.0) - text_x)
+  text_cy = icon_cy + 4.0
+
+  if len(primary_text) >= 6:
+    font_size = 18 if compact else 20
+  elif len(primary_text) >= 5:
+    font_size = 21 if compact else 24
+  else:
+    font_size = 24 if compact else 28
+
+  shadow_pill_w = 34.0
+  shadow_pill_h = 16.0
+  shadow_pill_x = card_x + card_w - shadow_pill_w - 5.0
+  shadow_pill_y = card_y + 4.0
+
+  return IndicatorLayout(
+    card_x=card_x,
+    card_y=card_y,
+    card_w=card_w,
+    card_h=card_h,
+    icon_cx=icon_cx,
+    icon_cy=icon_cy,
+    icon_radius=icon_radius,
+    text_x=text_x,
+    text_cy=text_cy,
+    text_max_w=text_max_w,
+    font_size=font_size,
+    bar_x=bar_x,
+    bar_y=bar_y,
+    bar_w=bar_w,
+    bar_h=bar_h,
+    shadow_pill_x=shadow_pill_x,
+    shadow_pill_y=shadow_pill_y,
+    shadow_pill_w=shadow_pill_w,
+    shadow_pill_h=shadow_pill_h,
+    shadow_font_size=13,
+    compact=compact,
+  )
+
+
+def _pulse_alpha(base_alpha: int, pulse_hz: float, now_s: float) -> int:
+  if pulse_hz <= 0.0:
+    return base_alpha
+  wave = 0.55 + 0.45 * math.sin(2.0 * math.pi * pulse_hz * now_s)
+  return max(40, min(255, round(base_alpha * wave)))
+
+
+def _rl_color(rgba: tuple[int, int, int, int], alpha_override: int | None = None):
+  r, g, b, a = rgba
+  return rl.Color(r, g, b, a if alpha_override is None else alpha_override)
+
+
+class AnticipateIndicatorMici(Widget):
+  """Ultra-glanceable 1.9-inch OLED onroad widget for Maverick Anticipatory Pilot."""
+
+  def __init__(self, params: Any = None, param_refresh_frames: int = PARAM_REFRESH_FRAMES):
+    super().__init__()
+    self._bp_params = params if params is not None else (Params() if Params is not None else None)
+    self._param_refresh_frames = max(1, int(param_refresh_frames))
+    self._param_counter = 0
+    self._anticipate_enabled = False
+    self._shadow_mode_param = True
+    self._override_snapshot: AnticipateSnapshot | None = None
+    self._snapshot = AnticipateSnapshot()
+    self._visual = AnticipateVisualState()
+    self._audio_mapper = AnticipateAudioCueMapper()
+    self._last_audio_cue: AudioCue = AudioCue.NONE
+    self._font_bold = gui_app.font(FontWeight.BOLD) if gui_app is not None and FontWeight is not None else None
+    self._font_semi_bold = gui_app.font(FontWeight.SEMI_BOLD) if gui_app is not None and FontWeight is not None else None
+    self._read_params()
+
+  @property
+  def visual_state(self) -> AnticipateVisualState:
+    return self._visual
+
+  @property
+  def last_audio_cue(self) -> AudioCue:
+    return self._last_audio_cue
+
+  def set_decision(self, decision: AnticipateDecision | Any | None, *, metric: bool = True) -> AnticipateVisualState:
+    """Inject a decision directly (useful for unit tests, replay, or frame rendering tests)."""
+    if decision is None:
+      self._override_snapshot = None
+      self._snapshot = AnticipateSnapshot()
+      self._visual = AnticipateVisualState(visible=False)
+      return self._visual
+    snap = _extract_snapshot(decision)
+    self._override_snapshot = snap
+    self._snapshot = snap
+    self._visual = compute_indicator_visual(
+      snap,
+      enabled_override=None,
+      shadow_override=None,
+      metric=metric,
+    )
+    self._last_audio_cue = self._audio_mapper.update(
+      snap.state,
+      watchdog_mode=snap.watchdog_mode,
+      enabled=snap.enabled,
+      shadow_mode=snap.shadow_mode,
+      timestamp_s=snap.timestamp_s if snap.timestamp_s > 0.0 else None,
+    )
+    return self._visual
+
+  def _read_params(self) -> None:
+    if self._bp_params is None:
+      return
+    try:
+      self._anticipate_enabled = bool(self._bp_params.get_bool("AnticipateEnabled"))
+      self._shadow_mode_param = bool(self._bp_params.get_bool("AnticipateShadowMode"))
+    except Exception:
+      self._anticipate_enabled = False
+      self._shadow_mode_param = True
+
+  def _read_cereal_snapshot(self) -> AnticipateSnapshot:
+    if ui_state is None or getattr(ui_state, "sm", None) is None:
+      return AnticipateSnapshot()
+    sm = ui_state.sm
+    try:
+      if "anticipateState" not in sm.recv_frame:
+        return AnticipateSnapshot()
+      if sm.recv_frame["anticipateState"] < ui_state.started_frame:
+        return AnticipateSnapshot()
+      if "anticipateState" in sm.alive and not sm.alive["anticipateState"]:
+        return AnticipateSnapshot()
+      return _extract_snapshot(sm["anticipateState"])
+    except (KeyError, AttributeError, TypeError):
+      return AnticipateSnapshot()
+
+  def _update_state(self) -> None:
+    self._param_counter += 1
+    if self._param_counter >= self._param_refresh_frames:
+      self._param_counter = 0
+      self._read_params()
+
+    if self._override_snapshot is not None:
+      snap = self._override_snapshot
+      enabled_override = None
+      shadow_override = None
+    else:
+      if not self._anticipate_enabled:
+        self._snapshot = AnticipateSnapshot()
+        self._visual = AnticipateVisualState(visible=False)
+        self._last_audio_cue = self._audio_mapper.update(
+          AnticipateStateCode.CLEAR, enabled=False,
+        )
+        return
+      snap = self._read_cereal_snapshot()
+      enabled_override = self._anticipate_enabled
+      shadow_override = self._shadow_mode_param
+
+    metric = bool(getattr(ui_state, "is_metric", True)) if ui_state is not None else True
+    self._snapshot = snap
+    self._visual = compute_indicator_visual(
+      snap,
+      enabled_override=enabled_override,
+      shadow_override=shadow_override,
+      metric=metric,
+    )
+    effective_enabled = snap.enabled if enabled_override is None else (enabled_override and snap.enabled)
+    effective_shadow = snap.shadow_mode if shadow_override is None else (shadow_override or snap.shadow_mode)
+    self._last_audio_cue = self._audio_mapper.update(
+      snap.state,
+      watchdog_mode=snap.watchdog_mode,
+      enabled=effective_enabled,
+      shadow_mode=effective_shadow,
+      timestamp_s=snap.timestamp_s if snap.timestamp_s > 0.0 else None,
+    )
+
+  def _draw_icon(self, layout: IndicatorLayout, visual: AnticipateVisualState, accent_alpha: int) -> None:
+    cx, cy, r = layout.icon_cx, layout.icon_cy, layout.icon_radius
+    accent = _rl_color(visual.accent_rgba, accent_alpha)
+    white = _rl_color(COLOR_WHITE, accent_alpha)
+
+    if visual.icon_shape == "octagon":
+      # 8-sided stop sign octagon (rotated 22.5 deg so top/bottom edges are horizontal)
+      rl.draw_poly(rl.Vector2(cx, cy), 8, r, 22.5, accent)
+      rl.draw_poly_lines_ex(rl.Vector2(cx, cy), 8, r - 1.5, 22.5, 2.0, white)
+    elif visual.icon_shape == "circle":
+      rl.draw_circle(int(cx), int(cy), r, accent)
+      rl.draw_circle_lines(int(cx), int(cy), r, white)
+    elif visual.icon_shape == "proceed_arrow":
+      rl.draw_circle(int(cx), int(cy), r, accent)
+      # Crisp white proceed triangle pointing right
+      v1 = rl.Vector2(cx - r * 0.32, cy - r * 0.45)
+      v2 = rl.Vector2(cx - r * 0.32, cy + r * 0.45)
+      v3 = rl.Vector2(cx + r * 0.48, cy)
+      rl.draw_triangle(v1, v2, v3, white)
+    elif visual.icon_shape == "yellow_pass":
+      badge_rect = rl.Rectangle(cx - r, cy - r * 0.85, r * 2.0, r * 1.7)
+      rl.draw_rectangle_rounded(badge_rect, 0.35, 6, accent)
+      dark = _rl_color(COLOR_DARK, accent_alpha)
+      # Bold exclamation glyph inside amber flash badge
+      rl.draw_line_ex(rl.Vector2(cx, cy - r * 0.48), rl.Vector2(cx, cy + r * 0.12), 4.0, dark)
+      rl.draw_circle(int(cx), int(cy + r * 0.42), 2.5, dark)
+    elif visual.icon_shape == "curve":
+      rl.draw_circle(int(cx), int(cy), r, accent)
+      # Compact S-curve road arc glyph
+      rl.draw_line_ex(rl.Vector2(cx - r * 0.35, cy + r * 0.45), rl.Vector2(cx - r * 0.10, cy - r * 0.10), 3.0, white)
+      rl.draw_line_ex(rl.Vector2(cx - r * 0.10, cy - r * 0.10), rl.Vector2(cx + r * 0.38, cy - r * 0.40), 3.0, white)
+
+  def _render(self, rect: rl.Rectangle) -> None:
+    """Render the glanceable indicator card (ZERO param/file/USB reads)."""
+    visual = self._visual
+    if not visual.visible or rl is None:
+      return
+
+    layout = compute_indicator_layout(
+      float(rect.x),
+      float(rect.y),
+      float(rect.width),
+      float(rect.height),
+      primary_text=visual.primary_text,
+    )
+    now_s = float(rl.get_time()) if hasattr(rl, "get_time") else time.monotonic()
+    accent_alpha = _pulse_alpha(visual.accent_rgba[3], visual.pulse_hz, now_s)
+
+    card_rect = rl.Rectangle(layout.card_x, layout.card_y, layout.card_w, layout.card_h)
+    rl.draw_rectangle_rounded(card_rect, 0.28, 8, _rl_color(COLOR_CARD_BG))
+    rl.draw_rectangle_rounded_lines_ex(card_rect, 0.28, 8, 2.0, _rl_color(visual.accent_rgba, min(200, accent_alpha)))
+
+    self._draw_icon(layout, visual, accent_alpha)
+
+    if self._font_bold is not None and visual.primary_text:
+      text_dims = measure_text_cached(self._font_bold, visual.primary_text, layout.font_size)
+      tx = layout.text_x + max(0.0, (layout.text_max_w - text_dims.x) * 0.5)
+      ty = layout.text_cy - text_dims.y * 0.5
+      text_color = _rl_color(COLOR_WHITE, accent_alpha if visual.pulse_hz > 0.0 else 245)
+      rl.draw_text_ex(self._font_bold, visual.primary_text, rl.Vector2(tx, ty), layout.font_size, 0, text_color)
+
+    # Compact distance / progress bar along the bottom edge of the card
+    track_rect = rl.Rectangle(layout.bar_x, layout.bar_y, layout.bar_w, layout.bar_h)
+    rl.draw_rectangle_rounded(track_rect, 0.5, 4, _rl_color(COLOR_BAR_TRACK))
+    fill_w = layout.bar_w * max(0.0, min(1.0, visual.progress_ratio))
+    if fill_w >= 2.0:
+      fill_rect = rl.Rectangle(layout.bar_x, layout.bar_y, fill_w, layout.bar_h)
+      rl.draw_rectangle_rounded(fill_rect, 0.5, 4, _rl_color(visual.accent_rgba, accent_alpha))
+
+    # Subtle tiny `SHD` pill in top-right corner when Shadow Mode is active
+    if visual.show_shadow_badge:
+      pill_rect = rl.Rectangle(
+        layout.shadow_pill_x,
+        layout.shadow_pill_y,
+        layout.shadow_pill_w,
+        layout.shadow_pill_h,
+      )
+      rl.draw_rectangle_rounded(pill_rect, 0.45, 4, _rl_color(COLOR_SHADOW_BG))
+      if self._font_semi_bold is not None:
+        shd_dims = measure_text_cached(self._font_semi_bold, "SHD", layout.shadow_font_size)
+        sx = layout.shadow_pill_x + (layout.shadow_pill_w - shd_dims.x) * 0.5
+        sy = layout.shadow_pill_y + (layout.shadow_pill_h - shd_dims.y) * 0.5
+        rl.draw_text_ex(
+          self._font_semi_bold,
+          "SHD",
+          rl.Vector2(sx, sy),
+          layout.shadow_font_size,
+          0,
+          _rl_color(COLOR_SHADOW_TEXT),
+        )

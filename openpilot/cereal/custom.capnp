@@ -705,5 +705,74 @@ struct CustomReserved17 @0xa30662f84033036c {
 struct CustomReserved18 @0xc86a3d38d13eb3ef {
 }
 
-struct CustomReserved19 @0xa4f1eb3323f5f582 {
+# BluePilot: Maverick Anticipatory Pilot fused state & health (claims CustomReserved19 slot).
+struct AnticipateState @0xa4f1eb3323f5f582 {
+  valid @0 :Bool;
+  enabled @1 :Bool;
+  shadowMode @2 :Bool;
+  actuate @3 :Bool;
+  state @4 :State;
+  stopKind @5 :StopKind;
+  lightState @6 :TrafficLightState;
+  mapDistM @7 :Float32;
+  visionDistM @8 :Float32;
+  fusedDistM @9 :Float32;
+  confidence @10 :Float32;
+  vTargetMps @11 :Float32;
+  aTargetMps2 @12 :Float32;
+  xVirtualStopM @13 :Float32;
+  shouldStop @14 :Bool;
+  activeNodeId @15 :Int64;
+  latchoutActive @16 :Bool;
+  watchdogMode @17 :WatchdogMode;
+  cpuTempC @18 :Float32;
+  inferMs @19 :Float32;
+  audioCue @20 :AudioCue;
+  reason @21 :Text;
+  curveVTargetMps @22 :Float32;
+  curveActive @23 :Bool;
+
+  enum State {
+    clear @0;
+    mapPreCoast @1;
+    visionConfirmedBraking @2;
+    yellowCommit @3;
+    stoppedHold @4;
+    driverReleasedLatchout @5;
+  }
+
+  enum StopKind {
+    none @0;
+    stopSign @1;
+    trafficSignal @2;
+    giveWay @3;
+    railwayCrossing @4;
+    pedestrianCrossing @5;
+    stoppedVehicle @6;
+  }
+
+  enum TrafficLightState {
+    unknown @0;
+    red @1;
+    yellow @2;
+    green @3;
+    redLeft @4;
+    greenLeft @5;
+    off @6;
+  }
+
+  enum WatchdogMode {
+    full10Hz @0;
+    throttled4Hz @1;
+    disabled @2;
+  }
+
+  enum AudioCue {
+    none @0;
+    softLockTick @1;
+    holdChime @2;
+    yellowCommitWarn @3;
+    watchdogDegraded @4;
+  }
 }
+# End BluePilot

@@ -23,6 +23,7 @@ from openpilot.selfdrive.ui.bp.mici.layouts.settings.visuals_mici import Visuals
 from openpilot.selfdrive.ui.bp.mici.layouts.settings.longitudinal_mici import LongitudinalLayoutMici
 from openpilot.selfdrive.ui.bp.mici.layouts.settings.lateral_mici import LateralLayoutMici
 from openpilot.selfdrive.ui.bp.mici.layouts.settings.jetlink_mici import JetlinkLayoutMici
+from openpilot.selfdrive.ui.bp.mici.layouts.settings.anticipate_mici import AnticipateSettingsMici
 
 
 class BluePilotBigButton(BigButtonBP):
@@ -113,6 +114,12 @@ class BluePilotLayoutMici(NavScroller):
     )
     jetlink_btn.set_click_callback(lambda: gui_app.push_widget(jetlink_panel))
 
+    anticipate_panel = AnticipateSettingsMici()
+    anticipate_btn = BluePilotBigButton(
+      tr("anticipate"), "", "icons_mici/settings/developer_icon.png", icon_size=80,
+    )
+    anticipate_btn.set_click_callback(lambda: gui_app.push_widget(anticipate_panel))
+
     self._scroller.add_widgets([
       self.enable_web_routes,
       self.show_web_routes_qr,
@@ -123,6 +130,7 @@ class BluePilotLayoutMici(NavScroller):
       self.primary_lateral_control,
       lat_btn,
       long_btn,
+      anticipate_btn,
       jetlink_btn,
       self.ui_debug_log,
       self.clear_model_cache,

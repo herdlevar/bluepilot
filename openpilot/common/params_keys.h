@@ -402,4 +402,18 @@ inline static std::unordered_map<std::string, ParamKeyAttributes> keys = {
     {"JetlinkChargeBoots", {PERSISTENT, JSON}},  // the Charge Phone guard's short-boot count (jetlink_adapter/charge_guard.py)
     {"Offroad_JetlinkChargeOff", {CLEAR_ON_MANAGER_START, JSON}},
     // End BluePilot
+
+    // BluePilot: Maverick Hybrid Smart OBD Power Manager & Anticipatory Pilot (all off/safe by default)
+    {"MaverickSmartPower", {PERSISTENT | BACKUP, BOOL, "0"}},
+    {"MaverickPowerHomeWindowMin", {PERSISTENT | BACKUP, INT, "12"}},
+    {"MaverickPowerAwayWindowSec", {PERSISTENT | BACKUP, INT, "120"}},
+    {"MaverickPowerMinVoltage", {PERSISTENT | BACKUP, FLOAT, "12.35"}},
+    {"MaverickPowerMaxOffroadWh", {PERSISTENT | BACKUP, FLOAT, "2.0"}},
+    {"MaverickDevStayAwake", {CLEAR_ON_IGNITION_ON, BOOL, "0"}},
+    {"AnticipateEnabled", {PERSISTENT | BACKUP, BOOL, "0"}},
+    {"AnticipateShadowMode", {PERSISTENT | BACKUP, BOOL, "1"}},
+    {"AnticipateHudEnabled", {PERSISTENT | BACKUP, BOOL, "0"}},
+    {"AnticipateRegenProfile", {PERSISTENT | BACKUP, INT, "0"}},
+    {"AnticipateOsmIndexPath", {PERSISTENT | BACKUP, STRING, "/data/media/0/osm/maverick_stops.sqlite"}},
+    // End BluePilot
 };

@@ -16,6 +16,11 @@ from openpilot.selfdrive.car.cruise import V_CRUISE_MAX, V_CRUISE_UNSET
 from openpilot.common.swaglog import cloudlog
 
 from openpilot.sunnypilot.selfdrive.controls.lib.longitudinal_planner import LongitudinalPlannerSP
+# BluePilot: Maverick Anticipatory Pilot virtual stop wall & curve speed envelope
+from openpilot.common.bluepilot import is_bluepilot
+if is_bluepilot():
+  from bluepilot.selfdrive.anticipate.long_hook import apply_anticipate_longitudinal
+# End BluePilot
 
 J_CRUISE_VALS = [1.6, 1.2, 0.8, 0.6]
 J_CRUISE_BP = [0., 10.0, 25., 40.]
@@ -118,6 +123,12 @@ class LongitudinalPlanner(LongitudinalPlannerSP):
     output_a_target, self.mpc.source, _ = min(candidates, key=lambda c: c[0])
     self.output_should_stop = any(should_stop for _, _, should_stop in candidates)
     self.output_a_target = np.clip(output_a_target, ACCEL_MIN, ACCEL_MAX)
+    # BluePilot: Maverick Anticipatory Pilot virtual stop wall (leadOne/curve retain top min-priority)
+    if is_bluepilot():
+      self.output_a_target, self.output_should_stop = apply_anticipate_longitudinal(
+        sm, self.CP, v_ego, float(self.output_a_target), self.output_should_stop, ACCEL_MIN, ACCEL_MAX
+      )
+    # End BluePilot
 
     self.v_desired_filter.x = self.v_desired_filter.x + self.dt * (self.output_a_target + a_prev) / 2.0
 
