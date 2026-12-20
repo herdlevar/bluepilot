@@ -1,0 +1,482 @@
+"""Unit tests for flywheel/teacher_trainer.py (Teacher QA, YOLO dataset export, 4-gate promotion, hot-push/rollback)."""
+from __future__ import annotations
+
+from datetime import datetime
+import json
+from pathlib import Path
+import tempfile
+import unittest
+from zoneinfo import ZoneInfo
+
+import numpy as np
+
+from bluepilot.selfdrive.anticipate.model_tools import COMMA4_STAGE1_INPUT_HW, compute_sha256, verify_manifest
+from flywheel.config import FlywheelConfig
+from flywheel.gpu_lock import GpuBusyError, NightOwlWindowError, PoliteGpuGuard
+from flywheel.storage import FlywheelDB, ensure_directories
+from flywheel.teacher_trainer import (
+  box_norm_to_yolo_line,
+  evaluate_promotion_decision,
+  export_approved_dataset,
+  hot_push_model,
+  normalize_box_dict,
+  probe_device_voltage_v,
+  rollback_model,
+  run_night_owl_cycle,
+  run_teacher_pass,
+  train_and_evaluate_student,
+)
+
+
+def _write_dummy_png(path: Path, color: tuple[int, int, int] = (80, 90, 100)) -> Path:
+  """Write a tiny valid RGB PNG (via Pillow if installed, else minimal bytes)."""
+  path.parent.mkdir(parents=True, exist_ok=True)
+  try:
+    from PIL import Image  # type: ignore[import-not-found]
+    arr = np.full((32, 64, 3), color, dtype=np.uint8)
+    Image.fromarray(arr).save(path)
+  except ImportError:
+    path.write_bytes(b"\x89PNG\r\n\x1a\nDUMMY")
+  return path
+
+
+def _make_test_cfg(root: Path, **overrides: object) -> FlywheelConfig:
+  kwargs: dict[str, object] = {
+    "hot_root": root / "hot",
+    "cold_routes_root": root / "cold",
+    "gpu_lock_file": root / "locks" / "gpu_work.lock",
+    "miner_guard_dir": root / "no_miner_guard",
+    "min_approved_for_retrain": 4,
+  }
+  kwargs.update(overrides)
+  return FlywheelConfig(**kwargs)  # type: ignore[arg-type]
+
+
+def _make_guard(cfg: FlywheelConfig, *, hour_pt: int = 2, running_procs: tuple[str, ...] = ()) -> PoliteGpuGuard:
+  tz = ZoneInfo("America/Los_Angeles")
+  fixed_now = datetime(2026, 12, 20, hour_pt, 30, 0, tzinfo=tz)
+  return PoliteGpuGuard(
+    cfg,
+    use_miner_guard=False,
+    process_lister=lambda: list(running_procs),
+    now_fn=lambda: fixed_now,
+  )
+
+
+class TestTeacherPass(unittest.TestCase):
+  def test_teacher_acquires_gpu_lock_runs_visual_qa_on_ambiguous_clips(self) -> None:
+    with tempfile.TemporaryDirectory() as tmp:
+      root = Path(tmp)
+      cfg = _make_test_cfg(root)
+      ensure_directories(cfg, include_cold=False)
+      img_clean = _write_dummy_png(cfg.mined_dir / "clean_stop.png")
+      img_ambig = _write_dummy_png(cfg.mined_dir / "night_glare_w3_1.png")
+
+      with FlywheelDB(cfg.db_path) as db:
+        db.add_mined_clip("clip_clean", "seg_001", 10, "unmapped_vision_hit", img_clean)
+        db.add_mined_clip("clip_ambig", "seg_001", 42, "osm_hit_vision_miss", img_ambig)
+
+        lock_seen_active = False
+        qa_called_for: list[str] = []
+
+        def _mock_teacher(img_path: Path, clip: dict[str, object], _cfg: FlywheelConfig) -> list[dict[str, object]]:
+          nonlocal lock_seen_active
+          if cfg.gpu_lock_file.is_file():
+            lock_seen_active = True
+          if clip["clip_id"] == "clip_clean":
+            return [{"cls": "stop_sign", "confidence": 0.93, "bbox_norm": [0.55, 0.35, 0.62, 0.48], "source": "yolo11x"}]
+          return [{"cls": "traffic_light_yellow", "confidence": 0.38, "bbox_norm": [0.60, 0.40, 0.66, 0.50], "source": "yolo11x"}]
+
+        def _mock_qa(
+          _img_path: Path,
+          clip: dict[str, object],
+          _proposals: list[dict[str, object]],
+          _cfg: FlywheelConfig,
+        ) -> list[dict[str, object]]:
+          qa_called_for.append(str(clip["clip_id"]))
+          # Visual QA correctly identifies a WA Stop Ahead yellow diamond (W3-1) instead of yellow light
+          return [{
+            "cls": "stop_ahead_w3_1",
+            "confidence": 0.88,
+            "bbox_norm": [0.60, 0.40, 0.66, 0.50],
+            "source": "gemini_qa",
+            "qa_note": "Yellow diamond W3-1 Stop Ahead sign",
+          }]
+
+        guard = _make_guard(cfg, hour_pt=2)
+        res = run_teacher_pass(
+          db,
+          cfg,
+          force_manual=False,
+          gpu_guard=guard,
+          teacher_backend=_mock_teacher,
+          visual_qa_hook=_mock_qa,
+        )
+        self.assertEqual(res.status, "completed")
+        self.assertTrue(lock_seen_active)
+        self.assertFalse(cfg.gpu_lock_file.exists())  # lock released cleanly
+        self.assertEqual(res.items_queued, 2)
+        self.assertEqual(res.qa_refined_clips, 1)
+        self.assertEqual(qa_called_for, ["clip_ambig"])
+
+        rev_ambig = db.get_review_item("rev_clip_ambig")
+        assert rev_ambig is not None
+        self.assertEqual(rev_ambig["status"], "pending")
+        self.assertEqual(rev_ambig["proposed_boxes"][0]["cls"], "stop_ahead_w3_1")
+        self.assertEqual(rev_ambig["proposed_boxes"][0]["class_id"], cfg.class_to_id["stop_ahead_w3_1"])
+
+        # Second pass sees no unqueued clips -> noop without touching GPU
+        res2 = run_teacher_pass(db, cfg, gpu_guard=guard, teacher_backend=_mock_teacher)
+        self.assertEqual(res2.status, "noop")
+        self.assertEqual(res2.items_queued, 0)
+
+  def test_teacher_enforces_night_owl_window_and_wow_backoff(self) -> None:
+    with tempfile.TemporaryDirectory() as tmp:
+      root = Path(tmp)
+      cfg = _make_test_cfg(root)
+      ensure_directories(cfg, include_cold=False)
+      img = _write_dummy_png(cfg.mined_dir / "frame.png")
+
+      with FlywheelDB(cfg.db_path) as db:
+        db.add_mined_clip("clip_1", "seg_1", 1, "gas_override", img)
+
+        daytime_guard = _make_guard(cfg, hour_pt=14)
+        with self.assertRaises(NightOwlWindowError):
+          run_teacher_pass(db, cfg, force_manual=False, gpu_guard=daytime_guard, teacher_backend=lambda *_: [])
+
+        wow_guard = _make_guard(cfg, hour_pt=2, running_procs=("Wow.exe",))
+        with self.assertRaises(GpuBusyError):
+          run_teacher_pass(db, cfg, force_manual=True, gpu_guard=wow_guard, teacher_backend=lambda *_: [])
+
+        # force_manual=True succeeds during daytime when GPU is idle
+        res = run_teacher_pass(db, cfg, force_manual=True, gpu_guard=daytime_guard, teacher_backend=lambda *_: [])
+        self.assertEqual(res.status, "completed")
+        self.assertEqual(res.items_queued, 1)
+
+
+class TestDatasetExport(unittest.TestCase):
+  def test_export_writes_yolo_labels_empty_hard_negatives_golden_and_replay_buffer(self) -> None:
+    with tempfile.TemporaryDirectory() as tmp:
+      root = Path(tmp)
+      cfg = _make_test_cfg(root)
+      ensure_directories(cfg, include_cold=False)
+
+      # Seed replay buffer sample to prevent catastrophic forgetting
+      replay_dir = root / "replay_buf"
+      _write_dummy_png(replay_dir / "images" / "coco_stop_01.png")
+      (replay_dir / "labels").mkdir(parents=True, exist_ok=True)
+      (replay_dir / "labels" / "coco_stop_01.txt").write_text("0 0.500000 0.500000 0.100000 0.100000\n", encoding="utf-8")
+
+      with FlywheelDB(cfg.db_path) as db:
+        # 5 approved train items, 2 hard negatives (OM-3 yellow markers), 2 frozen golden items, 1 rejected
+        for i in range(5):
+          p = _write_dummy_png(cfg.mined_dir / f"pos_{i}.png")
+          db.add_review_item(
+            f"item_pos_{i}",
+            f"clip_pos_{i}",
+            p,
+            "unmapped_vision_hit",
+            proposed_boxes=[{"cls": "stop_sign", "confidence": 0.9, "bbox_norm": [0.4, 0.3, 0.5, 0.5]}],
+            status="pending",
+            split="train",
+          )
+          db.decide_review_item(f"item_pos_{i}", "approved")
+
+        for i in range(2):
+          p = _write_dummy_png(cfg.mined_dir / f"neg_{i}.png")
+          db.add_review_item(
+            f"item_neg_{i}",
+            f"clip_neg_{i}",
+            p,
+            "borderline_or_hard_negative",
+            proposed_boxes=[{"cls": "traffic_light_yellow", "confidence": 0.31, "bbox_norm": [0.7, 0.4, 0.74, 0.48]}],
+            status="pending",
+            split="train",
+          )
+          db.decide_review_item(f"item_neg_{i}", "hard_negative")
+
+        for i in range(2):
+          p = _write_dummy_png(cfg.mined_dir / f"gold_{i}.png")
+          db.add_review_item(
+            f"item_gold_{i}",
+            f"clip_gold_{i}",
+            p,
+            "osm_hit_vision_miss",
+            approved_boxes=[{"cls": "stop_ahead_w3_1", "confidence": 1.0, "bbox_norm": [0.6, 0.4, 0.7, 0.55]}],
+            status="approved",
+            split="golden",
+          )
+
+        p_rej = _write_dummy_png(cfg.mined_dir / "rej.png")
+        db.add_review_item("item_rej", "clip_rej", p_rej, "borderline", status="rejected", split="train")
+
+        exp = export_approved_dataset(db, cfg, val_ratio=0.25, replay_buffer_dir=replay_dir)
+        self.assertEqual(exp.golden_count, 2)
+        self.assertEqual(exp.approved_count, 7)       # 5 train/val + 2 golden
+        self.assertEqual(exp.hard_negative_count, 2)
+        self.assertEqual(exp.replay_buffer_count, 1)
+        self.assertGreaterEqual(exp.train_count, 4)
+        self.assertGreaterEqual(exp.val_count, 1)
+
+        # Verify frozen golden items NEVER leaked into train/val
+        train_files = {p.name for p in (cfg.dataset_dir / "images" / "train").iterdir()}
+        val_files = {p.name for p in (cfg.dataset_dir / "images" / "val").iterdir()}
+        golden_files = {p.name for p in (cfg.dataset_dir / "images" / "golden").iterdir()}
+        self.assertEqual(len(golden_files), 2)
+        self.assertTrue(all("item_gold_" not in f for f in train_files | val_files))
+        self.assertIn("replay_coco_stop_01.png", train_files)
+        self.assertTrue(all("item_rej" not in f for f in train_files | val_files | golden_files))
+
+        # Verify hard negatives wrote EMPTY .txt label files
+        neg_labels = list((cfg.dataset_dir / "labels").rglob("item_neg_*.txt"))
+        self.assertEqual(len(neg_labels), 2)
+        for lbl in neg_labels:
+          self.assertEqual(lbl.read_text(encoding="utf-8"), "")
+
+        # Verify positive label format (cls cx cy w h)
+        gold_labels = list((cfg.dataset_dir / "labels" / "golden").glob("item_gold_*.txt"))
+        self.assertEqual(len(gold_labels), 2)
+        parts = gold_labels[0].read_text(encoding="utf-8").strip().split()
+        self.assertEqual(len(parts), 5)
+        self.assertEqual(int(parts[0]), cfg.class_to_id["stop_ahead_w3_1"])
+        self.assertAlmostEqual(float(parts[1]), 0.65, places=4)
+
+        # Verify dataset.yaml
+        yaml_txt = Path(exp.dataset_yaml).read_text(encoding="utf-8")
+        self.assertIn("nc: 8", yaml_txt)
+        self.assertIn("0: stop_sign", yaml_txt)
+        self.assertIn("1: stop_ahead_w3_1", yaml_txt)
+        self.assertIn("test: images/golden", yaml_txt)
+
+
+class TestStudentTrainAndPromotion(unittest.TestCase):
+  def test_promotion_decision_rules(self) -> None:
+    # Strictly better + zero FP regression + 4 gates pass -> PROMOTE
+    ok, gates, better, no_fp, _ = evaluate_promotion_decision(
+      {"map50": 0.91, "recall": 0.93, "fp_rate": 0.0, "gates_passed": True},
+      {"map50": 0.85, "recall": 0.88, "fp_rate": 0.0, "gates_passed": True},
+    )
+    self.assertTrue(ok and gates and better and no_fp)
+
+    # Higher mAP but ANY FP regression -> REJECT
+    ok_fp, _, _, no_fp_fail, reason_fp = evaluate_promotion_decision(
+      {"map50": 0.95, "recall": 0.96, "fp_rate": 0.02, "gates_passed": True},
+      {"map50": 0.85, "recall": 0.88, "fp_rate": 0.0, "gates_passed": True},
+    )
+    self.assertFalse(ok_fp)
+    self.assertFalse(no_fp_fail)
+    self.assertIn("fp_regression", reason_fp)
+
+    # Same/lower mAP -> REJECT
+    ok_flat, _, better_flat, _, _ = evaluate_promotion_decision(
+      {"map50": 0.85, "recall": 0.88, "fp_rate": 0.0, "gates_passed": True},
+      {"map50": 0.85, "recall": 0.88, "fp_rate": 0.0, "gates_passed": True},
+    )
+    self.assertFalse(ok_flat)
+    self.assertFalse(better_flat)
+
+    # Replay gate failure -> REJECT
+    ok_gate, gates_ok, _, _, _ = evaluate_promotion_decision(
+      {"map50": 0.99, "recall": 0.99, "fp_rate": 0.0, "gates_passed": False},
+      {"map50": 0.80, "recall": 0.80, "fp_rate": 0.0, "gates_passed": True},
+    )
+    self.assertFalse(ok_gate)
+    self.assertFalse(gates_ok)
+
+  def test_student_train_evaluates_and_records_versions(self) -> None:
+    with tempfile.TemporaryDirectory() as tmp:
+      root = Path(tmp)
+      cfg = _make_test_cfg(root, min_approved_for_retrain=4)
+      ensure_directories(cfg, include_cold=False)
+      guard = _make_guard(cfg, hour_pt=3)
+
+      with FlywheelDB(cfg.db_path) as db:
+        # Insufficient samples -> skipped before acquiring GPU
+        skip_res = train_and_evaluate_student(db, cfg, gpu_guard=guard)
+        self.assertEqual(skip_res.status, "skipped_insufficient_data")
+
+        # Add 4 approved + 1 golden sample
+        for i in range(4):
+          p = _write_dummy_png(cfg.mined_dir / f"tr_{i}.png")
+          db.add_review_item(
+            f"rev_{i}", f"c_{i}", p, "unmapped_vision_hit",
+            approved_boxes=[{"cls": "stop_sign", "confidence": 1.0, "bbox_norm": [0.4, 0.3, 0.5, 0.5]}],
+            status="approved", split="train",
+          )
+        p_g = _write_dummy_png(cfg.mined_dir / "gold.png")
+        db.add_review_item(
+          "rev_g", "c_g", p_g, "osm_hit_vision_miss",
+          approved_boxes=[{"cls": "stop_sign", "confidence": 1.0, "bbox_norm": [0.4, 0.3, 0.5, 0.5]}],
+          status="approved", split="golden",
+        )
+
+        def _fake_train(
+          _ds: object,
+          ver_dir: Path,
+          c: FlywheelConfig,
+          imgsz: tuple[int, int],
+          _epochs: int,
+        ) -> tuple[Path, dict[str, object]]:
+          self.assertEqual(imgsz, COMMA4_STAGE1_INPUT_HW)
+          out = ver_dir / c.device_model_filename
+          out.write_bytes(f"ONNX_WEIGHTS_{ver_dir.name}".encode())
+          return out, {"train_loss": 0.42}
+
+        # Version v001: baseline promoted
+        res1 = train_and_evaluate_student(
+          db, cfg, gpu_guard=guard, train_backend=_fake_train,
+          eval_backend=lambda *_: {"map50": 0.84, "recall": 0.86, "fp_rate": 0.0, "gates_passed": True},
+        )
+        self.assertEqual(res1.status, "completed")
+        self.assertEqual(res1.version_id, "v001")
+        self.assertTrue(res1.should_promote)
+        self.assertEqual(res1.sha256, compute_sha256(Path(res1.onnx_path)))
+        db.set_active_model_version("v001", promoted=True)
+
+        # Version v002: FP regression -> NOT promoted
+        res2 = train_and_evaluate_student(
+          db, cfg, gpu_guard=guard, train_backend=_fake_train,
+          eval_backend=lambda *_: {"map50": 0.92, "recall": 0.94, "fp_rate": 0.05, "gates_passed": True},
+        )
+        self.assertEqual(res2.version_id, "v002")
+        self.assertFalse(res2.should_promote)
+        self.assertFalse(res2.zero_fp_regression)
+
+        # Version v003: strictly better mAP + 0 FP regression -> PROMOTED
+        res3 = train_and_evaluate_student(
+          db, cfg, gpu_guard=guard, train_backend=_fake_train,
+          eval_backend=lambda *_: {"map50": 0.93, "recall": 0.95, "fp_rate": 0.0, "gates_passed": True},
+        )
+        self.assertEqual(res3.version_id, "v003")
+        self.assertTrue(res3.should_promote)
+
+        # Verify model_manifest.json was generated with matching SHA256
+        manifest_path = cfg.models_dir / "model_manifest.json"
+        self.assertTrue(manifest_path.is_file())
+        manifest_data = json.loads(manifest_path.read_text(encoding="utf-8"))
+        self.assertEqual(manifest_data["artifacts"][0]["sha256"], res3.sha256)
+        self.assertEqual(manifest_data["artifacts"][0]["input_shape"], [1, 3, 192, 384])
+
+
+class TestHotPushAndRollback(unittest.TestCase):
+  def test_voltage_gate_sha256_mismatch_atomic_hot_push_and_rollback(self) -> None:
+    with tempfile.TemporaryDirectory() as tmp:
+      root = Path(tmp)
+      cfg = _make_test_cfg(root)
+      ensure_directories(cfg, include_cold=False)
+
+      v1_path = cfg.models_dir / "v001" / cfg.device_model_filename
+      v2_path = cfg.models_dir / "v002" / cfg.device_model_filename
+      v1_path.parent.mkdir(parents=True, exist_ok=True)
+      v2_path.parent.mkdir(parents=True, exist_ok=True)
+      v1_path.write_bytes(b"MODEL_V001_BYTES")
+      v2_path.write_bytes(b"MODEL_V002_BETTER_BYTES")
+      sha_v1 = compute_sha256(v1_path)
+      sha_v2 = compute_sha256(v2_path)
+
+      with FlywheelDB(cfg.db_path) as db:
+        db.add_model_version("v001", v1_path, sha_v1, gates_passed=True, promoted=True, active_on_device=True)
+        db.add_model_version("v002", v2_path, sha_v2, gates_passed=True, promoted=True, active_on_device=False)
+        db.add_model_version("v003_bad", v2_path, sha_v2, gates_passed=False, promoted=False, active_on_device=False)
+
+        # 1. Reject unpromoted/failed-gate version
+        bad_gate = hot_push_model(db, cfg, "v003_bad", voltage_probe=lambda _c: 12.60)
+        self.assertFalse(bad_gate.ok)
+        self.assertEqual(bad_gate.reason, "model_failed_gates")
+
+        # 2. Reject low 12V battery (< 12.45V) and log voltage reading
+        low_v = hot_push_model(db, cfg, "v002", voltage_probe=lambda _c: 12.38)
+        self.assertFalse(low_v.ok)
+        self.assertIn("battery_too_low", low_v.reason)
+        latest_v = db.get_latest_voltage()
+        assert latest_v is not None
+        self.assertEqual(latest_v["voltage_mv"], 12380)
+
+        # 3. Reject device SHA256 mismatch and clean up .new without swapping
+        ssh_cmds_bad: list[str] = []
+
+        def _ssh_bad_sha(_c: FlywheelConfig, script: str) -> tuple[int, str, str]:
+          ssh_cmds_bad.append(script)
+          if "sha256sum" in script:
+            return 0, "000000000000deadbeef  /data/media/0/models/yolo11n_192x384_fp32.onnx.new\n", ""
+          return 0, "", ""
+
+        bad_sha = hot_push_model(
+          db, cfg, "v002",
+          ssh_runner=_ssh_bad_sha,
+          scp_runner=lambda _c, _l, _r: (0, "", ""),
+          voltage_probe=lambda _c: 12.55,
+        )
+        self.assertFalse(bad_sha.ok)
+        self.assertIn("device_sha256_mismatch", bad_sha.reason)
+        self.assertTrue(any("rm -f" in cmd for cmd in ssh_cmds_bad))
+        self.assertEqual(db.get_active_model_version()["version_id"], "v001")  # type: ignore[index]
+
+        # 4. Successful atomic hot-push (stages .new -> verifies SHA256 -> backs up .prev.onnx -> mv -f -> updates DB)
+        ssh_cmds: list[str] = []
+        scp_uploads: list[tuple[str, str]] = []
+
+        def _ssh_ok(_c: FlywheelConfig, script: str) -> tuple[int, str, str]:
+          ssh_cmds.append(script)
+          if "sha256sum" in script and ".new" in script:
+            return 0, f"{sha_v2}  /data/media/0/models/yolo11n_192x384_fp32.onnx.new\n", ""
+          if "VOLTAGE_MV" in script:
+            return 0, "VOLTAGE_MV=12540\n", ""
+          if ".prev.onnx" in script and "sha256sum" in script:
+            return 0, f"{sha_v1}  /data/media/0/models/yolo11n_192x384_fp32.onnx\n", ""
+          return 0, "", ""
+
+        def _scp_ok(_c: FlywheelConfig, local_p: Path, remote_p: str) -> tuple[int, str, str]:
+          scp_uploads.append((local_p.name, remote_p))
+          return 0, "", ""
+
+        # Also verify SSH voltage parser directly
+        self.assertAlmostEqual(probe_device_voltage_v(cfg, ssh_runner=_ssh_ok) or 0.0, 12.54, places=3)
+
+        ok_push = hot_push_model(db, cfg, "v002", ssh_runner=_ssh_ok, scp_runner=_scp_ok)
+        self.assertTrue(ok_push.ok, ok_push.reason)
+        self.assertEqual(ok_push.device_sha256, sha_v2)
+        self.assertEqual(ok_push.backup_path, "/data/media/0/models/yolo11n_192x384_fp32.prev.onnx")
+        self.assertEqual(scp_uploads[0][1], "/data/media/0/models/yolo11n_192x384_fp32.onnx.new")
+        self.assertEqual(scp_uploads[1][1], "/data/media/0/models/model_manifest.json")
+        self.assertTrue(any(".prev.onnx" in c and "mv -f" in c for c in ssh_cmds))
+        self.assertEqual(db.get_active_model_version()["version_id"], "v002")  # type: ignore[index]
+
+        # Local manifest verifies cleanly against v002 copied next to it
+        (cfg.models_dir / cfg.device_model_filename).write_bytes(v2_path.read_bytes())
+        self.assertTrue(verify_manifest(cfg.models_dir / "model_manifest.json").ok)
+
+        # 5. Atomic rollback restores .prev.onnx -> active and flips DB back to v001
+        rb = rollback_model(db, cfg, ssh_runner=_ssh_ok, voltage_probe=lambda _c: 12.52)
+        self.assertTrue(rb.ok, rb.reason)
+        self.assertEqual(rb.version_id, "v001")
+        self.assertEqual(rb.device_sha256, sha_v1)
+        self.assertEqual(db.get_active_model_version()["version_id"], "v001")  # type: ignore[index]
+
+
+class TestNightOwlCycleAndHelpers(unittest.TestCase):
+  def test_night_owl_defers_politely_outside_window(self) -> None:
+    with tempfile.TemporaryDirectory() as tmp:
+      root = Path(tmp)
+      cfg = _make_test_cfg(root)
+      ensure_directories(cfg, include_cold=False)
+      img = _write_dummy_png(cfg.mined_dir / "a.png")
+      with FlywheelDB(cfg.db_path) as db:
+        db.add_mined_clip("c1", "s1", 1, "gas_override", img)
+        summary = run_night_owl_cycle(db, cfg, force_manual=False, gpu_guard=_make_guard(cfg, hour_pt=15))
+        self.assertEqual(summary["status"], "deferred")
+        self.assertIn("outside Night Owl window", summary["reason"])
+
+  def test_box_normalization_and_yolo_conversion(self) -> None:
+    cfg = FlywheelConfig()
+    b = normalize_box_dict({"cls": "stop_sign", "yolo_xywh": [0.5, 0.5, 0.2, 0.4], "confidence": 0.85}, cfg)
+    assert b is not None
+    self.assertEqual(b["bbox_norm"], [0.4, 0.3, 0.6, 0.7])
+    line = box_norm_to_yolo_line(b, cfg)
+    self.assertEqual(line, "0 0.500000 0.500000 0.200000 0.400000")
+    self.assertIsNone(normalize_box_dict({"cls": "unknown_class", "bbox_norm": [0.1, 0.1, 0.2, 0.2]}, cfg))
+    self.assertIsNone(normalize_box_dict({"cls": "stop_sign", "bbox_norm": [0.5, 0.5, 0.5, 0.5]}, cfg))
+
+
+if __name__ == "__main__":
+  unittest.main()

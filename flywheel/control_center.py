@@ -1,0 +1,1513 @@
+"""Maverick Continuous Self-Improving Flywheel — Local Web Control Center (:8095).
+
+Stdlib-only, zero-CDN, dark-mode local web UI and JSON REST API providing:
+1. Review Queue (`/api/review/next`, `/api/review/<id>/decide`, `/media/<clip>`)
+   with interactive HTML5 canvas & keyboard shortcuts (`A`, `R`, `N`, `S`, Left/Right).
+2. Models & Replay Gates (`/api/models`, `/api/actions/run-teacher`,
+   `/api/actions/retrain`, `/api/actions/hot-push`, `/api/actions/rollback`).
+3. BluePilot & OSM Sync (`/api/sync`, `/api/actions/check-bluepilot`,
+   `/api/actions/refresh-osm`) with copy-ready deploy command (never auto-deploys code).
+4. Maverick Health (`/api/health`) with SVG 12V voltage trend, synced miles,
+   D:\\ & Z:\\ disk usage, and live `gpu_work.lock` / Doomsday miner status.
+"""
+from __future__ import annotations
+
+import argparse
+from collections.abc import Callable
+from dataclasses import is_dataclass
+from http import HTTPStatus
+from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
+import importlib
+import json
+import mimetypes
+from pathlib import Path
+import queue
+import shutil
+import threading
+import time
+from typing import Any
+from urllib.parse import parse_qs, unquote, urlparse
+import uuid
+
+from flywheel.config import FlywheelConfig
+from flywheel.gpu_lock import PoliteGpuGuard
+from flywheel.storage import (
+  FlywheelDB,
+  VALID_REVIEW_SPLITS,
+  VALID_REVIEW_STATUSES,
+  ensure_directories,
+  utc_now_iso,
+)
+
+DEFAULT_CONTROL_CENTER_HOST = "127.0.0.1"
+DEFAULT_CONTROL_CENTER_PORT = 8095
+MAX_JSON_BODY_BYTES = 1_048_576  # 1 MiB
+ALLOWED_MEDIA_EXTS = frozenset({".png", ".jpg", ".jpeg", ".webp", ".bmp"})
+
+ACTION_NAMES = frozenset({
+  "run-teacher",
+  "retrain",
+  "hot-push",
+  "rollback",
+  "check-bluepilot",
+  "refresh-osm",
+})
+
+
+def get_disk_usage(path: Path) -> dict[str, Any]:
+  """Return GB disk-usage metrics for ``path`` (walking up to existing ancestor if needed)."""
+  target = Path(path)
+  probe = target
+  while not probe.exists():
+    parent = probe.parent
+    if parent == probe:
+      break
+    probe = parent
+
+  if not probe.exists():
+    return {
+      "path": str(target),
+      "available": False,
+      "total_gb": 0.0,
+      "used_gb": 0.0,
+      "free_gb": 0.0,
+      "used_pct": 0.0,
+    }
+  try:
+    usage = shutil.disk_usage(probe)
+    gb = 1024.0 ** 3
+    total_gb = round(usage.total / gb, 2)
+    used_gb = round(usage.used / gb, 2)
+    free_gb = round(usage.free / gb, 2)
+    used_pct = round((usage.used / usage.total) * 100.0, 1) if usage.total > 0 else 0.0
+    return {
+      "path": str(target),
+      "available": True,
+      "total_gb": total_gb,
+      "used_gb": used_gb,
+      "free_gb": free_gb,
+      "used_pct": used_pct,
+    }
+  except OSError:
+    return {
+      "path": str(target),
+      "available": False,
+      "total_gb": 0.0,
+      "used_gb": 0.0,
+      "free_gb": 0.0,
+      "used_pct": 0.0,
+    }
+
+
+def _relabel_boxes(boxes: list[dict[str, Any]], new_class: str) -> list[dict[str, Any]]:
+  """Relabel proposed boxes to ``new_class`` (or create a centered placeholder box if empty)."""
+  if not boxes:
+    return [{
+      "cls": new_class,
+      "confidence": 1.0,
+      "bbox_norm": [0.35, 0.30, 0.65, 0.65],
+      "source": "human_shortcut",
+    }]
+  updated: list[dict[str, Any]] = []
+  for box in boxes:
+    if isinstance(box, dict):
+      copy = dict(box)
+      copy["cls"] = new_class
+      copy["source"] = "human_relabel"
+      updated.append(copy)
+  return updated
+
+
+def _build_safe_deploy_command(cfg: FlywheelConfig, latest_sync: dict[str, Any] | None) -> str:
+  if latest_sync:
+    summary = latest_sync.get("summary")
+    if isinstance(summary, dict) and summary.get("deploy_command"):
+      return str(summary["deploy_command"])
+  branch = "maverick-anticipate"
+  if latest_sync and latest_sync.get("test_branch"):
+    branch = str(latest_sync["test_branch"])
+  return (
+    f"powershell -ExecutionPolicy Bypass -File scripts/maverick_ssh_tools.ps1 "
+    f"-Action Deploy -CommaIp {cfg.comma_ip} -Branch {branch}"
+  )
+
+
+def _resolve_callable(module_name: str, candidate_names: tuple[str, ...]) -> Callable[..., Any]:
+  mod = importlib.import_module(module_name)
+  for attr in candidate_names:
+    fn = getattr(mod, attr, None)
+    if callable(fn):
+      return fn
+  raise RuntimeError(f"Module {module_name} does not expose any of {candidate_names}")
+
+
+def _default_action_handlers(
+  db: FlywheelDB,
+  cfg: FlywheelConfig,
+  gpu_guard: PoliteGpuGuard,
+) -> dict[str, Callable[[dict[str, Any]], Any]]:
+  """Lazy default dispatchers into Flywheel worker modules (never auto-deploys code)."""
+
+  def _run_teacher(payload: dict[str, Any]) -> Any:
+    fn = _resolve_callable("flywheel.teacher_trainer", ("run_teacher_pass",))
+    force = bool(payload.get("force_manual", True))
+    return fn(db, cfg, force_manual=force, gpu_guard=gpu_guard)
+
+  def _retrain(payload: dict[str, Any]) -> Any:
+    fn = _resolve_callable("flywheel.teacher_trainer", ("train_and_evaluate_student",))
+    force = bool(payload.get("force_manual", True))
+    return fn(db, cfg, force_manual=force, gpu_guard=gpu_guard)
+
+  def _hot_push(payload: dict[str, Any]) -> Any:
+    fn = _resolve_callable("flywheel.teacher_trainer", ("hot_push_model",))
+    version_id = payload.get("version_id")
+    if not version_id:
+      versions = db.list_model_versions(limit=50)
+      green = next((v for v in versions if v.get("gates_passed")), None)
+      if green is None:
+        raise RuntimeError("No model version with gates_passed=True available to hot-push")
+      version_id = green["version_id"]
+    return fn(db, cfg, str(version_id))
+
+  def _rollback(_payload: dict[str, Any]) -> Any:
+    fn = _resolve_callable("flywheel.teacher_trainer", ("rollback_model",))
+    return fn(db, cfg)
+
+  def _check_bluepilot(_payload: dict[str, Any]) -> Any:
+    fn = _resolve_callable("flywheel.bluepilot_sync", ("run_bluepilot_sync", "sync_bluepilot", "check_upstream"))
+    return fn(db, cfg)
+
+  def _refresh_osm(_payload: dict[str, Any]) -> Any:
+    fn = _resolve_callable("flywheel.osm_refresh", ("run_osm_refresh", "refresh_osm"))
+    return fn(db, cfg)
+
+  return {
+    "run-teacher": _run_teacher,
+    "retrain": _retrain,
+    "hot-push": _hot_push,
+    "rollback": _rollback,
+    "check-bluepilot": _check_bluepilot,
+    "refresh-osm": _refresh_osm,
+  }
+
+
+class BackgroundJobManager:
+  """Serialized daemon worker queue for 1-click Control Center background actions."""
+
+  def __init__(self, handlers: dict[str, Callable[[dict[str, Any]], Any]], *, max_history: int = 50) -> None:
+    self._handlers = dict(handlers)
+    self._max_history = max(10, int(max_history))
+    self._lock = threading.Lock()
+    self._jobs: dict[str, dict[str, Any]] = {}
+    self._order: list[str] = []
+    self._queue: queue.Queue[str | None] = queue.Queue()
+    self._stop_event = threading.Event()
+    self._thread: threading.Thread | None = None
+
+  def start(self) -> None:
+    with self._lock:
+      if self._thread is not None and self._thread.is_alive():
+        return
+      self._stop_event.clear()
+      self._thread = threading.Thread(target=self._worker_loop, name="flywheel_job_worker", daemon=True)
+      self._thread.start()
+
+  def stop(self, timeout_s: float = 3.0) -> None:
+    self._stop_event.set()
+    self._queue.put(None)
+    thread = self._thread
+    if thread is not None and thread.is_alive():
+      thread.join(timeout=timeout_s)
+    self._thread = None
+
+  def submit(self, action: str, payload: dict[str, Any] | None = None) -> dict[str, Any]:
+    if action not in self._handlers:
+      raise KeyError(f"Unknown action: {action}")
+    req_payload = dict(payload or {})
+    job_id = f"{action}-{uuid.uuid4().hex[:8]}"
+    record: dict[str, Any] = {
+      "job_id": job_id,
+      "action": action,
+      "payload": req_payload,
+      "status": "queued",
+      "created_at": utc_now_iso(),
+      "started_at": None,
+      "finished_at": None,
+      "duration_s": None,
+      "result": None,
+      "error": None,
+    }
+    with self._lock:
+      self._jobs[job_id] = record
+      self._order.insert(0, job_id)
+      while len(self._order) > self._max_history:
+        stale_id = self._order.pop()
+        self._jobs.pop(stale_id, None)
+    self._queue.put(job_id)
+    return dict(record)
+
+  def get_job(self, job_id: str) -> dict[str, Any] | None:
+    with self._lock:
+      rec = self._jobs.get(job_id)
+      return dict(rec) if rec is not None else None
+
+  def list_jobs(self, *, limit: int = 20) -> list[dict[str, Any]]:
+    with self._lock:
+      ids = self._order[:max(1, int(limit))]
+      return [dict(self._jobs[jid]) for jid in ids if jid in self._jobs]
+
+  def wait_for_idle(self, timeout_s: float = 5.0) -> bool:
+    deadline = time.monotonic() + max(0.0, float(timeout_s))
+    while time.monotonic() < deadline:
+      with self._lock:
+        busy = any(j["status"] in ("queued", "running") for j in self._jobs.values())
+      if not busy:
+        return True
+      time.sleep(0.02)
+    return False
+
+  def _worker_loop(self) -> None:
+    while not self._stop_event.is_set():
+      try:
+        job_id = self._queue.get(timeout=0.1)
+      except queue.Empty:
+        continue
+      if job_id is None:
+        self._queue.task_done()
+        break
+
+      with self._lock:
+        rec = self._jobs.get(job_id)
+        if rec is None:
+          self._queue.task_done()
+          continue
+        rec["status"] = "running"
+        rec["started_at"] = utc_now_iso()
+        action = rec["action"]
+        payload = dict(rec["payload"])
+
+      t0 = time.monotonic()
+      handler = self._handlers[action]
+      try:
+        result = handler(payload)
+        elapsed = round(time.monotonic() - t0, 3)
+        with self._lock:
+          if job_id in self._jobs:
+            self._jobs[job_id]["status"] = "succeeded"
+            self._jobs[job_id]["finished_at"] = utc_now_iso()
+            self._jobs[job_id]["duration_s"] = elapsed
+            self._jobs[job_id]["result"] = _json_safe(result)
+      except Exception as exc:
+        elapsed = round(time.monotonic() - t0, 3)
+        with self._lock:
+          if job_id in self._jobs:
+            self._jobs[job_id]["status"] = "failed"
+            self._jobs[job_id]["finished_at"] = utc_now_iso()
+            self._jobs[job_id]["duration_s"] = elapsed
+            self._jobs[job_id]["error"] = f"{type(exc).__name__}: {exc}"
+      finally:
+        self._queue.task_done()
+
+
+def _json_safe(value: Any) -> Any:
+  if value is None or isinstance(value, (bool, int, float, str)):
+    return value
+  if isinstance(value, Path):
+    return str(value)
+  if isinstance(value, dict):
+    return {str(k): _json_safe(v) for k, v in value.items()}
+  if isinstance(value, (list, tuple, set)):
+    return [_json_safe(v) for v in value]
+  if hasattr(value, "to_dict") and callable(value.to_dict):
+    return _json_safe(value.to_dict())
+  if is_dataclass(value) and not isinstance(value, type):
+    return {f: _json_safe(getattr(value, f)) for f in value.__dataclass_fields__}
+  return str(value)
+
+
+def resolve_media_path(
+  clip_ref: str,
+  db: FlywheelDB,
+  cfg: FlywheelConfig,
+) -> Path | None:
+  """Safely resolve a `/media/<clip>` identifier or filename under Flywheel directories.
+
+  Blocks any path-traversal attempts outside configured hot-SSD roots.
+  """
+  if not clip_ref or "\x00" in clip_ref:
+    return None
+
+  allowed_roots = [
+    cfg.mined_dir.resolve(),
+    cfg.dataset_dir.resolve(),
+    cfg.inbox_dir.resolve(),
+    cfg.hot_root.resolve(),
+  ]
+
+  def _is_allowed(candidate: Path) -> Path | None:
+    try:
+      resolved = candidate.resolve()
+    except OSError:
+      return None
+    if not resolved.is_file():
+      return None
+    if resolved.suffix.lower() not in ALLOWED_MEDIA_EXTS:
+      return None
+    for root in allowed_roots:
+      try:
+        if resolved.is_relative_to(root):
+          return resolved
+      except ValueError:
+        continue
+    return None
+
+  # 1. Exact DB lookup by review item_id or mined clip_id
+  item = db.get_review_item(clip_ref)
+  if item and item.get("image_path"):
+    hit = _is_allowed(Path(item["image_path"]))
+    if hit is not None:
+      return hit
+
+  clip = db.get_mined_clip(clip_ref)
+  if clip and clip.get("image_path"):
+    hit = _is_allowed(Path(clip["image_path"]))
+    if hit is not None:
+      return hit
+
+  # 2. Direct relative path under mined_dir / dataset_dir / hot_root (reject traversal)
+  cleaned = unquote(clip_ref).lstrip("/\\")
+  if ".." in Path(cleaned).parts:
+    return None
+  for base in (cfg.mined_dir, cfg.dataset_dir, cfg.hot_root):
+    hit = _is_allowed(base / cleaned)
+    if hit is not None:
+      return hit
+  return None
+
+
+CONTROL_CENTER_HTML = r"""<!DOCTYPE html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width,initial-scale=1">
+<title>Maverick Flywheel Control Center</title>
+<style>
+:root{
+  --bg:#090d12;--panel:#121821;--panel2:#18212d;--border:#263244;
+  --text:#e6edf3;--muted:#8b9bb0;--accent:#38bdf8;--green:#22c55e;
+  --amber:#f59e0b;--red:#ef4444;--purple:#a78bfa;--teal:#14b8a6;
+}
+*{box-sizing:border-box;margin:0;padding:0}
+body{
+  background:var(--bg);color:var(--text);font-size:14px;line-height:1.4;
+  font-family:-apple-system,BlinkMacSystemFont,"Segoe UI",Roboto,sans-serif;
+}
+.shell{max-width:1280px;margin:0 auto;padding:14px;display:grid;gap:12px}
+.topbar{
+  display:flex;flex-wrap:wrap;align-items:center;justify-content:space-between;gap:10px;
+  background:var(--panel);border:1px solid var(--border);border-radius:12px;padding:12px 16px;
+}
+.brand{display:flex;align-items:center;gap:10px;font-weight:700;font-size:17px}
+.brand small{color:var(--muted);font-weight:500;font-size:12px}
+.status-row{display:flex;flex-wrap:wrap;gap:6px;align-items:center}
+.tabs{display:flex;flex-wrap:wrap;gap:6px;border-bottom:1px solid var(--border);padding-bottom:8px}
+.tab-btn{
+  background:var(--panel);color:var(--muted);border:1px solid var(--border);
+  border-radius:9px;padding:8px 14px;font-weight:600;cursor:pointer;font-size:13px;
+}
+.tab-btn.active{background:#12263a;color:#e0f2fe;border-color:var(--accent)}
+.tab-panel{display:none;gap:12px}
+.tab-panel.active{display:grid}
+.grid2{display:grid;grid-template-columns:1fr;gap:12px}
+@media(min-width:900px){.grid2{grid-template-columns:1.45fr 1fr}}
+.grid-eq{display:grid;grid-template-columns:1fr;gap:12px}
+@media(min-width:860px){.grid-eq{grid-template-columns:1fr 1fr}}
+.card{
+  background:var(--panel);border:1px solid var(--border);border-radius:12px;
+  padding:14px;display:grid;gap:10px;align-content:start;
+}
+.card-h{
+  display:flex;flex-wrap:wrap;align-items:center;justify-content:space-between;gap:8px;
+  font-size:12px;text-transform:uppercase;letter-spacing:.7px;color:var(--muted);font-weight:700;
+}
+.pill{
+  display:inline-flex;align-items:center;gap:5px;padding:3px 9px;border-radius:999px;
+  font-size:11px;font-weight:700;letter-spacing:.35px;border:1px solid var(--border);
+  background:var(--panel2);color:var(--text);
+}
+.p-ok{background:#052e16;color:#86efac;border-color:#15803d}
+.p-warn{background:#451a03;color:#fcd34d;border-color:#b45309}
+.p-bad{background:#450a0a;color:#fca5a5;border-color:#b91c1c}
+.p-info{background:#0c2d48;color:#7dd3fc;border-color:#0284c7}
+.p-purple{background:#2e1065;color:#ddd6fe;border-color:#7c3aed}
+.btn{
+  background:var(--panel2);color:var(--text);border:1px solid var(--border);
+  border-radius:8px;padding:7px 12px;font-size:13px;font-weight:600;cursor:pointer;
+}
+.btn:hover{border-color:var(--accent)}
+.btn:disabled{opacity:.45;cursor:not-allowed}
+.btn-ok{background:#052e16;border-color:#16a34a;color:#bbf7d0}
+.btn-bad{background:#450a0a;border-color:#dc2626;color:#fecaca}
+.btn-warn{background:#451a03;border-color:#d97706;color:#fde68a}
+.btn-accent{background:#0c2d48;border-color:#0284c7;color:#e0f2fe}
+.toolbar{display:flex;flex-wrap:wrap;gap:8px;align-items:center}
+.canvas-wrap{
+  position:relative;background:#040608;border:1px solid var(--border);border-radius:10px;
+  min-height:320px;display:flex;align-items:center;justify-content:center;overflow:hidden;
+}
+canvas{max-width:100%;height:auto;display:block}
+.empty-msg{color:var(--muted);padding:24px;text-align:center}
+.kbd-bar{display:flex;flex-wrap:wrap;gap:8px;font-size:12px;color:var(--muted)}
+kbd{
+  background:var(--panel2);border:1px solid var(--border);border-radius:5px;
+  padding:1px 6px;color:var(--text);font-family:monospace;font-size:12px;
+}
+.kv-row{display:grid;grid-template-columns:repeat(auto-fit,minmax(130px,1fr));gap:8px}
+.kv{background:var(--panel2);border:1px solid var(--border);border-radius:9px;padding:9px 10px}
+.kv .k{font-size:11px;color:var(--muted);text-transform:uppercase}
+.kv .v{font-size:18px;font-weight:700;margin-top:2px;font-variant-numeric:tabular-nums}
+.bar-track{height:10px;background:#070a0f;border:1px solid var(--border);border-radius:999px;overflow:hidden}
+.bar-fill{height:100%;border-radius:999px;background:linear-gradient(90deg,var(--teal),var(--accent))}
+.code-box{
+  background:#06090e;border:1px solid var(--border);border-radius:8px;padding:10px;
+  font-family:Consolas,monospace;font-size:12px;color:#7dd3fc;overflow-x:auto;white-space:pre-wrap;
+}
+table{width:100%;border-collapse:collapse;font-size:12px;font-variant-numeric:tabular-nums}
+th,td{text-align:left;padding:7px 6px;border-bottom:1px solid var(--border)}
+th{color:var(--muted);text-transform:uppercase;font-size:11px}
+.banner-safe{
+  background:#1c1917;border:1px solid #b45309;color:#fde68a;border-radius:9px;
+  padding:8px 12px;font-size:12px;font-weight:600;
+}
+.toast{
+  position:fixed;right:16px;bottom:16px;background:#0c2d48;color:#e0f2fe;
+  border:1px solid var(--accent);border-radius:9px;padding:8px 14px;font-size:13px;
+  display:none;z-index:20;
+}
+.muted{color:var(--muted)}
+</style>
+</head>
+<body>
+<div class="shell">
+  <div class="topbar">
+    <div class="brand">
+      <span>Maverick Flywheel Control Center</span>
+      <small>localhost:8095 · Zero-CDN Offline UI</small>
+    </div>
+    <div class="status-row">
+      <span id="hdrPending" class="pill p-info">Pending: --</span>
+      <span id="hdrModel" class="pill">Model: --</span>
+      <span id="hdrVolt" class="pill">12V: --</span>
+      <span id="hdrGpu" class="pill">RTX 5080: --</span>
+    </div>
+  </div>
+
+  <div class="tabs" role="tablist">
+    <button class="tab-btn active" data-tab="review" type="button">1. Review Queue</button>
+    <button class="tab-btn" data-tab="models" type="button">2. Models &amp; Replay Gates</button>
+    <button class="tab-btn" data-tab="sync" type="button">3. BluePilot &amp; OSM Sync</button>
+    <button class="tab-btn" data-tab="health" type="button">4. Maverick Health</button>
+  </div>
+
+  <!-- TAB 1: REVIEW QUEUE -->
+  <section id="tab-review" class="tab-panel active">
+    <div class="grid2">
+      <div class="card">
+        <div class="card-h">
+          <span>WA Hard-Case Review Canvas</span>
+          <span id="revMeta" class="muted">Loading queue…</span>
+        </div>
+        <div class="canvas-wrap">
+          <canvas id="reviewCanvas" width="960" height="540"></canvas>
+          <div id="revEmpty" class="empty-msg" style="display:none">Queue clear! No pending hard-case frames.</div>
+        </div>
+        <div class="toolbar">
+          <button id="btnApprove" class="btn btn-ok" type="button">Approve [A]</button>
+          <button id="btnReject" class="btn btn-bad" type="button">Reject [R]</button>
+          <button id="btnHardNeg" class="btn btn-warn" type="button">Hard Negative [N]</button>
+          <button id="btnStopAhead" class="btn btn-accent" type="button">Tag STOP AHEAD [S]</button>
+          <button id="btnPrev" class="btn" type="button">&larr; Prev</button>
+          <button id="btnNext" class="btn" type="button">Next &rarr;</button>
+        </div>
+        <div class="kbd-bar">
+          <span><kbd>A</kbd> Approve</span>
+          <span><kbd>R</kbd> Reject</span>
+          <span><kbd>N</kbd> Hard Negative (empty boxes)</span>
+          <span><kbd>S</kbd> Relabel <code>stop_ahead_w3_1</code></span>
+          <span><kbd>&larr;</kbd>/<kbd>&rarr;</kbd> Navigate</span>
+        </div>
+      </div>
+
+      <div class="card">
+        <div class="card-h">
+          <span>Queue Progress &amp; Proposed Boxes</span>
+          <span id="revReasonPill" class="pill p-purple">--</span>
+        </div>
+        <div class="kv-row">
+          <div class="kv"><div class="k">Pending</div><div id="cntPending" class="v">0</div></div>
+          <div class="kv"><div class="k">Approved</div><div id="cntApproved" class="v">0</div></div>
+          <div class="kv"><div class="k">Hard Neg</div><div id="cntHardNeg" class="v">0</div></div>
+          <div class="kv"><div class="k">Rejected</div><div id="cntRejected" class="v">0</div></div>
+        </div>
+        <div class="card-h" style="margin-top:4px"><span>Teacher Proposals</span></div>
+        <table>
+          <thead><tr><th>Class</th><th>Conf</th><th>Box (norm)</th></tr></thead>
+          <tbody id="boxTable"><tr><td colspan="3" class="muted">No item loaded</td></tr></tbody>
+        </table>
+        <div class="card-h" style="margin-top:4px"><span>Clip Metadata</span></div>
+        <div id="clipMetaBox" class="code-box">{}</div>
+      </div>
+    </div>
+  </section>
+
+  <!-- TAB 2: MODELS & REPLAY GATES -->
+  <section id="tab-models" class="tab-panel">
+    <div class="card">
+      <div class="card-h">
+        <span>Student Fine-Tuning &amp; Device Promotion</span>
+        <span id="retrainReadyPill" class="pill">Dataset: --</span>
+      </div>
+      <div class="toolbar">
+        <button class="btn btn-accent" data-action="run-teacher" type="button">Run Teacher Pass</button>
+        <button class="btn btn-ok" data-action="retrain" type="button">Retrain Student (192x384)</button>
+        <button class="btn btn-warn" data-action="hot-push" type="button">Hot-Push Latest Green</button>
+        <button class="btn btn-bad" data-action="rollback" type="button">Rollback Device Model</button>
+      </div>
+      <div style="overflow-x:auto">
+        <table>
+          <thead>
+            <tr>
+              <th>Version</th><th>Created</th><th>SHA256</th>
+              <th>mAP50</th><th>Recall</th><th>FP / 100mi</th>
+              <th>4-Gate Status</th><th>State</th><th>Action</th>
+            </tr>
+          </thead>
+          <tbody id="modelsBody"><tr><td colspan="9" class="muted">No model versions recorded yet</td></tr></tbody>
+        </table>
+      </div>
+    </div>
+
+    <div class="card">
+      <div class="card-h"><span>Background Action Jobs</span><button id="refreshJobsBtn" class="btn" type="button">Refresh</button></div>
+      <div style="overflow-x:auto">
+        <table>
+          <thead><tr><th>Job ID</th><th>Action</th><th>Status</th><th>Duration</th><th>Summary / Error</th></tr></thead>
+          <tbody id="jobsBody"><tr><td colspan="5" class="muted">No background jobs dispatched yet</td></tr></tbody>
+        </table>
+      </div>
+    </div>
+  </section>
+
+  <!-- TAB 3: BLUEPILOT & OSM SYNC -->
+  <section id="tab-sync" class="tab-panel">
+    <div class="grid-eq">
+      <div class="card">
+        <div class="card-h">
+          <span>Upstream BluePilot (bp-current) Sync</span>
+          <button class="btn btn-accent" data-action="check-bluepilot" type="button">Check Upstream Now</button>
+        </div>
+        <div class="banner-safe">
+          Human Approval Gate: Upstream BluePilot code is tested in an isolated worktree and NEVER auto-deployed to the truck.
+        </div>
+        <div class="kv-row">
+          <div class="kv"><div class="k">Upstream Ref</div><div id="syncRef" class="v">--</div></div>
+          <div class="kv"><div class="k">Test Branch</div><div id="syncBranch" class="v" style="font-size:14px">--</div></div>
+        </div>
+        <div class="toolbar" id="syncBadges">
+          <span class="pill">123+ Tests: --</span>
+          <span class="pill">Hooks: --</span>
+          <span class="pill">4-Gate Replay: --</span>
+        </div>
+        <div class="card-h">
+          <span>Copy-Ready Safe Deploy Command</span>
+          <button id="copyDeployBtn" class="btn" type="button">Copy</button>
+        </div>
+        <div id="deployCmdBox" class="code-box">--</div>
+        <table>
+          <thead><tr><th>Run</th><th>Ref / SHA</th><th>Checks</th><th>Status</th></tr></thead>
+          <tbody id="syncBody"><tr><td colspan="4" class="muted">No sync runs yet</td></tr></tbody>
+        </table>
+      </div>
+
+      <div class="card">
+        <div class="card-h">
+          <span>Monthly Washington OSM Index Refresh</span>
+          <button class="btn btn-ok" data-action="refresh-osm" type="button">Refresh WA OSM</button>
+        </div>
+        <div class="kv-row">
+          <div class="kv"><div class="k">WA Nodes</div><div id="osmNodes" class="v">--</div></div>
+          <div class="kv"><div class="k">Query Latency</div><div id="osmMs" class="v">-- ms</div></div>
+          <div class="kv"><div class="k">Device Sync</div><div id="osmPushed" class="v">--</div></div>
+        </div>
+        <table>
+          <thead><tr><th>Run</th><th>Nodes</th><th>Latency</th><th>SHA256</th><th>Pushed</th><th>Status</th></tr></thead>
+          <tbody id="osmBody"><tr><td colspan="6" class="muted">No OSM refresh runs yet</td></tr></tbody>
+        </table>
+      </div>
+    </div>
+  </section>
+
+  <!-- TAB 4: MAVERICK HEALTH -->
+  <section id="tab-health" class="tab-panel">
+    <div class="card">
+      <div class="card-h">
+        <span>Maverick 12V Resting Voltage Trend (BMS Guard: 12.35V / Pull: 12.40V / Push: 12.45V)</span>
+        <span id="voltMeta" class="muted">No samples yet</span>
+      </div>
+      <svg id="voltageSvg" viewBox="0 0 860 220" width="100%" height="220"
+           style="background:#05080d;border:1px solid var(--border);border-radius:10px"></svg>
+    </div>
+
+    <div class="grid-eq">
+      <div class="card">
+        <div class="card-h"><span>Fleet Mileage &amp; Storage</span></div>
+        <div class="kv-row">
+          <div class="kv"><div class="k">Synced Miles</div><div id="hMiles" class="v">0.0</div></div>
+          <div class="kv"><div class="k">Segments</div><div id="hSegs" class="v">0</div></div>
+          <div class="kv"><div class="k">Hard Cases</div><div id="hCases" class="v">0</div></div>
+          <div class="kv"><div class="k">Archived / Pruned</div><div id="hArch" class="v">0 / 0</div></div>
+        </div>
+        <div>
+          <div class="card-h"><span id="hotDiskLbl">Hot SSD (D:\MaverickPilot)</span><span id="hotDiskVal">--</span></div>
+          <div class="bar-track" style="margin-top:4px"><div id="hotDiskBar" class="bar-fill" style="width:0%"></div></div>
+        </div>
+        <div>
+          <div class="card-h"><span id="coldDiskLbl">Cold Archive (Z:\MaverickPilot\routes)</span><span id="coldDiskVal">--</span></div>
+          <div class="bar-track" style="margin-top:4px"><div id="coldDiskBar" class="bar-fill" style="width:0%"></div></div>
+        </div>
+      </div>
+
+      <div class="card">
+        <div class="card-h">
+          <span>RTX 5080 gpu_work.lock &amp; Doomsday Miner Guard</span>
+          <span id="gpuWindowPill" class="pill">--</span>
+        </div>
+        <div class="kv-row">
+          <div class="kv"><div class="k">GPU Status</div><div id="gpuAvail" class="v">--</div></div>
+          <div class="kv"><div class="k">Lock Active</div><div id="gpuLock" class="v">--</div></div>
+          <div class="kv"><div class="k">Miner Guard</div><div id="gpuMiner" class="v">--</div></div>
+        </div>
+        <div id="gpuDetailsBox" class="code-box">{}</div>
+      </div>
+    </div>
+  </section>
+</div>
+<div id="toast" class="toast"></div>
+<script>
+(function(){
+  const CLASS_COLORS = {
+    stop_sign: "#ef4444",
+    stop_ahead_w3_1: "#f59e0b",
+    traffic_light_red: "#f43f5e",
+    traffic_light_yellow: "#eab308",
+    traffic_light_green: "#22c55e",
+    traffic_light_left: "#06b6d4",
+    speed_limit_sign: "#e2e8f0",
+    vehicle_rear: "#94a3b8"
+  };
+
+  let activeTab = "review";
+  let reviewOffset = 0;
+  let currentItem = null;
+  let currentTotalPending = 0;
+  let toastTimer = null;
+
+  function showToast(msg){
+    const el = document.getElementById("toast");
+    el.textContent = msg;
+    el.style.display = "block";
+    clearTimeout(toastTimer);
+    toastTimer = setTimeout(() => { el.style.display = "none"; }, 2600);
+  }
+
+  function esc(s){
+    return String(s ?? "").replace(/[&<>"]/g, c => ({'&':'&amp;','<':'&lt;','>':'&gt;','"':'&quot;'}[c]));
+  }
+
+  async function api(path, opts){
+    const res = await fetch(path, Object.assign({cache: "no-store"}, opts || {}));
+    const data = await res.json();
+    if (!res.ok) throw new Error(data.error || ("HTTP " + res.status));
+    return data;
+  }
+
+  // Tab switching
+  document.querySelectorAll(".tab-btn").forEach(btn => {
+    btn.onclick = () => {
+      activeTab = btn.dataset.tab;
+      document.querySelectorAll(".tab-btn").forEach(b => b.classList.toggle("active", b === btn));
+      document.querySelectorAll(".tab-panel").forEach(p => p.classList.toggle("active", p.id === "tab-" + activeTab));
+      refreshTab(activeTab);
+    };
+  });
+
+  function drawReviewCanvas(mediaUrl, boxes){
+    const canvas = document.getElementById("reviewCanvas");
+    const ctx = canvas.getContext("2d");
+    const empty = document.getElementById("revEmpty");
+    if (!mediaUrl) {
+      canvas.style.display = "none";
+      empty.style.display = "block";
+      return;
+    }
+    canvas.style.display = "block";
+    empty.style.display = "none";
+    const img = new Image();
+    img.onload = () => {
+      canvas.width = img.naturalWidth || 960;
+      canvas.height = img.naturalHeight || 540;
+      ctx.clearRect(0, 0, canvas.width, canvas.height);
+      ctx.drawImage(img, 0, 0, canvas.width, canvas.height);
+      drawBoxes(ctx, canvas.width, canvas.height, boxes || []);
+    };
+    img.onerror = () => {
+      ctx.fillStyle = "#0b1118";
+      ctx.fillRect(0, 0, canvas.width, canvas.height);
+      ctx.fillStyle = "#94a3b8";
+      ctx.font = "16px sans-serif";
+      ctx.fillText("Image unavailable: " + mediaUrl, 24, 48);
+      drawBoxes(ctx, canvas.width, canvas.height, boxes || []);
+    };
+    img.src = mediaUrl + (mediaUrl.includes("?") ? "&" : "?") + "t=" + Date.now();
+  }
+
+  function drawBoxes(ctx, w, h, boxes){
+    boxes.forEach(b => {
+      const cls = b.cls || b.class || "object";
+      const color = CLASS_COLORS[cls] || "#38bdf8";
+      let x1 = 0, y1 = 0, x2 = 0, y2 = 0;
+      if (Array.isArray(b.bbox_norm) && b.bbox_norm.length === 4) {
+        x1 = b.bbox_norm[0] * w; y1 = b.bbox_norm[1] * h;
+        x2 = b.bbox_norm[2] * w; y2 = b.bbox_norm[3] * h;
+      } else if (Array.isArray(b.bbox_px) && b.bbox_px.length === 4) {
+        [x1, y1, x2, y2] = b.bbox_px;
+      } else if (Array.isArray(b.bbox) && b.bbox.length === 4) {
+        const [a, c, d, e] = b.bbox;
+        if (d <= 1.0 && e <= 1.0) { x1 = a * w; y1 = c * h; x2 = d * w; y2 = e * h; }
+        else { x1 = a; y1 = c; x2 = d; y2 = e; }
+      }
+      const bw = Math.max(2, x2 - x1), bh = Math.max(2, y2 - y1);
+      ctx.strokeStyle = color;
+      ctx.lineWidth = Math.max(2, Math.round(w / 320));
+      ctx.strokeRect(x1, y1, bw, bh);
+      const conf = typeof b.confidence === "number" ? " " + Math.round(b.confidence * 100) + "%" : "";
+      const label = cls + conf;
+      ctx.font = "bold 14px sans-serif";
+      const tw = ctx.measureText(label).width + 10;
+      const ty = Math.max(0, y1 - 20);
+      ctx.fillStyle = color;
+      ctx.fillRect(x1, ty, tw, 20);
+      ctx.fillStyle = "#080c10";
+      ctx.fillText(label, x1 + 5, ty + 14);
+    });
+  }
+
+  async function loadReview(){
+    try {
+      const data = await api("/api/review/next?offset=" + reviewOffset);
+      const c = data.counts || {};
+      currentTotalPending = c.pending || 0;
+      document.getElementById("hdrPending").textContent = "Pending: " + currentTotalPending;
+      document.getElementById("cntPending").textContent = c.pending || 0;
+      document.getElementById("cntApproved").textContent = c.approved || 0;
+      document.getElementById("cntHardNeg").textContent = c.hard_negative || 0;
+      document.getElementById("cntRejected").textContent = c.rejected || 0;
+
+      currentItem = data.item;
+      if (!currentItem) {
+        document.getElementById("revMeta").textContent = "0 pending";
+        document.getElementById("revReasonPill").textContent = "CLEAR";
+        document.getElementById("boxTable").innerHTML = '<tr><td colspan="3" class="muted">No pending frames</td></tr>';
+        document.getElementById("clipMetaBox").textContent = "{}";
+        drawReviewCanvas(null, []);
+        return;
+      }
+      document.getElementById("revMeta").textContent =
+        "Item " + (reviewOffset + 1) + " / " + Math.max(1, currentTotalPending) + " · " + currentItem.item_id;
+      document.getElementById("revReasonPill").textContent = currentItem.reason || "hard_case";
+      const boxes = currentItem.proposed_boxes || [];
+      document.getElementById("boxTable").innerHTML = boxes.length
+        ? boxes.map(b => "<tr><td>" + esc(b.cls || "unknown") + "</td><td>" +
+            (typeof b.confidence === "number" ? Math.round(b.confidence * 100) + "%" : "--") + "</td><td>" +
+            esc(JSON.stringify(b.bbox_norm || b.bbox_px || [])) + "</td></tr>").join("")
+        : '<tr><td colspan="3" class="muted">No teacher boxes (candidate hard negative)</td></tr>';
+      document.getElementById("clipMetaBox").textContent = JSON.stringify(data.clip_meta || {}, null, 2);
+      drawReviewCanvas(data.media_url, boxes);
+    } catch (err) {
+      showToast("Review load failed: " + err.message);
+    }
+  }
+
+  async function decideCurrent(payload){
+    if (!currentItem) return;
+    try {
+      await api("/api/review/" + encodeURIComponent(currentItem.item_id) + "/decide", {
+        method: "POST",
+        headers: {"Content-Type": "application/json"},
+        body: JSON.stringify(payload)
+      });
+      if (reviewOffset > 0 && reviewOffset >= currentTotalPending - 1) {
+        reviewOffset = Math.max(0, currentTotalPending - 2);
+      }
+      showToast("Saved " + payload.status + (payload.relabel_class ? " (" + payload.relabel_class + ")" : ""));
+      await loadReview();
+    } catch (err) {
+      showToast("Decision error: " + err.message);
+    }
+  }
+
+  document.getElementById("btnApprove").onclick = () => decideCurrent({status: "approved"});
+  document.getElementById("btnReject").onclick = () => decideCurrent({status: "rejected"});
+  document.getElementById("btnHardNeg").onclick = () => decideCurrent({status: "hard_negative", approved_boxes: []});
+  document.getElementById("btnStopAhead").onclick = () => decideCurrent({status: "approved", relabel_class: "stop_ahead_w3_1"});
+  document.getElementById("btnPrev").onclick = () => {
+    reviewOffset = Math.max(0, reviewOffset - 1);
+    loadReview();
+  };
+  document.getElementById("btnNext").onclick = () => {
+    if (reviewOffset + 1 < currentTotalPending) reviewOffset += 1;
+    loadReview();
+  };
+
+  document.addEventListener("keydown", ev => {
+    if (activeTab !== "review") return;
+    if (ev.target && ["INPUT", "TEXTAREA", "SELECT"].includes(ev.target.tagName)) return;
+    const k = ev.key.toLowerCase();
+    if (k === "a") { ev.preventDefault(); decideCurrent({status: "approved"}); }
+    else if (k === "r") { ev.preventDefault(); decideCurrent({status: "rejected"}); }
+    else if (k === "n") { ev.preventDefault(); decideCurrent({status: "hard_negative", approved_boxes: []}); }
+    else if (k === "s") { ev.preventDefault(); decideCurrent({status: "approved", relabel_class: "stop_ahead_w3_1"}); }
+    else if (ev.key === "ArrowLeft") { ev.preventDefault(); reviewOffset = Math.max(0, reviewOffset - 1); loadReview(); }
+    else if (ev.key === "ArrowRight") {
+      ev.preventDefault();
+      if (reviewOffset + 1 < currentTotalPending) reviewOffset += 1;
+      loadReview();
+    }
+  });
+
+  async function dispatchAction(action, body){
+    try {
+      const res = await api("/api/actions/" + action, {
+        method: "POST",
+        headers: {"Content-Type": "application/json"},
+        body: JSON.stringify(body || {})
+      });
+      showToast("Queued " + action + " (" + res.job_id + ")");
+      await loadModels();
+      await loadSync();
+    } catch (err) {
+      showToast("Action failed: " + err.message);
+    }
+  }
+
+  document.querySelectorAll("[data-action]").forEach(btn => {
+    btn.onclick = () => dispatchAction(btn.dataset.action, {});
+  });
+  document.getElementById("refreshJobsBtn").onclick = () => loadModels();
+
+  function renderJobs(jobs){
+    const tbody = document.getElementById("jobsBody");
+    if (!jobs || !jobs.length) {
+      tbody.innerHTML = '<tr><td colspan="5" class="muted">No background jobs dispatched yet</td></tr>';
+      return;
+    }
+    tbody.innerHTML = jobs.map(j => {
+      const cls = j.status === "succeeded" ? "p-ok" : j.status === "failed" ? "p-bad" : "p-info";
+      const detail = j.error ? esc(j.error) : esc(JSON.stringify(j.result || {}));
+      return "<tr><td><code>" + esc(j.job_id) + "</code></td><td>" + esc(j.action) + "</td><td>" +
+        '<span class="pill ' + cls + '">' + esc(j.status) + "</span></td><td>" +
+        (j.duration_s != null ? j.duration_s + "s" : "--") + "</td><td>" + detail + "</td></tr>";
+    }).join("");
+  }
+
+  async function loadModels(){
+    try {
+      const data = await api("/api/models");
+      const active = data.active_model;
+      document.getElementById("hdrModel").textContent = "Model: " + (active ? active.version_id : "none");
+      const usable = (data.review_counts.approved || 0) + (data.review_counts.hard_negative || 0);
+      const pill = document.getElementById("retrainReadyPill");
+      pill.textContent = "Approved Dataset: " + usable + " / " + data.min_approved_for_retrain;
+      pill.className = "pill " + (data.ready_for_retrain ? "p-ok" : "p-warn");
+
+      const tbody = document.getElementById("modelsBody");
+      const versions = data.versions || [];
+      if (!versions.length) {
+        tbody.innerHTML = '<tr><td colspan="9" class="muted">No model versions recorded yet</td></tr>';
+      } else {
+        tbody.innerHTML = versions.map(v => {
+          const m = v.metrics || {};
+          const map50 = m.map50 != null ? Number(m.map50).toFixed(3) : "--";
+          const rec = m.recall != null ? Number(m.recall).toFixed(3) : "--";
+          const fp = m.fp_per_100mi != null ? Number(m.fp_per_100mi).toFixed(2) : "--";
+          const gPill = v.gates_passed ? '<span class="pill p-ok">4/4 PASS</span>' : '<span class="pill p-bad">FAIL</span>';
+          const stPill = v.active_on_device
+            ? '<span class="pill p-ok">ACTIVE ON DEVICE</span>'
+            : (v.promoted ? '<span class="pill p-info">PROMOTED</span>' : '<span class="pill">CANDIDATE</span>');
+          return "<tr><td><strong>" + esc(v.version_id) + "</strong></td><td>" + esc(v.created_at) + "</td><td><code>" +
+            esc(String(v.sha256 || "").slice(0, 12)) + "</code></td><td>" + map50 + "</td><td>" + rec + "</td><td>" +
+            fp + "</td><td>" + gPill + "</td><td>" + stPill + '</td><td><button class="btn" onclick="window._pushVer(\'' +
+            esc(v.version_id) + '\')">Push</button></td></tr>';
+        }).join("");
+      }
+      renderJobs(data.jobs);
+    } catch (err) {
+      showToast("Models load failed: " + err.message);
+    }
+  }
+  window._pushVer = vid => dispatchAction("hot-push", {version_id: vid});
+
+  async function loadSync(){
+    try {
+      const data = await api("/api/sync");
+      const s = data.latest_sync;
+      document.getElementById("syncRef").textContent = s ? s.upstream_ref : "Not checked";
+      document.getElementById("syncBranch").textContent = s ? s.test_branch : "--";
+      document.getElementById("deployCmdBox").textContent = data.safe_deploy_command || "--";
+      if (s) {
+        document.getElementById("syncBadges").innerHTML =
+          '<span class="pill ' + (s.tests_passed ? "p-ok" : "p-bad") + '">123+ Tests: ' + (s.tests_passed ? "PASS" : "FAIL") + "</span>" +
+          '<span class="pill ' + (s.hooks_ok ? "p-ok" : "p-bad") + '">Hooks: ' + (s.hooks_ok ? "OK" : "FAIL") + "</span>" +
+          '<span class="pill ' + (s.gates_passed ? "p-ok" : "p-bad") + '">4-Gate Replay: ' + (s.gates_passed ? "PASS" : "FAIL") + "</span>";
+      }
+      const sBody = document.getElementById("syncBody");
+      const sRuns = data.sync_runs || [];
+      sBody.innerHTML = sRuns.length ? sRuns.map(r =>
+        "<tr><td>" + esc(r.run_id) + "</td><td>" + esc(r.upstream_ref) + " <code>" + esc(String(r.upstream_sha).slice(0, 8)) +
+        "</code></td><td>" + (r.tests_passed && r.hooks_ok && r.gates_passed ? '<span class="pill p-ok">ALL GREEN</span>' :
+        '<span class="pill p-warn">CHECK</span>') + "</td><td>" + esc(r.status) + "</td></tr>"
+      ).join("") : '<tr><td colspan="4" class="muted">No sync runs yet</td></tr>';
+
+      const o = data.latest_osm;
+      document.getElementById("osmNodes").textContent = o ? Number(o.node_count).toLocaleString() : "--";
+      document.getElementById("osmMs").textContent = o ? Number(o.query_ms).toFixed(1) + " ms" : "-- ms";
+      document.getElementById("osmPushed").textContent = o ? (o.pushed_to_device ? "PUSHED" : "STAGED") : "--";
+      const oBody = document.getElementById("osmBody");
+      const oRuns = data.osm_runs || [];
+      oBody.innerHTML = oRuns.length ? oRuns.map(r =>
+        "<tr><td>" + esc(r.run_id) + "</td><td>" + Number(r.node_count).toLocaleString() + "</td><td>" +
+        Number(r.query_ms).toFixed(1) + " ms</td><td><code>" + esc(String(r.sha256).slice(0, 10)) + "</code></td><td>" +
+        (r.pushed_to_device ? '<span class="pill p-ok">YES</span>' : '<span class="pill">NO</span>') + "</td><td>" +
+        esc(r.status) + "</td></tr>"
+      ).join("") : '<tr><td colspan="6" class="muted">No OSM refresh runs yet</td></tr>';
+    } catch (err) {
+      showToast("Sync load failed: " + err.message);
+    }
+  }
+
+  document.getElementById("copyDeployBtn").onclick = async () => {
+    const txt = document.getElementById("deployCmdBox").textContent;
+    try {
+      await navigator.clipboard.writeText(txt);
+      showToast("Deploy command copied");
+    } catch (_e) {
+      showToast("Select and copy command manually");
+    }
+  };
+
+  function renderVoltageSvg(series){
+    const svg = document.getElementById("voltageSvg");
+    const W = 860, H = 220, padL = 52, padR = 18, padT = 18, padB = 28;
+    const minV = 11.8, maxV = 14.6;
+    const yOf = v => padT + (1 - (Math.max(minV, Math.min(maxV, v)) - minV) / (maxV - minV)) * (H - padT - padB);
+    let out = "";
+    [12.0, 12.35, 12.40, 12.45, 13.0, 14.0].forEach(v => {
+      const y = yOf(v).toFixed(1);
+      const isFloor = (v === 12.35 || v === 12.40 || v === 12.45);
+      const col = v === 12.35 ? "#ef4444" : v === 12.40 ? "#f59e0b" : v === 12.45 ? "#22c55e" : "#1e293b";
+      out += '<line x1="' + padL + '" y1="' + y + '" x2="' + (W - padR) + '" y2="' + y +
+        '" stroke="' + col + '" stroke-dasharray="' + (isFloor ? "5,4" : "2,4") + '" stroke-width="1"/>';
+      if (!isFloor || v === 12.35) {
+        out += '<text x="6" y="' + (Number(y) + 4) + '" fill="#8b9bb0" font-size="11">' + v.toFixed(2) + "V</text>";
+      }
+    });
+    if (!series || !series.length) {
+      out += '<text x="430" y="112" text-anchor="middle" fill="#8b9bb0" font-size="14">No 12V readings logged yet</text>';
+      svg.innerHTML = out;
+      return;
+    }
+    const n = series.length;
+    const xOf = i => padL + (n === 1 ? (W - padL - padR) / 2 : (i / (n - 1)) * (W - padL - padR));
+    const pts = series.map((r, i) => xOf(i).toFixed(1) + "," + yOf(r.voltage_v).toFixed(1)).join(" ");
+    out += '<polyline fill="none" stroke="#38bdf8" stroke-width="2.5" points="' + pts + '"/>';
+    series.forEach((r, i) => {
+      const col = r.voltage_v < 12.35 ? "#ef4444" : r.voltage_v < 12.45 ? "#f59e0b" : "#22c55e";
+      out += '<circle cx="' + xOf(i).toFixed(1) + '" cy="' + yOf(r.voltage_v).toFixed(1) + '" r="3.5" fill="' + col + '"/>';
+    });
+    svg.innerHTML = out;
+  }
+
+  async function loadHealth(){
+    try {
+      const data = await api("/api/health");
+      const s = data.summary || {};
+      const lv = s.latest_voltage;
+      const vPill = document.getElementById("hdrVolt");
+      if (lv) {
+        vPill.textContent = "12V: " + lv.voltage_v.toFixed(2) + "V";
+        vPill.className = "pill " + (lv.voltage_v >= 12.45 ? "p-ok" : lv.voltage_v >= 12.35 ? "p-warn" : "p-bad");
+        document.getElementById("voltMeta").textContent =
+          "Latest " + lv.voltage_v.toFixed(2) + "V (" + (lv.ignition ? "IGN ON" : "Resting") + ") · " + lv.ts;
+      } else {
+        vPill.textContent = "12V: --";
+      }
+      renderVoltageSvg(data.voltage_series || []);
+      document.getElementById("hMiles").textContent = Number(s.total_miles || 0).toFixed(1);
+      document.getElementById("hSegs").textContent = s.total_segments || 0;
+      document.getElementById("hCases").textContent = s.total_hard_cases || 0;
+      document.getElementById("hArch").textContent = (s.archived_segments || 0) + " / " + (s.pruned_segments || 0);
+
+      const hot = (data.disks || {}).hot || {};
+      const cold = (data.disks || {}).cold || {};
+      document.getElementById("hotDiskLbl").textContent = "Hot SSD (" + (hot.path || "") + ")";
+      document.getElementById("hotDiskVal").textContent = hot.available
+        ? hot.free_gb + " GB free / " + hot.total_gb + " GB (" + hot.used_pct + "%)" : "Unavailable";
+      document.getElementById("hotDiskBar").style.width = (hot.used_pct || 0) + "%";
+      document.getElementById("coldDiskLbl").textContent = "Cold Archive (" + (cold.path || "") + ")";
+      document.getElementById("coldDiskVal").textContent = cold.available
+        ? cold.free_gb + " GB free / " + cold.total_gb + " GB (" + cold.used_pct + "%)" : "Unavailable";
+      document.getElementById("coldDiskBar").style.width = (cold.used_pct || 0) + "%";
+
+      const g = data.gpu || {};
+      const gHdr = document.getElementById("hdrGpu");
+      gHdr.textContent = "RTX 5080: " + (g.available ? "READY" : "BUSY");
+      gHdr.className = "pill " + (g.available ? "p-ok" : "p-warn");
+      const gw = document.getElementById("gpuWindowPill");
+      gw.textContent = g.in_night_owl_window ? "Night Owl OPEN" : ("Night Owl: " + (g.night_owl_window_pt || "01-06 PT"));
+      gw.className = "pill " + (g.in_night_owl_window ? "p-ok" : "p-info");
+      document.getElementById("gpuAvail").textContent = g.available ? "IDLE" : "BUSY";
+      document.getElementById("gpuLock").textContent = g.lock_active ? "LOCKED" : "FREE";
+      document.getElementById("gpuMiner").textContent = g.miner_guard_available ? "CONNECTED" : "STANDALONE";
+      document.getElementById("gpuDetailsBox").textContent = JSON.stringify(g, null, 2);
+    } catch (err) {
+      showToast("Health load failed: " + err.message);
+    }
+  }
+
+  function refreshTab(tab){
+    if (tab === "review") loadReview();
+    else if (tab === "models") loadModels();
+    else if (tab === "sync") loadSync();
+    else if (tab === "health") loadHealth();
+  }
+
+  loadReview();
+  loadModels();
+  loadHealth();
+})();
+</script>
+</body>
+</html>
+"""
+
+
+class _ControlCenterHTTPServer(ThreadingHTTPServer):
+  allow_reuse_address = True
+  daemon_threads = True
+
+  def __init__(
+    self,
+    server_address: tuple[str, int],
+    handler_class: type[BaseHTTPRequestHandler],
+    control_center: FlywheelControlCenter,
+  ) -> None:
+    self.control_center = control_center
+    super().__init__(server_address, handler_class)
+
+
+class _ControlCenterHandler(BaseHTTPRequestHandler):
+  protocol_version = "HTTP/1.1"
+
+  def log_message(self, format: str, *args: Any) -> None:  # noqa: A002
+    return
+
+  def _send_bytes(self, status: HTTPStatus, content_type: str, body: bytes) -> None:
+    self.send_response(int(status))
+    self.send_header("Content-Type", content_type)
+    self.send_header("Content-Length", str(len(body)))
+    self.send_header("Cache-Control", "no-store, no-cache, must-revalidate")
+    self.send_header("Connection", "close")
+    self.end_headers()
+    self.wfile.write(body)
+
+  def _send_json(self, status: HTTPStatus, payload: dict[str, Any]) -> None:
+    body = json.dumps(_json_safe(payload), separators=(",", ":"), allow_nan=False).encode("utf-8")
+    self._send_bytes(status, "application/json; charset=utf-8", body)
+
+  def _read_json_body(self) -> tuple[dict[str, Any] | None, str | None]:
+    raw_len = self.headers.get("Content-Length", "0")
+    try:
+      length = int(raw_len)
+    except ValueError:
+      return None, "invalid Content-Length"
+    if length < 0 or length > MAX_JSON_BODY_BYTES:
+      return None, "request body too large"
+    if length == 0:
+      return {}, None
+    raw = self.rfile.read(length)
+    try:
+      parsed = json.loads(raw.decode("utf-8"))
+    except Exception as exc:
+      return None, f"invalid JSON: {exc}"
+    if not isinstance(parsed, dict):
+      return None, "JSON body must be an object"
+    return parsed, None
+
+  def do_GET(self) -> None:
+    srv: _ControlCenterHTTPServer = self.server  # type: ignore[assignment]
+    cc = srv.control_center
+    parsed = urlparse(self.path)
+    route = parsed.path
+    qs = parse_qs(parsed.query)
+
+    if route in ("/", "/index.html"):
+      self._send_bytes(HTTPStatus.OK, "text/html; charset=utf-8", CONTROL_CENTER_HTML.encode("utf-8"))
+      return
+
+    if route == "/health":
+      self._send_json(
+        HTTPStatus.OK,
+        {
+          "status": "ok",
+          "service": "maverick_flywheel_control_center",
+          "port": srv.server_port,
+        },
+      )
+      return
+
+    if route == "/api/review/next":
+      try:
+        offset = max(0, int(qs.get("offset", ["0"])[0]))
+      except ValueError:
+        offset = 0
+      self._send_json(HTTPStatus.OK, cc.get_next_review_payload(offset=offset))
+      return
+
+    if route == "/api/review/list":
+      status_filter = qs.get("status", [None])[0]
+      if status_filter is not None and status_filter not in VALID_REVIEW_STATUSES:
+        self._send_json(HTTPStatus.BAD_REQUEST, {"ok": False, "error": f"invalid status: {status_filter}"})
+        return
+      try:
+        limit = max(1, min(500, int(qs.get("limit", ["100"])[0])))
+      except ValueError:
+        limit = 100
+      self._send_json(
+        HTTPStatus.OK,
+        {
+          "ok": True,
+          "items": cc.db.list_review_items(status=status_filter, limit=limit),
+          "counts": cc.db.count_review_items(),
+        },
+      )
+      return
+
+    if route.startswith("/media/"):
+      clip_ref = route[len("/media/"):]
+      media_path = resolve_media_path(clip_ref, cc.db, cc.cfg)
+      if media_path is None:
+        self._send_json(HTTPStatus.NOT_FOUND, {"ok": False, "error": "media_not_found"})
+        return
+      mime, _ = mimetypes.guess_type(str(media_path))
+      try:
+        data = media_path.read_bytes()
+      except OSError:
+        self._send_json(HTTPStatus.NOT_FOUND, {"ok": False, "error": "media_unreadable"})
+        return
+      self._send_bytes(HTTPStatus.OK, mime or "application/octet-stream", data)
+      return
+
+    if route == "/api/models":
+      self._send_json(HTTPStatus.OK, cc.get_models_payload())
+      return
+
+    if route == "/api/sync":
+      self._send_json(HTTPStatus.OK, cc.get_sync_payload())
+      return
+
+    if route == "/api/health":
+      self._send_json(HTTPStatus.OK, cc.get_health_payload())
+      return
+
+    if route == "/api/jobs":
+      self._send_json(HTTPStatus.OK, {"ok": True, "jobs": cc.jobs.list_jobs()})
+      return
+
+    if route.startswith("/api/jobs/"):
+      job_id = unquote(route[len("/api/jobs/"):])
+      job = cc.jobs.get_job(job_id)
+      if job is None:
+        self._send_json(HTTPStatus.NOT_FOUND, {"ok": False, "error": "job_not_found"})
+        return
+      self._send_json(HTTPStatus.OK, {"ok": True, "job": job})
+      return
+
+    self._send_json(HTTPStatus.NOT_FOUND, {"ok": False, "error": "not_found", "path": route})
+
+  def do_POST(self) -> None:
+    srv: _ControlCenterHTTPServer = self.server  # type: ignore[assignment]
+    cc = srv.control_center
+    parsed = urlparse(self.path)
+    route = parsed.path
+
+    body, err = self._read_json_body()
+    if err is not None or body is None:
+      self._send_json(HTTPStatus.BAD_REQUEST, {"ok": False, "error": err or "invalid request"})
+      return
+
+    # POST /api/review/<id>/decide
+    if route.startswith("/api/review/") and route.endswith("/decide"):
+      item_id = unquote(route[len("/api/review/"):-len("/decide")])
+      if not item_id or "/" in item_id:
+        self._send_json(HTTPStatus.BAD_REQUEST, {"ok": False, "error": "invalid item_id"})
+        return
+      status_code, payload = cc.decide_review(item_id, body)
+      self._send_json(status_code, payload)
+      return
+
+    # POST /api/actions/<action>
+    if route.startswith("/api/actions/"):
+      action = unquote(route[len("/api/actions/"):])
+      if action not in ACTION_NAMES:
+        self._send_json(HTTPStatus.NOT_FOUND, {"ok": False, "error": f"unknown action: {action}"})
+        return
+      job = cc.jobs.submit(action, body)
+      self._send_json(
+        HTTPStatus.ACCEPTED,
+        {"ok": True, "job_id": job["job_id"], "action": action, "status": job["status"], "job": job},
+      )
+      return
+
+    self._send_json(HTTPStatus.NOT_FOUND, {"ok": False, "error": "not_found", "path": route})
+
+
+class FlywheelControlCenter:
+  """Local Web Control Center & REST API for the Maverick Continuous Flywheel (:8095)."""
+
+  def __init__(
+    self,
+    cfg: FlywheelConfig | None = None,
+    *,
+    db: FlywheelDB | None = None,
+    gpu_guard: PoliteGpuGuard | None = None,
+    host: str = DEFAULT_CONTROL_CENTER_HOST,
+    port: int | None = None,
+    action_handlers: dict[str, Callable[[dict[str, Any]], Any]] | None = None,
+    disk_usage_fn: Callable[[Path], dict[str, Any]] = get_disk_usage,
+  ) -> None:
+    self.cfg = cfg or FlywheelConfig()
+    self._owns_db = db is None
+    self.db = db if db is not None else FlywheelDB(self.cfg.db_path)
+    self.gpu_guard = gpu_guard if gpu_guard is not None else PoliteGpuGuard(self.cfg)
+    self._host = host
+    self._requested_port = int(port) if port is not None else int(self.cfg.control_center_port)
+    self._disk_usage_fn = disk_usage_fn
+
+    handlers = _default_action_handlers(self.db, self.cfg, self.gpu_guard)
+    if action_handlers:
+      handlers.update(action_handlers)
+    self.jobs = BackgroundJobManager(handlers)
+
+    self._lifecycle_lock = threading.Lock()
+    self._httpd: _ControlCenterHTTPServer | None = None
+    self._thread: threading.Thread | None = None
+
+  @property
+  def host(self) -> str:
+    return self._host
+
+  @property
+  def port(self) -> int:
+    if self._httpd is not None:
+      return int(self._httpd.server_port)
+    return self._requested_port
+
+  @property
+  def is_running(self) -> bool:
+    return self._thread is not None and self._thread.is_alive()
+
+  # --- Payload builders ---
+
+  def get_next_review_payload(self, *, offset: int = 0) -> dict[str, Any]:
+    counts = self.db.count_review_items()
+    item = self.db.get_next_pending_review(offset=offset)
+    media_url: str | None = None
+    clip_meta: dict[str, Any] = {}
+    if item is not None:
+      media_url = f"/media/{item['item_id']}"
+      clip = self.db.get_mined_clip(item["clip_id"])
+      if clip is not None:
+        clip_meta = dict(clip.get("clip_meta") or {})
+        clip_meta.setdefault("segment_id", clip.get("segment_id"))
+        clip_meta.setdefault("frame_idx", clip.get("frame_idx"))
+    return {
+      "ok": True,
+      "item": item,
+      "media_url": media_url,
+      "clip_meta": clip_meta,
+      "counts": counts,
+      "offset": offset,
+      "total_pending": counts.get("pending", 0),
+      "wa_mutcd_classes": list(self.cfg.wa_mutcd_classes),
+    }
+
+  def decide_review(self, item_id: str, body: dict[str, Any]) -> tuple[HTTPStatus, dict[str, Any]]:
+    status = str(body.get("status", "")).strip()
+    if status not in VALID_REVIEW_STATUSES:
+      return HTTPStatus.BAD_REQUEST, {"ok": False, "error": f"invalid status: {status!r}"}
+
+    split = body.get("split")
+    if split is not None and str(split) not in VALID_REVIEW_SPLITS:
+      return HTTPStatus.BAD_REQUEST, {"ok": False, "error": f"invalid split: {split!r}"}
+
+    existing = self.db.get_review_item(item_id)
+    if existing is None:
+      return HTTPStatus.NOT_FOUND, {"ok": False, "error": f"review item not found: {item_id}"}
+
+    approved_boxes = body.get("approved_boxes")
+    relabel_class = body.get("relabel_class")
+    if relabel_class is not None:
+      cls_name = str(relabel_class).strip()
+      if cls_name not in self.cfg.wa_mutcd_classes:
+        return HTTPStatus.BAD_REQUEST, {"ok": False, "error": f"unknown class: {cls_name!r}"}
+      base_boxes = approved_boxes if isinstance(approved_boxes, list) else existing.get("proposed_boxes", [])
+      approved_boxes = _relabel_boxes(base_boxes, cls_name)
+
+    if status == "hard_negative":
+      approved_boxes = []
+
+    updated = self.db.decide_review_item(
+      item_id,
+      status,
+      approved_boxes=approved_boxes,
+      split=str(split) if split is not None else None,
+    )
+    return HTTPStatus.OK, {
+      "ok": True,
+      "item": updated,
+      "counts": self.db.count_review_items(),
+      "next_item": self.db.get_next_pending_review(offset=0),
+    }
+
+  def get_models_payload(self) -> dict[str, Any]:
+    counts = self.db.count_review_items()
+    usable = counts.get("approved", 0) + counts.get("hard_negative", 0)
+    return {
+      "ok": True,
+      "active_model": self.db.get_active_model_version(),
+      "versions": self.db.list_model_versions(limit=100),
+      "review_counts": counts,
+      "min_approved_for_retrain": int(self.cfg.min_approved_for_retrain),
+      "ready_for_retrain": usable >= int(self.cfg.min_approved_for_retrain),
+      "gpu": self.gpu_guard.get_gpu_status(),
+      "jobs": self.jobs.list_jobs(limit=20),
+    }
+
+  def get_sync_payload(self) -> dict[str, Any]:
+    latest_sync = self.db.get_latest_sync_run()
+    return {
+      "ok": True,
+      "auto_deploy_code": False,
+      "latest_sync": latest_sync,
+      "sync_runs": self.db.list_sync_runs(limit=30),
+      "safe_deploy_command": _build_safe_deploy_command(self.cfg, latest_sync),
+      "latest_osm": self.db.get_latest_osm_run(),
+      "osm_runs": self.db.list_osm_runs(limit=30),
+      "jobs": self.jobs.list_jobs(limit=20),
+    }
+
+  def get_health_payload(self) -> dict[str, Any]:
+    return {
+      "ok": True,
+      "summary": self.db.get_health_summary(),
+      "voltage_series": self.db.list_voltage_log(limit=120, ascending=True),
+      "segments": self.db.list_segments(limit=50),
+      "disks": {
+        "hot": self._disk_usage_fn(self.cfg.hot_root),
+        "cold": self._disk_usage_fn(self.cfg.cold_routes_root),
+      },
+      "gpu": self.gpu_guard.get_gpu_status(),
+      "config": {
+        "comma_ip": self.cfg.comma_ip,
+        "min_pull_voltage_v": self.cfg.min_pull_voltage_v,
+        "min_push_voltage_v": self.cfg.min_push_voltage_v,
+        "hot_root": str(self.cfg.hot_root),
+        "cold_routes_root": str(self.cfg.cold_routes_root),
+        "control_center_port": self.port,
+      },
+      "jobs": self.jobs.list_jobs(limit=20),
+    }
+
+  # --- Server lifecycle ---
+
+  def start(self) -> None:
+    with self._lifecycle_lock:
+      if self._httpd is not None:
+        return
+      self.jobs.start()
+      httpd = _ControlCenterHTTPServer((self._host, self._requested_port), _ControlCenterHandler, self)
+      self._httpd = httpd
+      self._thread = threading.Thread(
+        target=httpd.serve_forever,
+        kwargs={"poll_interval": 0.1},
+        name="maverick_flywheel_control_center",
+        daemon=True,
+      )
+      self._thread.start()
+
+  def stop(self, timeout_s: float = 3.0) -> None:
+    with self._lifecycle_lock:
+      httpd = self._httpd
+      thread = self._thread
+      self._httpd = None
+      self._thread = None
+
+    if httpd is not None:
+      try:
+        httpd.shutdown()
+      finally:
+        httpd.server_close()
+    if thread is not None and thread.is_alive():
+      thread.join(timeout=timeout_s)
+    self.jobs.stop(timeout_s=timeout_s)
+    if self._owns_db:
+      self.db.close()
+
+  def __enter__(self) -> FlywheelControlCenter:
+    self.start()
+    return self
+
+  def __exit__(self, exc_type: Any, exc: Any, tb: Any) -> None:
+    self.stop()
+
+
+def main(argv: list[str] | None = None) -> int:
+  parser = argparse.ArgumentParser(description="Maverick Flywheel Local Web Control Center (:8095)")
+  parser.add_argument("--host", default=DEFAULT_CONTROL_CENTER_HOST, help="Bind address (default 127.0.0.1)")
+  parser.add_argument("--port", type=int, default=None, help="HTTP port (default cfg.control_center_port=8095)")
+  parser.add_argument("--hot-root", type=Path, default=None, help="Override hot SSD root (default D:\\MaverickPilot)")
+  parser.add_argument("--init-dirs", action="store_true", help="Create Flywheel hot/cold directories before launch")
+  args = parser.parse_args(argv)
+
+  overrides: dict[str, Any] = {}
+  if args.hot_root is not None:
+    overrides["hot_root"] = args.hot_root
+  if args.port is not None:
+    overrides["control_center_port"] = args.port
+
+  cfg = FlywheelConfig.from_env(**overrides)
+  if args.init_dirs:
+    ensure_directories(cfg, include_cold=True)
+
+  with FlywheelControlCenter(cfg, host=args.host, port=cfg.control_center_port) as center:
+    print(f"Maverick Flywheel Control Center running at http://{center.host}:{center.port}", flush=True)
+    try:
+      while center.is_running:
+        time.sleep(0.5)
+    except KeyboardInterrupt:
+      pass
+  return 0
+
+
+if __name__ == "__main__":
+  raise SystemExit(main())

@@ -1,0 +1,833 @@
+"""SQLite WAL state coordinator and directory manager for the Maverick Flywheel."""
+from __future__ import annotations
+
+from datetime import datetime, timezone
+import json
+from pathlib import Path
+import sqlite3
+import threading
+from typing import Any
+
+from flywheel.config import FlywheelConfig
+
+VALID_REVIEW_STATUSES = frozenset({"pending", "approved", "rejected", "hard_negative"})
+VALID_REVIEW_SPLITS = frozenset({"train", "val", "golden"})
+
+SCHEMA_SQL = """
+CREATE TABLE IF NOT EXISTS segments (
+  segment_id TEXT PRIMARY KEY,
+  route_id TEXT NOT NULL DEFAULT '',
+  pulled_at TEXT NOT NULL,
+  status TEXT NOT NULL DEFAULT 'pulled',
+  hard_case_count INTEGER NOT NULL DEFAULT 0,
+  miles REAL NOT NULL DEFAULT 0.0,
+  archived_path TEXT,
+  pruned INTEGER NOT NULL DEFAULT 0,
+  voltage_mv INTEGER
+);
+
+CREATE TABLE IF NOT EXISTS voltage_log (
+  id INTEGER PRIMARY KEY AUTOINCREMENT,
+  ts TEXT NOT NULL,
+  voltage_mv INTEGER NOT NULL,
+  current_ma INTEGER,
+  ignition INTEGER NOT NULL DEFAULT 0,
+  on_home_wifi INTEGER NOT NULL DEFAULT 1
+);
+
+CREATE TABLE IF NOT EXISTS mined_clips (
+  clip_id TEXT PRIMARY KEY,
+  segment_id TEXT NOT NULL,
+  frame_idx INTEGER NOT NULL DEFAULT 0,
+  reason TEXT NOT NULL,
+  image_path TEXT NOT NULL,
+  clip_meta_json TEXT NOT NULL DEFAULT '{}',
+  created_at TEXT NOT NULL
+);
+
+CREATE TABLE IF NOT EXISTS review_items (
+  item_id TEXT PRIMARY KEY,
+  clip_id TEXT NOT NULL,
+  image_path TEXT NOT NULL,
+  reason TEXT NOT NULL,
+  proposed_boxes_json TEXT NOT NULL DEFAULT '[]',
+  approved_boxes_json TEXT NOT NULL DEFAULT '[]',
+  status TEXT NOT NULL DEFAULT 'pending',
+  reviewed_at TEXT,
+  split TEXT NOT NULL DEFAULT 'train'
+);
+
+CREATE TABLE IF NOT EXISTS model_versions (
+  version_id TEXT PRIMARY KEY,
+  created_at TEXT NOT NULL,
+  onnx_path TEXT NOT NULL,
+  sha256 TEXT NOT NULL,
+  metrics_json TEXT NOT NULL DEFAULT '{}',
+  gates_passed INTEGER NOT NULL DEFAULT 0,
+  promoted INTEGER NOT NULL DEFAULT 0,
+  active_on_device INTEGER NOT NULL DEFAULT 0
+);
+
+CREATE TABLE IF NOT EXISTS sync_runs (
+  run_id TEXT PRIMARY KEY,
+  created_at TEXT NOT NULL,
+  upstream_ref TEXT NOT NULL,
+  upstream_sha TEXT NOT NULL,
+  test_branch TEXT NOT NULL,
+  tests_passed INTEGER NOT NULL DEFAULT 0,
+  hooks_ok INTEGER NOT NULL DEFAULT 0,
+  gates_passed INTEGER NOT NULL DEFAULT 0,
+  summary_json TEXT NOT NULL DEFAULT '{}',
+  status TEXT NOT NULL DEFAULT 'pending'
+);
+
+CREATE TABLE IF NOT EXISTS osm_runs (
+  run_id TEXT PRIMARY KEY,
+  created_at TEXT NOT NULL,
+  node_count INTEGER NOT NULL DEFAULT 0,
+  query_ms REAL NOT NULL DEFAULT 0.0,
+  db_path TEXT NOT NULL,
+  sha256 TEXT NOT NULL,
+  pushed_to_device INTEGER NOT NULL DEFAULT 0,
+  status TEXT NOT NULL DEFAULT 'pending'
+);
+
+CREATE INDEX IF NOT EXISTS idx_segments_status ON segments(status);
+CREATE INDEX IF NOT EXISTS idx_voltage_log_ts ON voltage_log(ts);
+CREATE INDEX IF NOT EXISTS idx_mined_clips_segment ON mined_clips(segment_id);
+CREATE INDEX IF NOT EXISTS idx_review_items_status_split ON review_items(status, split);
+CREATE INDEX IF NOT EXISTS idx_model_versions_active ON model_versions(active_on_device);
+CREATE INDEX IF NOT EXISTS idx_sync_runs_created ON sync_runs(created_at);
+CREATE INDEX IF NOT EXISTS idx_osm_runs_created ON osm_runs(created_at);
+"""
+
+
+def utc_now_iso() -> str:
+  """Return current UTC timestamp in ISO-8601 format."""
+  return datetime.now(timezone.utc).isoformat()
+
+
+def _to_json_str(value: Any, default_str: str) -> str:
+  if value is None:
+    return default_str
+  if isinstance(value, str):
+    return value
+  return json.dumps(value, separators=(",", ":"))
+
+
+def _parse_json(raw: str | None, fallback: Any) -> Any:
+  if not raw:
+    return fallback
+  try:
+    return json.loads(raw)
+  except Exception:
+    return fallback
+
+
+def ensure_directories(cfg: FlywheelConfig, *, include_cold: bool = True) -> dict[str, Path]:
+  """Create all configured Flywheel hot-SSD (and optional cold-archive) directories.
+
+  Never hardcodes drive letters; always uses ``cfg`` paths so unit tests using
+  temporary directories never touch ``D:\\`` or ``Z:\\``.
+  """
+  dirs: dict[str, Path] = {
+    "hot_root": cfg.hot_root,
+    "inbox": cfg.inbox_dir,
+    "mined": cfg.mined_dir,
+    "dataset": cfg.dataset_dir,
+    "golden": cfg.golden_dir,
+    "models": cfg.models_dir,
+    "osm": cfg.osm_dir,
+    "worktrees": cfg.worktrees_dir,
+    "logs": cfg.logs_dir,
+  }
+  if include_cold:
+    dirs["cold_routes"] = cfg.cold_routes_root
+
+  for path in dirs.values():
+    path.mkdir(parents=True, exist_ok=True)
+  return dirs
+
+
+class FlywheelDB:
+  """Thread-safe WAL SQLite coordinator for all Maverick Flywheel state."""
+
+  def __init__(self, db_path: str | Path):
+    self.db_path = Path(db_path)
+    self.db_path.parent.mkdir(parents=True, exist_ok=True)
+    self._lock = threading.RLock()
+    self._closed = False
+    self._conn = sqlite3.connect(str(self.db_path), timeout=10.0, check_same_thread=False)
+    self._conn.row_factory = sqlite3.Row
+    with self._lock:
+      self._conn.execute("PRAGMA journal_mode=WAL;")
+      self._conn.execute("PRAGMA synchronous=NORMAL;")
+      self._conn.execute("PRAGMA foreign_keys=ON;")
+      self._conn.execute("PRAGMA busy_timeout=5000;")
+      self._conn.executescript(SCHEMA_SQL)
+      self._conn.commit()
+
+  @property
+  def closed(self) -> bool:
+    return self._closed
+
+  def close(self) -> None:
+    """Flush WAL and close SQLite handle cleanly (Windows temp-dir safe)."""
+    with self._lock:
+      if self._closed:
+        return
+      try:
+        self._conn.execute("PRAGMA wal_checkpoint(TRUNCATE);")
+      except sqlite3.Error:
+        pass
+      self._conn.close()
+      self._closed = True
+
+  def __enter__(self) -> FlywheelDB:
+    return self
+
+  def __exit__(self, exc_type, exc, tb) -> None:
+    self.close()
+
+  def execute(self, sql: str, params: tuple[Any, ...] = ()) -> sqlite3.Cursor:
+    with self._lock:
+      cur = self._conn.execute(sql, params)
+      self._conn.commit()
+      return cur
+
+  def query(self, sql: str, params: tuple[Any, ...] = ()) -> list[dict[str, Any]]:
+    with self._lock:
+      rows = self._conn.execute(sql, params).fetchall()
+      return [dict(r) for r in rows]
+
+  # --- Row hydration helpers ---
+
+  @staticmethod
+  def _hydrate_segment(row: sqlite3.Row | None) -> dict[str, Any] | None:
+    if row is None:
+      return None
+    d = dict(row)
+    d["pruned"] = bool(d["pruned"])
+    return d
+
+  @staticmethod
+  def _hydrate_voltage(row: sqlite3.Row | None) -> dict[str, Any] | None:
+    if row is None:
+      return None
+    d = dict(row)
+    d["ignition"] = bool(d["ignition"])
+    d["on_home_wifi"] = bool(d["on_home_wifi"])
+    d["voltage_v"] = round(d["voltage_mv"] / 1000.0, 3)
+    return d
+
+  @staticmethod
+  def _hydrate_clip(row: sqlite3.Row | None) -> dict[str, Any] | None:
+    if row is None:
+      return None
+    d = dict(row)
+    d["clip_meta"] = _parse_json(d.get("clip_meta_json"), {})
+    return d
+
+  @staticmethod
+  def _hydrate_review(row: sqlite3.Row | None) -> dict[str, Any] | None:
+    if row is None:
+      return None
+    d = dict(row)
+    d["proposed_boxes"] = _parse_json(d.get("proposed_boxes_json"), [])
+    d["approved_boxes"] = _parse_json(d.get("approved_boxes_json"), [])
+    return d
+
+  @staticmethod
+  def _hydrate_model(row: sqlite3.Row | None) -> dict[str, Any] | None:
+    if row is None:
+      return None
+    d = dict(row)
+    d["metrics"] = _parse_json(d.get("metrics_json"), {})
+    d["gates_passed"] = bool(d["gates_passed"])
+    d["promoted"] = bool(d["promoted"])
+    d["active_on_device"] = bool(d["active_on_device"])
+    return d
+
+  @staticmethod
+  def _hydrate_sync(row: sqlite3.Row | None) -> dict[str, Any] | None:
+    if row is None:
+      return None
+    d = dict(row)
+    d["summary"] = _parse_json(d.get("summary_json"), {})
+    d["tests_passed"] = bool(d["tests_passed"])
+    d["hooks_ok"] = bool(d["hooks_ok"])
+    d["gates_passed"] = bool(d["gates_passed"])
+    return d
+
+  @staticmethod
+  def _hydrate_osm(row: sqlite3.Row | None) -> dict[str, Any] | None:
+    if row is None:
+      return None
+    d = dict(row)
+    d["pushed_to_device"] = bool(d["pushed_to_device"])
+    return d
+
+  # --- segments ---
+
+  def upsert_segment(
+    self,
+    segment_id: str,
+    *,
+    route_id: str = "",
+    pulled_at: str | None = None,
+    status: str = "pulled",
+    hard_case_count: int = 0,
+    miles: float = 0.0,
+    archived_path: str | None = None,
+    pruned: bool = False,
+    voltage_mv: int | None = None,
+  ) -> dict[str, Any]:
+    ts = pulled_at or utc_now_iso()
+    with self._lock:
+      self._conn.execute(
+        """
+        INSERT INTO segments (
+          segment_id, route_id, pulled_at, status, hard_case_count,
+          miles, archived_path, pruned, voltage_mv
+        ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?)
+        ON CONFLICT(segment_id) DO UPDATE SET
+          route_id = excluded.route_id,
+          pulled_at = excluded.pulled_at,
+          status = excluded.status,
+          hard_case_count = excluded.hard_case_count,
+          miles = excluded.miles,
+          archived_path = excluded.archived_path,
+          pruned = excluded.pruned,
+          voltage_mv = excluded.voltage_mv
+        """,
+        (
+          segment_id,
+          route_id,
+          ts,
+          status,
+          int(hard_case_count),
+          float(miles),
+          archived_path,
+          int(bool(pruned)),
+          int(voltage_mv) if voltage_mv is not None else None,
+        ),
+      )
+      self._conn.commit()
+      row = self._conn.execute("SELECT * FROM segments WHERE segment_id = ?", (segment_id,)).fetchone()
+      return self._hydrate_segment(row) or {}
+
+  def update_segment(self, segment_id: str, **fields: Any) -> bool:
+    allowed = {"route_id", "pulled_at", "status", "hard_case_count", "miles", "archived_path", "pruned", "voltage_mv"}
+    updates = {k: v for k, v in fields.items() if k in allowed}
+    if not updates:
+      return False
+    if "pruned" in updates:
+      updates["pruned"] = int(bool(updates["pruned"]))
+    cols = ", ".join(f"{k} = ?" for k in updates)
+    vals = [*updates.values(), segment_id]
+    with self._lock:
+      cur = self._conn.execute(f"UPDATE segments SET {cols} WHERE segment_id = ?", tuple(vals))
+      self._conn.commit()
+      return cur.rowcount > 0
+
+  def get_segment(self, segment_id: str) -> dict[str, Any] | None:
+    with self._lock:
+      row = self._conn.execute("SELECT * FROM segments WHERE segment_id = ?", (segment_id,)).fetchone()
+      return self._hydrate_segment(row)
+
+  def has_segment(self, segment_id: str) -> bool:
+    with self._lock:
+      row = self._conn.execute("SELECT 1 FROM segments WHERE segment_id = ?", (segment_id,)).fetchone()
+      return row is not None
+
+  def get_synced_segment_ids(self) -> set[str]:
+    with self._lock:
+      rows = self._conn.execute("SELECT segment_id FROM segments").fetchall()
+      return {str(r["segment_id"]) for r in rows}
+
+  def list_segments(self, *, status: str | None = None, limit: int = 200) -> list[dict[str, Any]]:
+    with self._lock:
+      if status is not None:
+        rows = self._conn.execute(
+          "SELECT * FROM segments WHERE status = ? ORDER BY pulled_at DESC LIMIT ?",
+          (status, int(limit)),
+        ).fetchall()
+      else:
+        rows = self._conn.execute(
+          "SELECT * FROM segments ORDER BY pulled_at DESC LIMIT ?",
+          (int(limit),),
+        ).fetchall()
+      return [self._hydrate_segment(r) for r in rows if r is not None]
+
+  # --- voltage_log ---
+
+  def log_voltage(
+    self,
+    voltage_mv: int,
+    *,
+    current_ma: int | None = None,
+    ignition: bool = False,
+    on_home_wifi: bool = True,
+    ts: str | None = None,
+  ) -> int:
+    stamp = ts or utc_now_iso()
+    with self._lock:
+      cur = self._conn.execute(
+        """
+        INSERT INTO voltage_log (ts, voltage_mv, current_ma, ignition, on_home_wifi)
+        VALUES (?, ?, ?, ?, ?)
+        """,
+        (
+          stamp,
+          int(voltage_mv),
+          int(current_ma) if current_ma is not None else None,
+          int(bool(ignition)),
+          int(bool(on_home_wifi)),
+        ),
+      )
+      self._conn.commit()
+      return int(cur.lastrowid or 0)
+
+  def list_voltage_log(self, *, limit: int = 200, ascending: bool = False) -> list[dict[str, Any]]:
+    order = "ASC" if ascending else "DESC"
+    with self._lock:
+      rows = self._conn.execute(
+        f"SELECT * FROM voltage_log ORDER BY ts {order}, id {order} LIMIT ?",
+        (int(limit),),
+      ).fetchall()
+      return [self._hydrate_voltage(r) for r in rows if r is not None]
+
+  def get_latest_voltage(self) -> dict[str, Any] | None:
+    rows = self.list_voltage_log(limit=1, ascending=False)
+    return rows[0] if rows else None
+
+  # --- mined_clips ---
+
+  def add_mined_clip(
+    self,
+    clip_id: str,
+    segment_id: str,
+    frame_idx: int,
+    reason: str,
+    image_path: str | Path,
+    clip_meta: dict[str, Any] | str | None = None,
+    *,
+    created_at: str | None = None,
+  ) -> dict[str, Any]:
+    ts = created_at or utc_now_iso()
+    meta_json = _to_json_str(clip_meta, "{}")
+    with self._lock:
+      self._conn.execute(
+        """
+        INSERT INTO mined_clips (
+          clip_id, segment_id, frame_idx, reason, image_path, clip_meta_json, created_at
+        ) VALUES (?, ?, ?, ?, ?, ?, ?)
+        ON CONFLICT(clip_id) DO UPDATE SET
+          segment_id = excluded.segment_id,
+          frame_idx = excluded.frame_idx,
+          reason = excluded.reason,
+          image_path = excluded.image_path,
+          clip_meta_json = excluded.clip_meta_json,
+          created_at = excluded.created_at
+        """,
+        (clip_id, segment_id, int(frame_idx), reason, str(image_path), meta_json, ts),
+      )
+      self._conn.commit()
+      row = self._conn.execute("SELECT * FROM mined_clips WHERE clip_id = ?", (clip_id,)).fetchone()
+      return self._hydrate_clip(row) or {}
+
+  def get_mined_clip(self, clip_id: str) -> dict[str, Any] | None:
+    with self._lock:
+      row = self._conn.execute("SELECT * FROM mined_clips WHERE clip_id = ?", (clip_id,)).fetchone()
+      return self._hydrate_clip(row)
+
+  def list_mined_clips(
+    self,
+    *,
+    segment_id: str | None = None,
+    unqueued_only: bool = False,
+    limit: int = 500,
+  ) -> list[dict[str, Any]]:
+    clauses: list[str] = []
+    params: list[Any] = []
+    if segment_id is not None:
+      clauses.append("m.segment_id = ?")
+      params.append(segment_id)
+    if unqueued_only:
+      clauses.append("NOT EXISTS (SELECT 1 FROM review_items r WHERE r.clip_id = m.clip_id)")
+    where = f"WHERE {' AND '.join(clauses)}" if clauses else ""
+    params.append(int(limit))
+    with self._lock:
+      rows = self._conn.execute(
+        f"SELECT m.* FROM mined_clips m {where} ORDER BY m.created_at DESC LIMIT ?",
+        tuple(params),
+      ).fetchall()
+      return [self._hydrate_clip(r) for r in rows if r is not None]
+
+  # --- review_items ---
+
+  def add_review_item(
+    self,
+    item_id: str,
+    clip_id: str,
+    image_path: str | Path,
+    reason: str,
+    proposed_boxes: list[dict[str, Any]] | str | None = None,
+    *,
+    approved_boxes: list[dict[str, Any]] | str | None = None,
+    status: str = "pending",
+    reviewed_at: str | None = None,
+    split: str = "train",
+  ) -> dict[str, Any]:
+    if status not in VALID_REVIEW_STATUSES:
+      raise ValueError(f"Invalid review status: {status!r}")
+    if split not in VALID_REVIEW_SPLITS:
+      raise ValueError(f"Invalid review split: {split!r}")
+    prop_json = _to_json_str(proposed_boxes, "[]")
+    appr_json = _to_json_str(approved_boxes, "[]")
+    with self._lock:
+      self._conn.execute(
+        """
+        INSERT INTO review_items (
+          item_id, clip_id, image_path, reason, proposed_boxes_json,
+          approved_boxes_json, status, reviewed_at, split
+        ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?)
+        ON CONFLICT(item_id) DO UPDATE SET
+          clip_id = excluded.clip_id,
+          image_path = excluded.image_path,
+          reason = excluded.reason,
+          proposed_boxes_json = excluded.proposed_boxes_json,
+          approved_boxes_json = excluded.approved_boxes_json,
+          status = excluded.status,
+          reviewed_at = excluded.reviewed_at,
+          split = excluded.split
+        """,
+        (item_id, clip_id, str(image_path), reason, prop_json, appr_json, status, reviewed_at, split),
+      )
+      self._conn.commit()
+      row = self._conn.execute("SELECT * FROM review_items WHERE item_id = ?", (item_id,)).fetchone()
+      return self._hydrate_review(row) or {}
+
+  def get_review_item(self, item_id: str) -> dict[str, Any] | None:
+    with self._lock:
+      row = self._conn.execute("SELECT * FROM review_items WHERE item_id = ?", (item_id,)).fetchone()
+      return self._hydrate_review(row)
+
+  def get_next_pending_review(self, *, offset: int = 0) -> dict[str, Any] | None:
+    with self._lock:
+      row = self._conn.execute(
+        "SELECT * FROM review_items WHERE status = 'pending' ORDER BY rowid ASC LIMIT 1 OFFSET ?",
+        (max(0, int(offset)),),
+      ).fetchone()
+      return self._hydrate_review(row)
+
+  def list_review_items(
+    self,
+    *,
+    status: str | None = None,
+    split: str | None = None,
+    limit: int = 500,
+  ) -> list[dict[str, Any]]:
+    clauses: list[str] = []
+    params: list[Any] = []
+    if status is not None:
+      clauses.append("status = ?")
+      params.append(status)
+    if split is not None:
+      clauses.append("split = ?")
+      params.append(split)
+    where = f"WHERE {' AND '.join(clauses)}" if clauses else ""
+    params.append(int(limit))
+    with self._lock:
+      rows = self._conn.execute(
+        f"SELECT * FROM review_items {where} ORDER BY rowid ASC LIMIT ?",
+        tuple(params),
+      ).fetchall()
+      return [self._hydrate_review(r) for r in rows if r is not None]
+
+  def decide_review_item(
+    self,
+    item_id: str,
+    status: str,
+    approved_boxes: list[dict[str, Any]] | str | None = None,
+    *,
+    split: str | None = None,
+    reviewed_at: str | None = None,
+  ) -> dict[str, Any] | None:
+    if status not in VALID_REVIEW_STATUSES:
+      raise ValueError(f"Invalid review status: {status!r}")
+    if split is not None and split not in VALID_REVIEW_SPLITS:
+      raise ValueError(f"Invalid review split: {split!r}")
+
+    with self._lock:
+      existing = self._conn.execute("SELECT * FROM review_items WHERE item_id = ?", (item_id,)).fetchone()
+      if existing is None:
+        return None
+      if approved_boxes is not None:
+        appr_json = _to_json_str(approved_boxes, "[]")
+      elif status == "hard_negative":
+        appr_json = "[]"
+      elif status == "approved":
+        appr_json = existing["proposed_boxes_json"]
+      else:
+        appr_json = existing["approved_boxes_json"]
+
+      new_split = split if split is not None else existing["split"]
+      stamp = reviewed_at or utc_now_iso()
+      self._conn.execute(
+        """
+        UPDATE review_items
+        SET status = ?, approved_boxes_json = ?, reviewed_at = ?, split = ?
+        WHERE item_id = ?
+        """,
+        (status, appr_json, stamp, new_split, item_id),
+      )
+      self._conn.commit()
+      row = self._conn.execute("SELECT * FROM review_items WHERE item_id = ?", (item_id,)).fetchone()
+      return self._hydrate_review(row)
+
+  def count_review_items(self) -> dict[str, int]:
+    counts = {"pending": 0, "approved": 0, "rejected": 0, "hard_negative": 0, "total": 0}
+    with self._lock:
+      rows = self._conn.execute("SELECT status, COUNT(*) AS cnt FROM review_items GROUP BY status").fetchall()
+      for r in rows:
+        st = str(r["status"])
+        cnt = int(r["cnt"])
+        counts[st] = cnt
+        counts["total"] += cnt
+    return counts
+
+  # --- model_versions ---
+
+  def add_model_version(
+    self,
+    version_id: str,
+    onnx_path: str | Path,
+    sha256: str,
+    *,
+    metrics: dict[str, Any] | str | None = None,
+    gates_passed: bool = False,
+    promoted: bool = False,
+    active_on_device: bool = False,
+    created_at: str | None = None,
+  ) -> dict[str, Any]:
+    ts = created_at or utc_now_iso()
+    metrics_json = _to_json_str(metrics, "{}")
+    with self._lock:
+      if active_on_device:
+        self._conn.execute("UPDATE model_versions SET active_on_device = 0")
+      self._conn.execute(
+        """
+        INSERT INTO model_versions (
+          version_id, created_at, onnx_path, sha256, metrics_json,
+          gates_passed, promoted, active_on_device
+        ) VALUES (?, ?, ?, ?, ?, ?, ?, ?)
+        ON CONFLICT(version_id) DO UPDATE SET
+          created_at = excluded.created_at,
+          onnx_path = excluded.onnx_path,
+          sha256 = excluded.sha256,
+          metrics_json = excluded.metrics_json,
+          gates_passed = excluded.gates_passed,
+          promoted = excluded.promoted,
+          active_on_device = excluded.active_on_device
+        """,
+        (
+          version_id,
+          ts,
+          str(onnx_path),
+          sha256,
+          metrics_json,
+          int(bool(gates_passed)),
+          int(bool(promoted)),
+          int(bool(active_on_device)),
+        ),
+      )
+      self._conn.commit()
+      row = self._conn.execute("SELECT * FROM model_versions WHERE version_id = ?", (version_id,)).fetchone()
+      return self._hydrate_model(row) or {}
+
+  def get_model_version(self, version_id: str) -> dict[str, Any] | None:
+    with self._lock:
+      row = self._conn.execute("SELECT * FROM model_versions WHERE version_id = ?", (version_id,)).fetchone()
+      return self._hydrate_model(row)
+
+  def get_active_model_version(self) -> dict[str, Any] | None:
+    with self._lock:
+      row = self._conn.execute(
+        "SELECT * FROM model_versions WHERE active_on_device = 1 ORDER BY created_at DESC LIMIT 1"
+      ).fetchone()
+      return self._hydrate_model(row)
+
+  def list_model_versions(self, *, limit: int = 100) -> list[dict[str, Any]]:
+    with self._lock:
+      rows = self._conn.execute(
+        "SELECT * FROM model_versions ORDER BY created_at DESC LIMIT ?",
+        (int(limit),),
+      ).fetchall()
+      return [self._hydrate_model(r) for r in rows if r is not None]
+
+  def set_active_model_version(self, version_id: str, *, promoted: bool = True) -> bool:
+    with self._lock:
+      exists = self._conn.execute("SELECT 1 FROM model_versions WHERE version_id = ?", (version_id,)).fetchone()
+      if exists is None:
+        return False
+      self._conn.execute("UPDATE model_versions SET active_on_device = 0")
+      self._conn.execute(
+        "UPDATE model_versions SET active_on_device = 1, promoted = ? WHERE version_id = ?",
+        (int(bool(promoted)), version_id),
+      )
+      self._conn.commit()
+      return True
+
+  # --- sync_runs ---
+
+  def add_sync_run(
+    self,
+    run_id: str,
+    upstream_ref: str,
+    upstream_sha: str,
+    test_branch: str,
+    *,
+    tests_passed: bool = False,
+    hooks_ok: bool = False,
+    gates_passed: bool = False,
+    summary: dict[str, Any] | str | None = None,
+    status: str = "completed",
+    created_at: str | None = None,
+  ) -> dict[str, Any]:
+    ts = created_at or utc_now_iso()
+    summary_json = _to_json_str(summary, "{}")
+    with self._lock:
+      self._conn.execute(
+        """
+        INSERT INTO sync_runs (
+          run_id, created_at, upstream_ref, upstream_sha, test_branch,
+          tests_passed, hooks_ok, gates_passed, summary_json, status
+        ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+        ON CONFLICT(run_id) DO UPDATE SET
+          created_at = excluded.created_at,
+          upstream_ref = excluded.upstream_ref,
+          upstream_sha = excluded.upstream_sha,
+          test_branch = excluded.test_branch,
+          tests_passed = excluded.tests_passed,
+          hooks_ok = excluded.hooks_ok,
+          gates_passed = excluded.gates_passed,
+          summary_json = excluded.summary_json,
+          status = excluded.status
+        """,
+        (
+          run_id,
+          ts,
+          upstream_ref,
+          upstream_sha,
+          test_branch,
+          int(bool(tests_passed)),
+          int(bool(hooks_ok)),
+          int(bool(gates_passed)),
+          summary_json,
+          status,
+        ),
+      )
+      self._conn.commit()
+      row = self._conn.execute("SELECT * FROM sync_runs WHERE run_id = ?", (run_id,)).fetchone()
+      return self._hydrate_sync(row) or {}
+
+  def list_sync_runs(self, *, limit: int = 50) -> list[dict[str, Any]]:
+    with self._lock:
+      rows = self._conn.execute(
+        "SELECT * FROM sync_runs ORDER BY created_at DESC LIMIT ?",
+        (int(limit),),
+      ).fetchall()
+      return [self._hydrate_sync(r) for r in rows if r is not None]
+
+  def get_latest_sync_run(self) -> dict[str, Any] | None:
+    runs = self.list_sync_runs(limit=1)
+    return runs[0] if runs else None
+
+  # --- osm_runs ---
+
+  def add_osm_run(
+    self,
+    run_id: str,
+    node_count: int,
+    query_ms: float,
+    db_path: str | Path,
+    sha256: str,
+    *,
+    pushed_to_device: bool = False,
+    status: str = "completed",
+    created_at: str | None = None,
+  ) -> dict[str, Any]:
+    ts = created_at or utc_now_iso()
+    with self._lock:
+      self._conn.execute(
+        """
+        INSERT INTO osm_runs (
+          run_id, created_at, node_count, query_ms, db_path, sha256,
+          pushed_to_device, status
+        ) VALUES (?, ?, ?, ?, ?, ?, ?, ?)
+        ON CONFLICT(run_id) DO UPDATE SET
+          created_at = excluded.created_at,
+          node_count = excluded.node_count,
+          query_ms = excluded.query_ms,
+          db_path = excluded.db_path,
+          sha256 = excluded.sha256,
+          pushed_to_device = excluded.pushed_to_device,
+          status = excluded.status
+        """,
+        (
+          run_id,
+          ts,
+          int(node_count),
+          float(query_ms),
+          str(db_path),
+          sha256,
+          int(bool(pushed_to_device)),
+          status,
+        ),
+      )
+      self._conn.commit()
+      row = self._conn.execute("SELECT * FROM osm_runs WHERE run_id = ?", (run_id,)).fetchone()
+      return self._hydrate_osm(row) or {}
+
+  def list_osm_runs(self, *, limit: int = 50) -> list[dict[str, Any]]:
+    with self._lock:
+      rows = self._conn.execute(
+        "SELECT * FROM osm_runs ORDER BY created_at DESC LIMIT ?",
+        (int(limit),),
+      ).fetchall()
+      return [self._hydrate_osm(r) for r in rows if r is not None]
+
+  def get_latest_osm_run(self) -> dict[str, Any] | None:
+    runs = self.list_osm_runs(limit=1)
+    return runs[0] if runs else None
+
+  # --- Dashboard summary ---
+
+  def get_health_summary(self) -> dict[str, Any]:
+    with self._lock:
+      seg_agg = self._conn.execute(
+        """
+        SELECT
+          COUNT(*) AS total_segments,
+          COALESCE(SUM(miles), 0.0) AS total_miles,
+          COALESCE(SUM(hard_case_count), 0) AS total_hard_cases,
+          COALESCE(SUM(CASE WHEN pruned = 1 THEN 1 ELSE 0 END), 0) AS pruned_segments,
+          COALESCE(SUM(CASE WHEN archived_path IS NOT NULL AND archived_path != '' THEN 1 ELSE 0 END), 0) AS archived_segments
+        FROM segments
+        """
+      ).fetchone()
+      clip_cnt = self._conn.execute("SELECT COUNT(*) AS cnt FROM mined_clips").fetchone()
+    return {
+      "total_segments": int(seg_agg["total_segments"]) if seg_agg else 0,
+      "total_miles": round(float(seg_agg["total_miles"]), 2) if seg_agg else 0.0,
+      "total_hard_cases": int(seg_agg["total_hard_cases"]) if seg_agg else 0,
+      "pruned_segments": int(seg_agg["pruned_segments"]) if seg_agg else 0,
+      "archived_segments": int(seg_agg["archived_segments"]) if seg_agg else 0,
+      "total_mined_clips": int(clip_cnt["cnt"]) if clip_cnt else 0,
+      "review_counts": self.count_review_items(),
+      "latest_voltage": self.get_latest_voltage(),
+      "active_model": self.get_active_model_version(),
+      "latest_sync_run": self.get_latest_sync_run(),
+      "latest_osm_run": self.get_latest_osm_run(),
+    }

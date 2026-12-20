@@ -1,0 +1,413 @@
+"""Unit tests for Maverick Flywheel Local Web Control Center (:8095)."""
+from __future__ import annotations
+
+from datetime import datetime, timezone
+import http.client
+import json
+from pathlib import Path
+import tempfile
+import unittest
+
+from flywheel.config import FlywheelConfig
+from flywheel.control_center import (
+  DEFAULT_CONTROL_CENTER_PORT,
+  FlywheelControlCenter,
+  get_disk_usage,
+)
+from flywheel.gpu_lock import PoliteGpuGuard
+from flywheel.storage import FlywheelDB, ensure_directories
+
+# Minimal valid 1x1 PNG bytes for offline media serving tests.
+TINY_PNG = (
+  b"\x89PNG\r\n\x1a\n\x00\x00\x00\rIHDR\x00\x00\x00\x01\x00\x00\x00\x01"
+  b"\x08\x02\x00\x00\x00\x90wS\xde\x00\x00\x00\x0cIDATx\x9cc\xf8\xcf\xc0"
+  b"\x00\x00\x03\x01\x01\x00\x18\xdd\x8d\xb0\x00\x00\x00\x00IEND\xaeB`\x82"
+)
+
+
+def _request(
+  port: int,
+  method: str,
+  path: str,
+  body: dict | None = None,
+  timeout: float = 3.0,
+) -> tuple[int, dict[str, str], bytes]:
+  conn = http.client.HTTPConnection("127.0.0.1", port, timeout=timeout)
+  try:
+    headers: dict[str, str] = {}
+    payload: bytes | None = None
+    if body is not None:
+      payload = json.dumps(body).encode("utf-8")
+      headers["Content-Type"] = "application/json"
+      headers["Content-Length"] = str(len(payload))
+    conn.request(method, path, body=payload, headers=headers)
+    resp = conn.getresponse()
+    raw = resp.read()
+    resp_headers = {k.lower(): v for k, v in resp.getheaders()}
+    return resp.status, resp_headers, raw
+  finally:
+    conn.close()
+
+
+class TestFlywheelControlCenter(unittest.TestCase):
+  def setUp(self) -> None:
+    self._tmp = tempfile.TemporaryDirectory()
+    tmp_root = Path(self._tmp.name)
+    self.cfg = FlywheelConfig(
+      hot_root=tmp_root / "hot",
+      cold_routes_root=tmp_root / "cold" / "routes",
+      gpu_lock_file=tmp_root / "locks" / "gpu_work.lock",
+      comma_ip="192.168.86.128",
+      control_center_port=DEFAULT_CONTROL_CENTER_PORT,
+    )
+    ensure_directories(self.cfg, include_cold=True)
+    self.db = FlywheelDB(self.cfg.db_path)
+
+    # Create sample mined PNGs inside hot_root/mined
+    self.img1 = self.cfg.mined_dir / "seg_001_f100.png"
+    self.img2 = self.cfg.mined_dir / "seg_001_f200.png"
+    self.img3 = self.cfg.mined_dir / "seg_002_f300.png"
+    for p in (self.img1, self.img2, self.img3):
+      p.write_bytes(TINY_PNG)
+
+    # Seed segments, clips, review items, models, sync, osm, voltage
+    self.db.upsert_segment(
+      "2026-12-20--08-00-00--0",
+      route_id="2026-12-20--08-00-00",
+      status="mined",
+      hard_case_count=2,
+      miles=12.4,
+      archived_path=str(self.cfg.cold_routes_root / "2026-12-20--08-00-00--0"),
+      voltage_mv=12510,
+    )
+    self.db.add_mined_clip(
+      "clip-1",
+      "2026-12-20--08-00-00--0",
+      100,
+      "osm_hit_vision_miss",
+      self.img1,
+      {"v_ego_mps": 14.2, "weather": "rain"},
+    )
+    self.db.add_mined_clip(
+      "clip-2",
+      "2026-12-20--08-00-00--0",
+      200,
+      "borderline_or_hard_negative",
+      self.img2,
+      {"v_ego_mps": 18.0},
+    )
+    self.db.add_mined_clip(
+      "clip-3",
+      "2026-12-20--08-00-00--0",
+      300,
+      "unmapped_vision_hit",
+      self.img3,
+      {"v_ego_mps": 11.5},
+    )
+
+    self.db.add_review_item(
+      "rev-1",
+      "clip-1",
+      self.img1,
+      "osm_hit_vision_miss",
+      [{"cls": "stop_sign", "confidence": 0.87, "bbox_norm": [0.62, 0.34, 0.70, 0.48]}],
+    )
+    self.db.add_review_item(
+      "rev-2",
+      "clip-2",
+      self.img2,
+      "borderline_or_hard_negative",
+      [{"cls": "traffic_light_yellow", "confidence": 0.28, "bbox_norm": [0.40, 0.20, 0.45, 0.30]}],
+    )
+    self.db.add_review_item(
+      "rev-3",
+      "clip-3",
+      self.img3,
+      "unmapped_vision_hit",
+      [{"cls": "stop_sign", "confidence": 0.64, "bbox_norm": [0.55, 0.35, 0.63, 0.46]}],
+    )
+
+    self.db.add_model_version(
+      "v001",
+      self.cfg.models_dir / "v001.onnx",
+      "a" * 64,
+      metrics={"map50": 0.84, "recall": 0.91, "fp_per_100mi": 0.4},
+      gates_passed=True,
+      promoted=True,
+      active_on_device=True,
+    )
+    self.db.add_model_version(
+      "v002",
+      self.cfg.models_dir / "v002.onnx",
+      "b" * 64,
+      metrics={"map50": 0.89, "recall": 0.95, "fp_per_100mi": 0.2},
+      gates_passed=True,
+      promoted=False,
+      active_on_device=False,
+    )
+
+    self.db.add_sync_run(
+      "sync-1",
+      "origin/bp-current",
+      "1234567890abcdef",
+      "sync/bp-7.1.3",
+      tests_passed=True,
+      hooks_ok=True,
+      gates_passed=True,
+      summary={"tests": 123, "hooks": "ok"},
+      status="green",
+    )
+    self.db.add_osm_run(
+      "osm-1",
+      248512,
+      14.2,
+      self.cfg.osm_dir / "wa_maverick_stops.sqlite",
+      "c" * 64,
+      pushed_to_device=True,
+      status="completed",
+    )
+
+    self.db.log_voltage(12540, current_ma=-210, ignition=False, on_home_wifi=True, ts="2026-12-20T01:00:00+00:00")
+    self.db.log_voltage(12480, current_ma=-195, ignition=False, on_home_wifi=True, ts="2026-12-20T02:00:00+00:00")
+    self.db.log_voltage(12420, current_ma=-180, ignition=False, on_home_wifi=True, ts="2026-12-20T03:00:00+00:00")
+
+    self.dispatched: list[tuple[str, dict]] = []
+
+    def _make_handler(action: str):
+      def _fn(payload: dict):
+        self.dispatched.append((action, dict(payload)))
+        if payload.get("fail"):
+          raise RuntimeError("boom")
+        return {"action": action, "ok": True, "echo": payload}
+      return _fn
+
+    self.gpu_guard = PoliteGpuGuard(
+      self.cfg,
+      use_miner_guard=False,
+      process_lister=lambda: [],
+      now_fn=lambda: datetime(2026, 12, 20, 10, 0, tzinfo=timezone.utc),  # 2:00 AM PT (Night Owl)
+    )
+
+    self.center = FlywheelControlCenter(
+      self.cfg,
+      db=self.db,
+      gpu_guard=self.gpu_guard,
+      host="127.0.0.1",
+      port=0,
+      action_handlers={
+        "run-teacher": _make_handler("run-teacher"),
+        "retrain": _make_handler("retrain"),
+        "hot-push": _make_handler("hot-push"),
+        "rollback": _make_handler("rollback"),
+        "check-bluepilot": _make_handler("check-bluepilot"),
+        "refresh-osm": _make_handler("refresh-osm"),
+      },
+      disk_usage_fn=lambda p: {
+        "path": str(p),
+        "available": True,
+        "total_gb": 1000.0,
+        "used_gb": 250.0,
+        "free_gb": 750.0,
+        "used_pct": 25.0,
+      },
+    )
+    self.center.start()
+
+  def tearDown(self) -> None:
+    self.center.stop()
+    self.db.close()
+    self._tmp.cleanup()
+
+  def test_default_port_and_zero_cdn_offline_html(self) -> None:
+    self.assertEqual(DEFAULT_CONTROL_CENTER_PORT, 8095)
+    status, headers, body = _request(self.center.port, "GET", "/")
+    self.assertEqual(status, 200)
+    self.assertIn("text/html", headers.get("content-type", ""))
+    html = body.decode("utf-8")
+
+    # Zero external CDN dependencies
+    self.assertNotIn("http://", html)
+    self.assertNotIn("https://", html)
+    self.assertNotIn("cdn.", html.lower())
+
+    for marker in (
+      "1. Review Queue",
+      "2. Models &amp; Replay Gates",
+      "3. BluePilot &amp; OSM Sync",
+      "4. Maverick Health",
+      "reviewCanvas",
+      "stop_ahead_w3_1",
+      "ArrowLeft",
+      "ArrowRight",
+      "/api/review/next",
+      "/api/models",
+      "/api/sync",
+      "/api/health",
+      "voltageSvg",
+      "NEVER auto-deployed",
+    ):
+      self.assertIn(marker, html)
+
+  def test_server_health_endpoint(self) -> None:
+    status, _, raw = _request(self.center.port, "GET", "/health")
+    self.assertEqual(status, 200)
+    data = json.loads(raw.decode("utf-8"))
+    self.assertEqual(data["status"], "ok")
+    self.assertEqual(data["port"], self.center.port)
+
+  def test_review_queue_navigation_media_and_decisions(self) -> None:
+    # Fetch item 0 and item 1 via offset navigation
+    st, _, raw = _request(self.center.port, "GET", "/api/review/next?offset=0")
+    self.assertEqual(st, 200)
+    d0 = json.loads(raw.decode("utf-8"))
+    self.assertTrue(d0["ok"])
+    self.assertEqual(d0["item"]["item_id"], "rev-1")
+    self.assertEqual(d0["media_url"], "/media/rev-1")
+    self.assertEqual(d0["clip_meta"]["weather"], "rain")
+    self.assertEqual(d0["counts"]["pending"], 3)
+
+    st, _, raw = _request(self.center.port, "GET", "/api/review/next?offset=1")
+    self.assertEqual(st, 200)
+    d1 = json.loads(raw.decode("utf-8"))
+    self.assertEqual(d1["item"]["item_id"], "rev-2")
+
+    # Fetch media PNG via item_id, clip_id, and filename
+    for media_path in ("/media/rev-1", "/media/clip-1", "/media/seg_001_f100.png"):
+      st, headers, data = _request(self.center.port, "GET", media_path)
+      self.assertEqual(st, 200)
+      self.assertIn("image/png", headers.get("content-type", ""))
+      self.assertEqual(data, TINY_PNG)
+
+    # Path traversal outside Flywheel roots must be blocked
+    st, _, _ = _request(self.center.port, "GET", "/media/../../etc/passwd")
+    self.assertEqual(st, 404)
+
+    # Shortcut A: Approve rev-1 -> copies proposed_boxes to approved_boxes
+    st, _, raw = _request(self.center.port, "POST", "/api/review/rev-1/decide", {"status": "approved"})
+    self.assertEqual(st, 200)
+    res1 = json.loads(raw.decode("utf-8"))
+    self.assertEqual(res1["item"]["status"], "approved")
+    self.assertEqual(len(res1["item"]["approved_boxes"]), 1)
+    self.assertEqual(res1["item"]["approved_boxes"][0]["cls"], "stop_sign")
+    self.assertEqual(res1["counts"]["approved"], 1)
+    self.assertEqual(res1["counts"]["pending"], 2)
+
+    # Shortcut N: Hard Negative on rev-2 -> empties approved_boxes
+    st, _, raw = _request(
+      self.center.port,
+      "POST",
+      "/api/review/rev-2/decide",
+      {"status": "hard_negative", "approved_boxes": [{"cls": "stop_sign"}]},
+    )
+    self.assertEqual(st, 200)
+    res2 = json.loads(raw.decode("utf-8"))
+    self.assertEqual(res2["item"]["status"], "hard_negative")
+    self.assertEqual(res2["item"]["approved_boxes"], [])
+
+    # Shortcut S: Relabel rev-3 as stop_ahead_w3_1 and approve
+    st, _, raw = _request(
+      self.center.port,
+      "POST",
+      "/api/review/rev-3/decide",
+      {"status": "approved", "relabel_class": "stop_ahead_w3_1"},
+    )
+    self.assertEqual(st, 200)
+    res3 = json.loads(raw.decode("utf-8"))
+    self.assertEqual(res3["item"]["status"], "approved")
+    self.assertEqual(res3["item"]["approved_boxes"][0]["cls"], "stop_ahead_w3_1")
+    self.assertEqual(res3["counts"]["pending"], 0)
+    self.assertIsNone(res3["next_item"])
+
+    # Invalid status / unknown item return proper 4xx codes
+    st_bad, _, _ = _request(self.center.port, "POST", "/api/review/rev-1/decide", {"status": "bogus"})
+    self.assertEqual(st_bad, 400)
+    st_404, _, _ = _request(self.center.port, "POST", "/api/review/missing/decide", {"status": "rejected"})
+    self.assertEqual(st_404, 404)
+
+  def test_models_sync_and_health_endpoints(self) -> None:
+    # /api/models
+    st, _, raw = _request(self.center.port, "GET", "/api/models")
+    self.assertEqual(st, 200)
+    models = json.loads(raw.decode("utf-8"))
+    self.assertTrue(models["ok"])
+    self.assertEqual(models["active_model"]["version_id"], "v001")
+    self.assertEqual(len(models["versions"]), 2)
+    self.assertFalse(models["ready_for_retrain"])
+    self.assertTrue(models["gpu"]["in_night_owl_window"])
+
+    # /api/sync (human approval enforced: auto_deploy_code=False + copy-ready command)
+    st, _, raw = _request(self.center.port, "GET", "/api/sync")
+    self.assertEqual(st, 200)
+    sync_data = json.loads(raw.decode("utf-8"))
+    self.assertFalse(sync_data["auto_deploy_code"])
+    self.assertEqual(sync_data["latest_sync"]["test_branch"], "sync/bp-7.1.3")
+    self.assertTrue(sync_data["latest_sync"]["tests_passed"])
+    self.assertTrue(sync_data["latest_sync"]["hooks_ok"])
+    self.assertTrue(sync_data["latest_sync"]["gates_passed"])
+    self.assertIn("-Action Deploy", sync_data["safe_deploy_command"])
+    self.assertIn("sync/bp-7.1.3", sync_data["safe_deploy_command"])
+    self.assertEqual(sync_data["latest_osm"]["node_count"], 248512)
+    self.assertTrue(sync_data["latest_osm"]["pushed_to_device"])
+
+    # /api/health
+    st, _, raw = _request(self.center.port, "GET", "/api/health")
+    self.assertEqual(st, 200)
+    health = json.loads(raw.decode("utf-8"))
+    self.assertAlmostEqual(health["summary"]["total_miles"], 12.4, places=1)
+    self.assertEqual(len(health["voltage_series"]), 3)
+    self.assertAlmostEqual(health["voltage_series"][0]["voltage_v"], 12.54, places=2)
+    self.assertAlmostEqual(health["voltage_series"][-1]["voltage_v"], 12.42, places=2)
+    self.assertTrue(health["disks"]["hot"]["available"])
+    self.assertTrue(health["disks"]["cold"]["available"])
+    self.assertTrue(health["gpu"]["available"])
+
+  def test_background_action_dispatch_success_and_failure(self) -> None:
+    actions = [
+      ("run-teacher", {}),
+      ("retrain", {}),
+      ("hot-push", {"version_id": "v002"}),
+      ("rollback", {}),
+      ("check-bluepilot", {}),
+      ("refresh-osm", {}),
+    ]
+    job_ids: list[str] = []
+    for action, body in actions:
+      st, _, raw = _request(self.center.port, "POST", f"/api/actions/{action}", body)
+      self.assertEqual(st, 202)
+      resp = json.loads(raw.decode("utf-8"))
+      self.assertTrue(resp["ok"])
+      self.assertEqual(resp["action"], action)
+      job_ids.append(resp["job_id"])
+
+    # Dispatch one failing action to ensure clean error capture
+    st, _, raw = _request(self.center.port, "POST", "/api/actions/retrain", {"fail": True})
+    self.assertEqual(st, 202)
+    fail_job_id = json.loads(raw.decode("utf-8"))["job_id"]
+
+    self.assertTrue(self.center.jobs.wait_for_idle(timeout_s=3.0))
+
+    for jid in job_ids:
+      st, _, raw = _request(self.center.port, "GET", f"/api/jobs/{jid}")
+      self.assertEqual(st, 200)
+      job = json.loads(raw.decode("utf-8"))["job"]
+      self.assertEqual(job["status"], "succeeded")
+      self.assertIsNone(job["error"])
+
+    st, _, raw = _request(self.center.port, "GET", f"/api/jobs/{fail_job_id}")
+    self.assertEqual(st, 200)
+    failed = json.loads(raw.decode("utf-8"))["job"]
+    self.assertEqual(failed["status"], "failed")
+    self.assertIn("RuntimeError: boom", failed["error"])
+
+    # Unknown action returns 404
+    st_unknown, _, _ = _request(self.center.port, "POST", "/api/actions/auto-deploy-code", {})
+    self.assertEqual(st_unknown, 404)
+
+  def test_disk_usage_helper_handles_existing_and_missing_paths(self) -> None:
+    info = get_disk_usage(self.cfg.hot_root)
+    self.assertTrue(info["available"])
+    self.assertGreater(info["total_gb"], 0.0)
+
+
+if __name__ == "__main__":
+  unittest.main()
