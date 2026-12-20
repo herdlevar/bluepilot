@@ -87,10 +87,12 @@ function Require-Command {
 }
 
 function Get-SshBaseArgs {
+  $batchMode = if (-not [string]::IsNullOrWhiteSpace($SshKey)) { "yes" } else { "no" }
   $argsList = @(
     "-o", "ConnectTimeout=10",
     "-o", "ServerAliveInterval=15",
-    "-o", "BatchMode=no"
+    "-o", "StrictHostKeyChecking=accept-new",
+    "-o", "BatchMode=$batchMode"
   )
   if (-not [string]::IsNullOrWhiteSpace($SshKey)) {
     $argsList += @("-i", $SshKey)
@@ -104,8 +106,9 @@ function Invoke-RemoteBash {
     [string]$Script
   )
   $sshArgs = Get-SshBaseArgs
-  $normalized = $Script -replace "`r`n", "`n"
-  $result = $normalized | & ssh @sshArgs $Target "bash -s"
+  $normalized = ($Script -replace "`r`n", "`n") -replace "`r", "`n"
+  $b64 = [Convert]::ToBase64String([Text.Encoding]::UTF8.GetBytes($normalized))
+  $result = & ssh @sshArgs $Target "echo $b64 | base64 -d | bash"
   if ($LASTEXITCODE -ne 0) {
     throw "SSH command failed with exit code $LASTEXITCODE against $Target"
   }
@@ -143,6 +146,9 @@ set -u
 REPO="__REPO_PATH__"
 PARAMS_DIR="/data/params/d"
 REALDATA="/data/media/0/realdata"
+PY="/usr/local/venv/bin/python"
+[ -x "$PY" ] || PY="python3"
+export PYTHONPATH="$REPO:$REPO/msgq_repo:$REPO/opendbc_repo:${PYTHONPATH:-}"
 
 echo "--- Git & BluePilot Version ---"
 if [ -d "$REPO/.git" ]; then
@@ -170,13 +176,21 @@ for key in WifiFavoriteSSID MaverickSmartPower MaverickPowerMinVoltage MaverickP
 done
 
 if [ -f "$PARAMS_DIR/CarParamsPersistent" ] || [ -f "$PARAMS_DIR/CarParamsCache" ]; then
-  python3 - <<'PY' 2>/dev/null || echo "  (could not decode CarParams bytes)"
+  "$PY" - <<'PY' 2>/dev/null || echo "  (could not decode CarParams bytes)"
 import sys
 sys.path.insert(0, "__REPO_PATH__")
 try:
-  from openpilot.common.params import Params
-  from openpilot.cereal import messaging
-  from opendbc.car.structs import car
+  try:
+    from openpilot.common.params import Params
+    from openpilot.cereal import messaging
+    from opendbc.car.structs import car
+  except ImportError:
+    try:
+      from openpilot.common.params import Params
+    except ImportError:
+      from common.params import Params
+    import cereal.messaging as messaging
+    from opendbc.car.structs import car
   p = Params()
   for k in ("CarParamsPersistent", "CarParamsCache"):
     raw = p.get(k)
@@ -198,11 +212,17 @@ ls -lh /data/media/0/osm 2>/dev/null || echo "  /data/media/0/osm: <not present>
 
 echo ""
 echo "--- 12V Battery Voltage & Power ---"
-python3 - <<'PY' 2>/dev/null || true
+"$PY" - <<'PY' 2>/dev/null || true
 import sys
 sys.path.insert(0, "__REPO_PATH__")
 try:
-  from openpilot.common.hardware import HARDWARE
+  try:
+    from openpilot.common.hardware import HARDWARE
+  except ImportError:
+    try:
+      from openpilot.system.hardware import HARDWARE
+    except ImportError:
+      from system.hardware import HARDWARE
   v = HARDWARE.get_voltage()
   i = HARDWARE.get_current()
   p = HARDWARE.get_current_power_draw()
@@ -215,15 +235,21 @@ for path in /sys/class/power_supply/bms/voltage_now /sys/class/power_supply/batt
     echo "  $path = $(cat "$path")"
   fi
 done
-python3 - <<'PY' 2>/dev/null || true
+"$PY" - <<'PY' 2>/dev/null || true
 import sys
 sys.path.insert(0, "__REPO_PATH__")
 try:
-  import openpilot.cereal.messaging as messaging
-  ps = messaging.recv_one_or_none(messaging.sub_sock("pandaStates", conflate=True))
+  try:
+    import openpilot.cereal.messaging as messaging
+  except ImportError:
+    import cereal.messaging as messaging
+  ps = messaging.recv_one(messaging.sub_sock("pandaStates", conflate=True, timeout=300))
   if ps and len(ps.pandaStates) > 0:
     st = ps.pandaStates[0]
     print(f"  pandaState[0]: powerSaveEnabled={st.powerSaveEnabled} safetyModel={st.safetyModel} ignitionLine={st.ignitionLine} ignitionCan={st.ignitionCan}")
+  periph = messaging.recv_one(messaging.sub_sock("peripheralState", conflate=True, timeout=700))
+  if periph:
+    print(f"  peripheralState: 12V={periph.peripheralState.voltage/1e3:.3f}V current={periph.peripheralState.current}mA")
 except Exception as exc:
   print(f"  pandaState probe unavailable: {exc}")
 PY

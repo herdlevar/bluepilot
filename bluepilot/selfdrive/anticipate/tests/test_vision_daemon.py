@@ -3,8 +3,11 @@ from __future__ import annotations
 
 import math
 from pathlib import Path
+import sys
 import tempfile
+import types
 import unittest
+from unittest import mock
 
 import numpy as np
 
@@ -178,9 +181,252 @@ class TestStage1Detector(unittest.TestCase):
   def test_missing_model_degrades_gracefully(self) -> None:
     det = Stage1Detector(Stage1Config(model_path="/nonexistent/path/model_int8.onnx"))
     self.assertFalse(det.model_loaded)
+    self.assertEqual(det.active_backend_name, "none")
     frame = np.zeros((1208, 1928, 3), dtype=np.uint8)
     crop, meta = HorizonCropper().crop(frame)
     self.assertEqual(det.detect(crop, meta), [])
+
+
+def _make_fake_cv2(
+  forward_output: np.ndarray | None = None,
+  *,
+  raise_on_load: bool = False,
+) -> tuple[types.ModuleType, dict[str, object]]:
+  """Build a lightweight fake `cv2` module recording DNN CPU calls and blob preprocessing."""
+  recorded: dict[str, object] = {
+    "threads": [],
+    "loaded_paths": [],
+    "backends": [],
+    "targets": [],
+    "blob_calls": [],
+    "inputs": [],
+  }
+
+  class _FakeNet:
+    def setPreferableBackend(self, backend_id: int) -> None:
+      recorded["backends"].append(backend_id)  # type: ignore[union-attr]
+
+    def setPreferableTarget(self, target_id: int) -> None:
+      recorded["targets"].append(target_id)  # type: ignore[union-attr]
+
+    def setInput(self, blob: np.ndarray) -> None:
+      recorded["inputs"].append(blob)  # type: ignore[union-attr]
+
+    def forward(self) -> np.ndarray:
+      assert forward_output is not None
+      return forward_output
+
+  def _read_net_from_onnx(path: str) -> _FakeNet:
+    recorded["loaded_paths"].append(path)  # type: ignore[union-attr]
+    if raise_on_load:
+      raise RuntimeError("corrupt onnx graph")
+    return _FakeNet()
+
+  def _blob_from_image(
+    image: np.ndarray,
+    scalefactor: float = 1.0,
+    size: tuple[int, int] = (0, 0),
+    mean: tuple[float, float, float] = (0.0, 0.0, 0.0),
+    swapRB: bool = False,
+    crop: bool = False,
+  ) -> np.ndarray:
+    recorded["blob_calls"].append({  # type: ignore[union-attr]
+      "image_shape": image.shape,
+      "scalefactor": scalefactor,
+      "size": size,
+      "mean": mean,
+      "swapRB": swapRB,
+      "crop": crop,
+    })
+    out_w, out_h = int(size[0]), int(size[1])
+    y_idx = np.linspace(0, image.shape[0] - 1, out_h).astype(np.int32)
+    x_idx = np.linspace(0, image.shape[1] - 1, out_w).astype(np.int32)
+    resized = image[np.ix_(y_idx, x_idx)].astype(np.float32)
+    if swapRB:
+      resized = resized[..., ::-1]
+    resized = (resized - np.asarray(mean, dtype=np.float32)) * float(scalefactor)
+    return np.transpose(resized, (2, 0, 1))[None, ...]
+
+  def _set_num_threads(n: int) -> None:
+    recorded["threads"].append(n)  # type: ignore[union-attr]
+
+  fake_dnn = types.SimpleNamespace(
+    DNN_BACKEND_OPENCV=3,
+    DNN_TARGET_CPU=0,
+    readNetFromONNX=_read_net_from_onnx,
+    blobFromImage=_blob_from_image,
+  )
+  fake_cv2 = types.ModuleType("cv2")
+  fake_cv2.dnn = fake_dnn  # type: ignore[attr-defined]
+  fake_cv2.setNumThreads = _set_num_threads  # type: ignore[attr-defined]
+  return fake_cv2, recorded
+
+
+def _make_fake_ort(output: np.ndarray) -> tuple[types.ModuleType, dict[str, object]]:
+  """Build a lightweight fake `onnxruntime` module verifying CPUExecutionProvider priority."""
+  recorded: dict[str, object] = {"providers": [], "intra": [], "inter": [], "runs": 0}
+
+  class _SessionOptions:
+    def __init__(self) -> None:
+      self.intra_op_num_threads = 0
+      self.inter_op_num_threads = 0
+      self.execution_mode = None
+      self.graph_optimization_level = None
+
+  class _InferenceSession:
+    def __init__(self, _path: str, sess_options: _SessionOptions, providers: list[str]) -> None:
+      recorded["providers"].append(list(providers))  # type: ignore[union-attr]
+      recorded["intra"].append(sess_options.intra_op_num_threads)  # type: ignore[union-attr]
+      recorded["inter"].append(sess_options.inter_op_num_threads)  # type: ignore[union-attr]
+
+    def get_inputs(self) -> list[types.SimpleNamespace]:
+      return [types.SimpleNamespace(name="images")]
+
+    def run(self, _outs: object, _feed: dict[str, np.ndarray]) -> list[np.ndarray]:
+      recorded["runs"] = int(recorded["runs"]) + 1  # type: ignore[arg-type]
+      return [output]
+
+  fake_ort = types.ModuleType("onnxruntime")
+  fake_ort.SessionOptions = _SessionOptions  # type: ignore[attr-defined]
+  fake_ort.InferenceSession = _InferenceSession  # type: ignore[attr-defined]
+  fake_ort.ExecutionMode = types.SimpleNamespace(ORT_SEQUENTIAL=0)  # type: ignore[attr-defined]
+  fake_ort.GraphOptimizationLevel = types.SimpleNamespace(ORT_ENABLE_ALL=99)  # type: ignore[attr-defined]
+  return fake_ort, recorded
+
+
+class TestOpenCvDnnCpuBackend(unittest.TestCase):
+  def _build_yolo_stop_and_tl(self) -> np.ndarray:
+    num_classes = len(STAGE1_MUTCD_CLASSES)
+    tensor = np.zeros((1, 4 + num_classes, 4), dtype=np.float32)
+    # Candidate 0: stop_sign at center of 640x384 model input
+    tensor[0, 0, 0] = 320.0
+    tensor[0, 1, 0] = 192.0
+    tensor[0, 2, 0] = 24.0
+    tensor[0, 3, 0] = 24.0
+    tensor[0, 4 + 0, 0] = 0.92
+    # Candidate 1: traffic_light
+    tensor[0, 0, 1] = 260.0
+    tensor[0, 1, 1] = 110.0
+    tensor[0, 2, 1] = 12.0
+    tensor[0, 3, 1] = 28.0
+    tensor[0, 4 + 1, 1] = 0.87
+    return tensor
+
+  def test_stage1_falls_back_to_cv2_dnn_cpu_and_decodes_yolo(self) -> None:
+    yolo_out = self._build_yolo_stop_and_tl()
+    fake_cv2, rec = _make_fake_cv2(forward_output=yolo_out)
+
+    with tempfile.TemporaryDirectory() as tmp:
+      model_path = Path(tmp) / "stage1_yolo11n_int8.onnx"
+      model_path.write_bytes(b"FAKE_ONNX")
+
+      with mock.patch.dict(sys.modules, {"onnxruntime": None, "cv2": fake_cv2}):
+        detector = Stage1Detector(Stage1Config(model_path=model_path, phase=2, intra_op_threads=2))
+        self.assertTrue(detector.model_loaded)
+        self.assertFalse(detector.ort_available)
+        self.assertTrue(detector.cv2_dnn_available)
+        self.assertEqual(detector.active_backend_name, "opencv_dnn")
+
+        # Strict CPU thread cap + OpenCV CPU target verified
+        self.assertEqual(rec["threads"], [2])
+        self.assertEqual(rec["backends"], [fake_cv2.dnn.DNN_BACKEND_OPENCV])  # type: ignore[attr-defined]
+        self.assertEqual(rec["targets"], [fake_cv2.dnn.DNN_TARGET_CPU])  # type: ignore[attr-defined]
+
+        frame = np.full((1208, 1928, 3), 128, dtype=np.uint8)
+        crop, meta = HorizonCropper().crop(frame)
+        dets = detector.detect(crop, meta)
+
+        # Verify blobFromImage preprocessing params (size=(W, H), 1/255, RGB swapRB=False)
+        blob_calls = rec["blob_calls"]
+        assert isinstance(blob_calls, list) and len(blob_calls) == 1
+        self.assertEqual(blob_calls[0]["size"], (640, 384))
+        self.assertAlmostEqual(blob_calls[0]["scalefactor"], 1.0 / 255.0, places=6)
+        self.assertFalse(blob_calls[0]["swapRB"])
+        self.assertFalse(blob_calls[0]["crop"])
+
+        inputs = rec["inputs"]
+        assert isinstance(inputs, list) and len(inputs) == 1
+        self.assertEqual(inputs[0].shape, (1, 3, 384, 640))
+        self.assertAlmostEqual(float(np.mean(inputs[0])), 128.0 / 255.0, places=3)
+
+        # Verify YOLO detections decoded and remapped back into full-frame coordinates
+        self.assertEqual({d.cls for d in dets}, {"stop_sign", "traffic_light"})
+        stop_det = [d for d in dets if d.cls == "stop_sign"][0]
+        self.assertAlmostEqual(stop_det.confidence, 0.92, places=4)
+        self.assertGreater(stop_det.bbox_px[0], meta.roi_x1)
+        self.assertGreater(stop_det.bbox_px[1], meta.roi_y1)
+
+  def test_backend_priority_prefers_onnxruntime_over_cv2_dnn(self) -> None:
+    yolo_out = self._build_yolo_stop_and_tl()
+    fake_cv2, cv2_rec = _make_fake_cv2(forward_output=yolo_out)
+    fake_ort, ort_rec = _make_fake_ort(output=yolo_out)
+
+    with tempfile.TemporaryDirectory() as tmp:
+      model_path = Path(tmp) / "stage1.onnx"
+      model_path.write_bytes(b"FAKE_ONNX")
+
+      with mock.patch.dict(sys.modules, {"onnxruntime": fake_ort, "cv2": fake_cv2}):
+        # Auto mode: onnxruntime wins over cv2.dnn
+        det_auto = Stage1Detector(Stage1Config(model_path=model_path, phase=1))
+        self.assertEqual(det_auto.active_backend_name, "onnxruntime")
+        self.assertEqual(ort_rec["providers"], [["CPUExecutionProvider"]])
+        self.assertEqual(cv2_rec["loaded_paths"], [])
+
+        # Explicit selector: opencv_dnn works even when onnxruntime is installed
+        det_cv2 = Stage1Detector(Stage1Config(model_path=model_path, phase=1, preferred_backend="opencv_dnn"))
+        self.assertEqual(det_cv2.active_backend_name, "opencv_dnn")
+        self.assertEqual(len(cv2_rec["loaded_paths"]), 1)  # type: ignore[arg-type]
+
+  def test_stage2_cv2_dnn_cpu_fallback_for_tl_and_speed_limit(self) -> None:
+    # Traffic light logits: index 2 = YELLOW ("OFF", "RED", "YELLOW", "GREEN", ...)
+    tl_logits = np.array([[0.1, 0.2, 4.5, 0.1, 0.0, 0.0]], dtype=np.float32)
+    fake_cv2_tl, rec_tl = _make_fake_cv2(forward_output=tl_logits)
+
+    with tempfile.TemporaryDirectory() as tmp:
+      tl_path = Path(tmp) / "stage2_tl.onnx"
+      tl_path.write_bytes(b"FAKE_TL")
+      sl_path = Path(tmp) / "stage2_sl.onnx"
+      sl_path.write_bytes(b"FAKE_SL")
+
+      with mock.patch.dict(sys.modules, {"onnxruntime": None, "cv2": fake_cv2_tl}):
+        clf = Stage2CropClassifier(tl_model_path=tl_path, intra_op_threads=2)
+        self.assertEqual(clf.tl_backend_name, "opencv_dnn")
+        self.assertEqual(rec_tl["threads"], [2])
+        self.assertEqual(rec_tl["backends"], [fake_cv2_tl.dnn.DNN_BACKEND_OPENCV])  # type: ignore[attr-defined]
+        self.assertEqual(rec_tl["targets"], [fake_cv2_tl.dnn.DNN_TARGET_CPU])  # type: ignore[attr-defined]
+
+        yellow_crop = _make_traffic_light_crop("YELLOW")
+        state, conf = clf.classify_traffic_light(yellow_crop)
+        self.assertEqual(state, TrafficLightState.YELLOW)
+        self.assertGreater(conf, 0.90)
+        blob_calls = rec_tl["blob_calls"]
+        assert isinstance(blob_calls, list) and len(blob_calls) == 1
+        self.assertEqual(blob_calls[0]["size"], (64, 64))
+
+      # Speed limit logits: index 6 -> 45 mph (15,20,25,30,35,40,45,...)
+      sl_logits = np.zeros((1, 13), dtype=np.float32)
+      sl_logits[0, 6] = 5.0
+      fake_cv2_sl, rec_sl = _make_fake_cv2(forward_output=sl_logits)
+      with mock.patch.dict(sys.modules, {"onnxruntime": None, "cv2": fake_cv2_sl}):
+        clf_sl = Stage2CropClassifier(sl_model_path=sl_path, intra_op_threads=2)
+        self.assertEqual(clf_sl.sl_backend_name, "opencv_dnn")
+        mph, conf_sl = clf_sl.classify_speed_limit(np.full((48, 36, 3), 230, dtype=np.uint8))
+        self.assertEqual(mph, 45)
+        self.assertGreater(conf_sl, 0.90)
+        self.assertEqual(rec_sl["threads"], [2])
+
+  def test_cv2_dnn_load_error_degrades_gracefully(self) -> None:
+    fake_cv2_bad, _ = _make_fake_cv2(raise_on_load=True)
+    with tempfile.TemporaryDirectory() as tmp:
+      bad_model = Path(tmp) / "corrupt.onnx"
+      bad_model.write_bytes(b"BAD")
+      with mock.patch.dict(sys.modules, {"onnxruntime": None, "cv2": fake_cv2_bad}):
+        det = Stage1Detector(Stage1Config(model_path=bad_model))
+        self.assertFalse(det.model_loaded)
+        self.assertEqual(det.active_backend_name, "none")
+        frame = np.zeros((1208, 1928, 3), dtype=np.uint8)
+        crop, meta = HorizonCropper().crop(frame)
+        self.assertEqual(det.detect(crop, meta), [])
 
 
 class TestStage2CropClassifier(unittest.TestCase):

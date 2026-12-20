@@ -4,8 +4,10 @@
 Safety & Hardware Architecture (Snapdragon 845 MAX):
   - `modeld` runs at 20 Hz on the Adreno 630 GPU and is safety-critical.
   - This pipeline NEVER uses the GPU: Stage 1 and Stage 2 execute strictly on
-    CPU cores via INT8 ONNX Runtime (`CPUExecutionProvider`, `intra_op_num_threads=2`,
-    `inter_op_num_threads=1`) with Linux CPU affinity pinning + `os.nice(10)`.
+    CPU cores via ONNX Runtime (`CPUExecutionProvider`, `intra_op_num_threads=2`,
+    `inter_op_num_threads=1`) or OpenCV DNN CPU (`cv2.dnn.DNN_BACKEND_OPENCV`,
+    `cv2.dnn.DNN_TARGET_CPU`, `cv2.setNumThreads(2)`) with Linux CPU affinity
+    pinning + `os.nice(10)`.
   - `ComputeWatchdog` monitors `modeld` frame drops / execution time, CPU thermal
     load (`deviceState.cpuTempC`), and own inference latency, smoothly stepping
     `FULL_10HZ -> THROTTLED_4HZ -> DISABLED` so driving control cleanly falls back
@@ -337,6 +339,7 @@ class Stage1Config:
   intra_op_threads: int = 2
   inter_op_threads: int = 1
   has_objectness: bool = False
+  preferred_backend: str = "auto"
 
   def resolved_active_classes(self) -> frozenset[str]:
     if self.active_classes is not None:
@@ -344,8 +347,121 @@ class Stage1Config:
     return PHASE_ACTIVE_CLASSES.get(int(self.phase), PHASE_ACTIVE_CLASSES[3])
 
 
+class _CpuOnnxRunner:
+  """Strictly CPU-only ONNX inference wrapper supporting `onnxruntime` -> `cv2.dnn`."""
+
+  def __init__(
+    self,
+    backend_name: str,
+    *,
+    ort_session: Any = None,
+    ort_input_name: str = "",
+    cv2_module: Any = None,
+    cv2_net: Any = None,
+  ) -> None:
+    self.backend_name = backend_name
+    self._ort_session = ort_session
+    self._ort_input_name = ort_input_name
+    self._cv2 = cv2_module
+    self._cv2_net = cv2_net
+
+  def run(self, img_rgb: np.ndarray, input_hw: tuple[int, int]) -> np.ndarray | None:
+    if self.backend_name == "onnxruntime" and self._ort_session is not None:
+      tensor = preprocess_image_nchw(img_rgb, input_hw)
+      outputs = self._ort_session.run(None, {self._ort_input_name: tensor})
+      if not outputs:
+        return None
+      return np.asarray(outputs[0], dtype=np.float32)
+
+    if self.backend_name == "opencv_dnn" and self._cv2_net is not None and self._cv2 is not None:
+      in_h, in_w = int(input_hw[0]), int(input_hw[1])
+      # Input frames are already RGB; swapRB=False keeps exact RGB channel order for YOLO/classifiers.
+      blob = self._cv2.dnn.blobFromImage(
+        img_rgb,
+        scalefactor=1.0 / 255.0,
+        size=(in_w, in_h),
+        mean=(0.0, 0.0, 0.0),
+        swapRB=False,
+        crop=False,
+      )
+      self._cv2_net.setInput(blob)
+      out = self._cv2_net.forward()
+      if out is None:
+        return None
+      return np.asarray(out, dtype=np.float32)
+
+    return None
+
+
+def _load_cpu_onnx_runner(
+  model_path: Path,
+  *,
+  intra_op_threads: int = 2,
+  inter_op_threads: int = 1,
+  preferred_backend: str = "auto",
+  stage_label: str = "ONNX",
+) -> tuple[_CpuOnnxRunner | None, bool, bool]:
+  """Load an ONNX model strictly on CPU: `onnxruntime` -> `cv2.dnn` -> None.
+
+  Returns `(runner, ort_available, cv2_dnn_available)`.
+  """
+  ort_available = False
+  cv2_dnn_available = False
+
+  if not model_path.is_file():
+    logger.warning("%s model file missing (%s); running in degraded no-op mode", stage_label, model_path)
+    return None, False, False
+
+  pref = preferred_backend.strip().lower()
+  if pref not in ("auto", "onnxruntime", "opencv_dnn"):
+    raise ValueError(f"Unsupported preferred_backend '{preferred_backend}'. Use 'auto', 'onnxruntime', or 'opencv_dnn'.")
+
+  # 1. Try ONNX Runtime CPUExecutionProvider first (when preferred is 'auto' or 'onnxruntime')
+  if pref in ("auto", "onnxruntime"):
+    try:
+      import onnxruntime as ort  # type: ignore[import-not-found]
+      ort_available = True
+      opts = ort.SessionOptions()
+      opts.intra_op_num_threads = int(intra_op_threads)
+      opts.inter_op_num_threads = int(inter_op_threads)
+      opts.execution_mode = ort.ExecutionMode.ORT_SEQUENTIAL
+      opts.graph_optimization_level = ort.GraphOptimizationLevel.ORT_ENABLE_ALL
+      # Strictly CPUExecutionProvider: NEVER touch Adreno 630 GPU (owned by modeld)
+      session = ort.InferenceSession(
+        str(model_path),
+        sess_options=opts,
+        providers=["CPUExecutionProvider"],
+      )
+      input_name = session.get_inputs()[0].name
+      return _CpuOnnxRunner("onnxruntime", ort_session=session, ort_input_name=input_name), True, False
+    except ImportError:
+      pass
+    except Exception as exc:
+      logger.warning("%s onnxruntime load failed (%s): %s", stage_label, model_path, exc)
+
+  # 2. Fallback to OpenCV DNN CPU backend (preinstalled on AGNOS 16 comma four: cv2 4.11+)
+  if pref in ("auto", "opencv_dnn"):
+    try:
+      import cv2  # type: ignore[import-not-found]
+      if hasattr(cv2, "dnn") and hasattr(cv2.dnn, "readNetFromONNX"):
+        cv2_dnn_available = True
+        if hasattr(cv2, "setNumThreads"):
+          cv2.setNumThreads(int(intra_op_threads))
+        net = cv2.dnn.readNetFromONNX(str(model_path))
+        net.setPreferableBackend(cv2.dnn.DNN_BACKEND_OPENCV)
+        net.setPreferableTarget(cv2.dnn.DNN_TARGET_CPU)
+        return _CpuOnnxRunner("opencv_dnn", cv2_module=cv2, cv2_net=net), ort_available, True
+    except ImportError:
+      pass
+    except Exception as exc:
+      logger.warning("%s cv2.dnn load failed (%s): %s", stage_label, model_path, exc)
+
+  logger.warning("%s running without ONNX backend (neither onnxruntime nor cv2.dnn loaded)", stage_label)
+  return None, ort_available, cv2_dnn_available
+
+
 class Stage1Detector:
-  """CPU-only INT8 ONNX Runtime Stage-1 YOLO11n / YOLOv8n detector with phase gating.
+  """CPU-only Stage-1 YOLO11n / YOLOv8n detector (`onnxruntime` -> `cv2.dnn` -> mock/no-op).
 
   Supports a pluggable `backend` callable `(crop_rgb, crop_meta) -> list[RawDetection]`
   for deterministic unit tests and PC synthetic replay without `.onnx` weights.
@@ -358,41 +474,47 @@ class Stage1Detector:
   ) -> None:
     self.config = config or Stage1Config()
     self._backend = backend
+    self._runner: _CpuOnnxRunner | None = None
     self._session: Any = None
     self._input_name: str = ""
     self.ort_available: bool = False
+    self.cv2_dnn_available: bool = False
+    self.active_backend_name: str = "custom" if backend is not None else "none"
     self.model_loaded: bool = False
 
     if self._backend is None and self.config.model_path:
       self._load_onnx_session(Path(self.config.model_path))
 
   def _load_onnx_session(self, model_path: Path) -> None:
-    if not model_path.is_file():
-      logger.warning("Stage1 model file missing (%s); running in degraded no-op mode", model_path)
-      return
-    try:
-      import onnxruntime as ort  # type: ignore[import-not-found]
-      self.ort_available = True
-    except ImportError:
-      logger.warning("onnxruntime not installed; Stage1Detector running without ONNX backend")
-      return
-
-    opts = ort.SessionOptions()
-    opts.intra_op_num_threads = int(self.config.intra_op_threads)
-    opts.inter_op_num_threads = int(self.config.inter_op_threads)
-    opts.execution_mode = ort.ExecutionMode.ORT_SEQUENTIAL
-    opts.graph_optimization_level = ort.GraphOptimizationLevel.ORT_ENABLE_ALL
-    # Strictly CPUExecutionProvider: NEVER touch Adreno 630 GPU (owned by modeld)
-    self._session = ort.InferenceSession(
-      str(model_path),
-      sess_options=opts,
-      providers=["CPUExecutionProvider"],
+    runner, ort_ok, cv2_ok = _load_cpu_onnx_runner(
+      model_path,
+      intra_op_threads=self.config.intra_op_threads,
+      inter_op_threads=self.config.inter_op_threads,
+      preferred_backend=self.config.preferred_backend,
+      stage_label="Stage1",
     )
-    self._input_name = self._session.get_inputs()[0].name
-    self.model_loaded = True
+    self.ort_available = ort_ok
+    self.cv2_dnn_available = cv2_ok
+    self._runner = runner
+    if runner is not None:
+      self._session = runner._ort_session if runner.backend_name == "onnxruntime" else runner._cv2_net
+      self._input_name = runner._ort_input_name
+      self.active_backend_name = runner.backend_name
+      self.model_loaded = True
+    else:
+      self._session = None
+      self._input_name = ""
+      self.active_backend_name = "none"
+      self.model_loaded = False
 
   def set_backend(self, backend: Callable[[np.ndarray, HorizonCropMeta], list[RawDetection]] | None) -> None:
     self._backend = backend
+    if backend is not None:
+      self.active_backend_name = "custom"
+    elif self._runner is not None:
+      self.active_backend_name = self._runner.backend_name
+    else:
+      self.active_backend_name = "none"
 
   def decode_yolo_output(
     self,
@@ -499,14 +621,13 @@ class Stage1Detector:
         filtered.append(det)
       return filtered
 
-    if self._session is None:
+    if self._runner is None:
       return []
 
-    tensor = preprocess_image_nchw(crop_rgb, self.config.input_hw)
-    outputs = self._session.run(None, {self._input_name: tensor})
-    if not outputs:
+    raw_out = self._runner.run(crop_rgb, self.config.input_hw)
+    if raw_out is None:
       return []
-    return self.decode_yolo_output(outputs[0], crop_meta, input_hw=self.config.input_hw)
+    return self.decode_yolo_output(raw_out, crop_meta, input_hw=self.config.input_hw)
 
 
 def rgb_to_hsv_numpy(rgb: np.ndarray) -> tuple[np.ndarray, np.ndarray, np.ndarray]:
@@ -631,6 +752,7 @@ class Stage2CropClassifier:
     crop_pad_ratio: float = 0.12,
     intra_op_threads: int = 2,
     inter_op_threads: int = 1,
+    preferred_backend: str = "auto",
     tl_backend: Callable[[np.ndarray], tuple[TrafficLightState, float]] | None = None,
     sl_backend: Callable[[np.ndarray], tuple[int, float]] | None = None,
     enable_hsv_sanity_check: bool = True,
@@ -640,27 +762,32 @@ class Stage2CropClassifier:
     self.crop_pad_ratio = float(crop_pad_ratio)
     self.intra_op_threads = int(intra_op_threads)
     self.inter_op_threads = int(inter_op_threads)
+    self.preferred_backend = preferred_backend
     self._tl_backend = tl_backend
     self._sl_backend = sl_backend
     self.enable_hsv_sanity_check = bool(enable_hsv_sanity_check)
 
-    self._tl_session = self._try_load_session(Path(tl_model_path)) if tl_model_path else None
-    self._sl_session = self._try_load_session(Path(sl_model_path)) if sl_model_path else None
+    self._tl_runner = self._try_load_runner(Path(tl_model_path), "Stage2-TL") if (tl_model_path and tl_backend is None) else None
+    self._sl_runner = self._try_load_runner(Path(sl_model_path), "Stage2-SL") if (sl_model_path and sl_backend is None) else None
+    # Keep `_tl_session` / `_sl_session` aliases for backwards-compatible introspection
+    self._tl_session: Any = self._tl_runner
+    self._sl_session: Any = self._sl_runner
+    self.tl_backend_name: str = "custom" if tl_backend is not None else (
+      self._tl_runner.backend_name if self._tl_runner is not None else "hsv_fallback"
+    )
+    self.sl_backend_name: str = "custom" if sl_backend is not None else (
+      self._sl_runner.backend_name if self._sl_runner is not None else "none"
+    )
 
-  def _try_load_session(self, path: Path) -> Any:
-    if not path.is_file():
-      logger.warning("Stage2 model missing (%s); falling back to heuristic/no-op", path)
-      return None
-    try:
-      import onnxruntime as ort  # type: ignore[import-not-found]
-    except ImportError:
-      return None
-    opts = ort.SessionOptions()
-    opts.intra_op_num_threads = self.intra_op_threads
-    opts.inter_op_num_threads = self.inter_op_threads
-    opts.execution_mode = ort.ExecutionMode.ORT_SEQUENTIAL
-    opts.graph_optimization_level = ort.GraphOptimizationLevel.ORT_ENABLE_ALL
-    return ort.InferenceSession(str(path), sess_options=opts, providers=["CPUExecutionProvider"])
+  def _try_load_runner(self, path: Path, stage_label: str) -> _CpuOnnxRunner | None:
+    runner, _, _ = _load_cpu_onnx_runner(
+      path,
+      intra_op_threads=self.intra_op_threads,
+      inter_op_threads=self.inter_op_threads,
+      preferred_backend=self.preferred_backend,
+      stage_label=stage_label,
+    )
+    return runner
 
   def extract_raw_crop(self, full_rgb: np.ndarray, bbox_px: Sequence[float]) -> np.ndarray:
     """Slice an un-downscaled crop around `bbox_px` from the native high-res frame."""
@@ -690,15 +817,14 @@ class Stage2CropClassifier:
 
     if self._tl_backend is not None:
       pred_state, pred_conf = self._tl_backend(raw_crop)
-    elif self._tl_session is not None:
-      tensor = preprocess_image_nchw(raw_crop, self.tl_input_hw)
-      in_name = self._tl_session.get_inputs()[0].name
-      logits = np.asarray(self._tl_session.run(None, {in_name: tensor})[0], dtype=np.float32).ravel()
-      probs = self._softmax(logits)
-      best_idx = int(np.argmax(probs))
-      if 0 <= best_idx < len(STAGE2_TRAFFIC_LIGHT_CLASSES):
-        pred_state = _TL_NAME_TO_ENUM.get(STAGE2_TRAFFIC_LIGHT_CLASSES[best_idx], TrafficLightState.UNKNOWN)
-        pred_conf = float(probs[best_idx])
+    elif self._tl_runner is not None:
+      raw_logits = self._tl_runner.run(raw_crop, self.tl_input_hw)
+      if raw_logits is not None:
+        probs = self._softmax(raw_logits.ravel())
+        best_idx = int(np.argmax(probs))
+        if 0 <= best_idx < len(STAGE2_TRAFFIC_LIGHT_CLASSES):
+          pred_state = _TL_NAME_TO_ENUM.get(STAGE2_TRAFFIC_LIGHT_CLASSES[best_idx], TrafficLightState.UNKNOWN)
+          pred_conf = float(probs[best_idx])
 
     if pred_state is None:
       return hsv_state, hsv_conf
@@ -720,13 +846,13 @@ class Stage2CropClassifier:
     """Classify US MUTCD speed-limit sign (mph) from a raw full-resolution crop."""
     if self._sl_backend is not None:
       return self._sl_backend(raw_crop)
-    if self._sl_session is None:
+    if self._sl_runner is None:
       return 0, 0.0
 
-    tensor = preprocess_image_nchw(raw_crop, self.sl_input_hw)
-    in_name = self._sl_session.get_inputs()[0].name
-    logits = np.asarray(self._sl_session.run(None, {in_name: tensor})[0], dtype=np.float32).ravel()
-    probs = self._softmax(logits)
+    raw_logits = self._sl_runner.run(raw_crop, self.sl_input_hw)
+    if raw_logits is None:
+      return 0, 0.0
+    probs = self._softmax(raw_logits.ravel())
     best_idx = int(np.argmax(probs))
     if 0 <= best_idx < len(STAGE2_SPEED_LIMIT_CLASSES_MPH):
       return int(STAGE2_SPEED_LIMIT_CLASSES_MPH[best_idx]), float(probs[best_idx])
