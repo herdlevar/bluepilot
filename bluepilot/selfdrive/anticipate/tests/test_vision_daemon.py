@@ -26,6 +26,10 @@ from bluepilot.selfdrive.anticipate.model_tools import (
 )
 from bluepilot.selfdrive.anticipate.types import StopKind, TrafficLightState, WatchdogMode
 from bluepilot.selfdrive.anticipate.vision_daemon import (
+  COCO80_TO_MUTCD_CLASS_MAP,
+  COMMA4_FOCAL_LENGTH_PX,
+  COMMA4_FRAME_HEIGHT,
+  COMMA4_FRAME_WIDTH,
   DEFAULT_FOCAL_LENGTH_PX,
   DEFAULT_FRAME_HEIGHT,
   DEFAULT_FRAME_WIDTH,
@@ -45,6 +49,7 @@ from bluepilot.selfdrive.anticipate.vision_daemon import (
   WatchdogConfig,
   analyze_traffic_light_hsv,
   detect_brake_lights_hsv,
+  infer_focal_length_px,
   nv12_to_rgb,
   render_annotated_frame,
   resolve_narrow_road_stream_type,
@@ -185,6 +190,48 @@ class TestStage1Detector(unittest.TestCase):
     frame = np.zeros((1208, 1928, 3), dtype=np.uint8)
     crop, meta = HorizonCropper().crop(frame)
     self.assertEqual(det.detect(crop, meta), [])
+
+  def test_coco80_auto_mapping_phase_gating_and_vehicle_nms(self) -> None:
+    cropper = HorizonCropper(frame_width=COMMA4_FRAME_WIDTH, frame_height=COMMA4_FRAME_HEIGHT)
+    meta = cropper.compute_meta()
+    # Pretrained YOLO11n COCO 80-class output: [1, 4 + 80, N] = [1, 84, 8]
+    tensor = np.zeros((1, 84, 8), dtype=np.float32)
+    entries = [
+      (320.0, 192.0, 20.0, 20.0, 11, 0.91),  # COCO 11 -> stop_sign
+      (250.0, 110.0, 14.0, 28.0, 9, 0.88),   # COCO 9  -> traffic_light
+      (400.0, 210.0, 56.0, 44.0, 2, 0.84),   # COCO 2  -> vehicle_rear (car)
+      (402.0, 211.0, 56.0, 44.0, 7, 0.72),   # COCO 7  -> vehicle_rear (truck overlapping car -> NMS suppressed)
+      (160.0, 220.0, 16.0, 42.0, 0, 0.81),   # COCO 0  -> pedestrian
+      (500.0, 200.0, 30.0, 30.0, 58, 0.95),  # COCO 58 -> potted plant (unmapped -> ignored)
+    ]
+    for idx, (cx, cy, bw, bh, cid, conf) in enumerate(entries):
+      tensor[0, 0, idx] = cx
+      tensor[0, 1, idx] = cy
+      tensor[0, 2, idx] = bw
+      tensor[0, 3, idx] = bh
+      tensor[0, 4 + cid, idx] = conf
+
+    self.assertEqual(COCO80_TO_MUTCD_CLASS_MAP[11], "stop_sign")
+    self.assertEqual(COCO80_TO_MUTCD_CLASS_MAP[9], "traffic_light")
+
+    # Phase 1: only stop_sign (COCO 11)
+    res_p1 = Stage1Detector(Stage1Config(phase=1)).decode_yolo_output(tensor, meta)
+    self.assertEqual([d.cls for d in res_p1], ["stop_sign"])
+    self.assertAlmostEqual(res_p1[0].confidence, 0.91, places=4)
+
+    # Phase 2: stop_sign, traffic_light, and single NMS-merged vehicle_rear (no pedestrian, no potted plant)
+    res_p2 = Stage1Detector(Stage1Config(phase=2)).decode_yolo_output(tensor, meta)
+    self.assertEqual(sorted(d.cls for d in res_p2), ["stop_sign", "traffic_light", "vehicle_rear"])
+
+    # Phase 3: adds pedestrian (COCO 0) while still ignoring unmapped COCO 58
+    res_p3 = Stage1Detector(Stage1Config(phase=3)).decode_yolo_output(tensor, meta)
+    self.assertEqual(sorted(d.cls for d in res_p3), ["pedestrian", "stop_sign", "traffic_light", "vehicle_rear"])
+
+    # Explicit custom class_id_map override works cleanly too
+    custom_det = Stage1Detector(Stage1Config(phase=3, class_id_map={58: "stop_sign"}))
+    res_custom = custom_det.decode_yolo_output(tensor, meta)
+    self.assertEqual([d.cls for d in res_custom], ["stop_sign"])
+    self.assertAlmostEqual(res_custom[0].confidence, 0.95, places=4)
 
 
 def _make_fake_cv2(
@@ -484,12 +531,63 @@ class TestStage2CropClassifier(unittest.TestCase):
 
 class TestMultiFrameTracker(unittest.TestCase):
   def test_monocular_stop_sign_distance_accuracy(self) -> None:
-    tracker = MultiFrameTracker(TrackerConfig())
+    # Comma 3X (tici): 1928x1208 -> 2648.0 px
+    tracker_tici = MultiFrameTracker(TrackerConfig())
+    self.assertAlmostEqual(tracker_tici.config.effective_focal_length_px(), DEFAULT_FOCAL_LENGTH_PX, places=2)
     for true_dist_m in (50.0, 90.0, 120.0, 150.0):
       box = _make_stop_sign_box(true_dist_m, lateral_m=3.5)
-      est = tracker.estimate_distance_m("stop_sign", box)
+      est = tracker_tici.estimate_distance_m("stop_sign", box)
       rel_err = abs(est - true_dist_m) / true_dist_m
-      self.assertLess(rel_err, 0.01, f"Distance error too high at {true_dist_m}m: got {est:.2f}m")
+      self.assertLess(rel_err, 0.01, f"tici distance error too high at {true_dist_m}m: got {est:.2f}m")
+
+    # Comma four (mici / os04c10): 1344x760 -> 1141.5 px
+    self.assertAlmostEqual(infer_focal_length_px(COMMA4_FRAME_WIDTH), COMMA4_FOCAL_LENGTH_PX, places=2)
+    self.assertAlmostEqual(infer_focal_length_px(DEFAULT_FRAME_WIDTH), DEFAULT_FOCAL_LENGTH_PX, places=2)
+    self.assertAlmostEqual(infer_focal_length_px(1600), COMMA4_FOCAL_LENGTH_PX * (1600.0 / 1344.0), places=2)
+
+    tracker_mici = MultiFrameTracker(TrackerConfig(frame_width=COMMA4_FRAME_WIDTH, frame_height=COMMA4_FRAME_HEIGHT))
+    self.assertAlmostEqual(tracker_mici.config.effective_focal_length_px(), COMMA4_FOCAL_LENGTH_PX, places=2)
+    for true_dist_m in (40.0, 75.0, 100.0, 130.0):
+      box_mici = _make_stop_sign_box(
+        true_dist_m,
+        lateral_m=3.2,
+        frame_w=COMMA4_FRAME_WIDTH,
+        frame_h=COMMA4_FRAME_HEIGHT,
+        focal_px=COMMA4_FOCAL_LENGTH_PX,
+      )
+      est = tracker_mici.estimate_distance_m("stop_sign", box_mici)
+      rel_err = abs(est - true_dist_m) / true_dist_m
+      self.assertLess(rel_err, 0.01, f"mici distance error too high at {true_dist_m}m: got {est:.2f}m")
+
+    # Pipeline initialized with default config auto-switches focal length when 1344x760 mici frames arrive
+    box_90m_mici = _make_stop_sign_box(
+      90.0,
+      lateral_m=3.2,
+      frame_w=COMMA4_FRAME_WIDTH,
+      frame_h=COMMA4_FRAME_HEIGHT,
+      focal_px=COMMA4_FOCAL_LENGTH_PX,
+    )
+    pipe = SignVisionPipeline(
+      stage1=Stage1Detector(
+        Stage1Config(phase=1),
+        backend=lambda _c, _m: [RawDetection(
+          cls="stop_sign",
+          confidence=0.90,
+          bbox_px=box_90m_mici,
+          bbox_norm=HorizonCropper.full_px_to_norm(box_90m_mici, COMMA4_FRAME_WIDTH, COMMA4_FRAME_HEIGHT),
+        )],
+      ),
+    )
+    mici_frame = np.zeros((COMMA4_FRAME_HEIGHT, COMMA4_FRAME_WIDTH, 3), dtype=np.uint8)
+    dets, _ = pipe.process_frame(mici_frame, v_ego=18.0, timestamp=1.0, force_run=True)
+    self.assertEqual(len(dets), 1)
+    self.assertAlmostEqual(pipe.tracker.config.effective_focal_length_px(), COMMA4_FOCAL_LENGTH_PX, places=2)
+    self.assertAlmostEqual(dets[0].distance_m, 90.0, delta=1.0)
+
+    # Explicit focal_length_px override must NOT be overwritten when 1344x760 frames arrive
+    tracker_override = MultiFrameTracker(TrackerConfig(focal_length_px=2000.0))
+    tracker_override.sync_camera_intrinsics(COMMA4_FRAME_WIDTH, COMMA4_FRAME_HEIGHT)
+    self.assertAlmostEqual(tracker_override.config.effective_focal_length_px(), 2000.0, places=2)
 
   def test_five_frame_persistence_closing_rate_and_geometry(self) -> None:
     tracker = MultiFrameTracker(TrackerConfig())

@@ -2,15 +2,24 @@
 
 from __future__ import annotations
 
+import io
 import json
 import math
 from pathlib import Path
+import sys
 import tempfile
+from types import ModuleType, SimpleNamespace
 import unittest
+from unittest import mock
+import urllib.error
 
 from bluepilot.selfdrive.anticipate.build_osm_index import (
+  PbfStopExtractor,
   build_index_from_json_file,
+  build_index_from_pbf,
   build_overpass_query,
+  fetch_overpass_json,
+  main as build_osm_main,
   parse_maxspeed_mps,
   parse_overpass_json,
 )
@@ -271,6 +280,197 @@ class TestBuildOsmIndex(unittest.TestCase):
         self.assertEqual(anchor.node_id, 2)
         self.assertEqual(anchor.kind, StopKind.STOP_SIGN)
         self.assertAlmostEqual(anchor.d_map_m, 100.0, delta=1.0)
+
+  def test_pbf_stop_extractor_matches_overpass_and_clips_bbox(self) -> None:
+    n1_lat, n1_lon = _REF_LAT, _REF_LON
+    n2_lat, n2_lon = _offset_latlon(_REF_LAT, _REF_LON, east_m=0.0, north_m=100.0)
+    n3_lat, n3_lon = _offset_latlon(_REF_LAT, _REF_LON, east_m=80.0, north_m=100.0)
+    n4_lat, n4_lon = _offset_latlon(_REF_LAT, _REF_LON, east_m=80.0, north_m=200.0)
+
+    extractor = PbfStopExtractor()
+    extractor.on_node(10, n2_lat, n2_lon, {"highway": "stop", "direction": "forward"})
+    extractor.on_node(11, n3_lat, n3_lon, {"highway": "traffic_signals"})
+    extractor.on_node(12, n4_lat, n4_lon, {"railway": "level_crossing"})
+    extractor.on_node(99, n1_lat, n1_lon, {"amenity": "bench"})  # ignored
+
+    # Northbound way (oneway=yes, 35 mph) carrying stop #10
+    extractor.on_way(
+      501,
+      [(1, n1_lat, n1_lon), (10, n2_lat, n2_lon)],
+      {"highway": "secondary", "oneway": "yes", "maxspeed": "35 mph"},
+    )
+    # Reverse oneway (-1) eastbound geometry carrying signal #11 -> traffic travels West (270 deg)
+    extractor.on_way(
+      502,
+      [(10, n2_lat, n2_lon), (11, n3_lat, n3_lon)],
+      {"highway": "primary", "oneway": "-1", "maxspeed": "40 mph"},
+    )
+    # Non-highway way ignored
+    extractor.on_way(503, [(11, n3_lat, n3_lon), (12, n4_lat, n4_lon)], {"railway": "rail"})
+
+    records = extractor.build_records()
+    self.assertEqual([r.node_id for r in records], [10, 11, 12])
+
+    rec_stop = records[0]
+    self.assertEqual(rec_stop.kind, StopKind.STOP_SIGN)
+    self.assertTrue(rec_stop.oneway)
+    self.assertEqual(rec_stop.way_id, 501)
+    assert rec_stop.bearing_deg is not None
+    self.assertAlmostEqual(rec_stop.bearing_deg, 0.0, delta=0.5)
+    self.assertAlmostEqual(rec_stop.speed_limit_mps, 35.0 * 0.44704, delta=0.05)
+
+    rec_sig = records[1]
+    self.assertEqual(rec_sig.kind, StopKind.TRAFFIC_SIGNAL)
+    self.assertTrue(rec_sig.oneway)
+    assert rec_sig.bearing_deg is not None
+    self.assertAlmostEqual(rec_sig.bearing_deg, 270.0, delta=0.5)
+
+    rec_rr = records[2]
+    self.assertEqual(rec_rr.kind, StopKind.RAILWAY_CROSSING)
+    self.assertIsNone(rec_rr.bearing_deg)
+    self.assertEqual(rec_rr.way_id, 0)
+
+    # Bbox clip excludes node outside box
+    clipped = PbfStopExtractor(bbox=(n1_lat - 0.0005, n1_lon - 0.0005, n2_lat + 0.0002, n1_lon + 0.0005))
+    clipped.on_node(10, n2_lat, n2_lon, {"highway": "stop"})
+    clipped.on_node(11, n3_lat, n3_lon, {"highway": "traffic_signals"})
+    self.assertEqual([r.node_id for r in clipped.build_records()], [10])
+
+  def test_build_index_from_pbf_with_mocked_osmium_and_errors(self) -> None:
+    n1_lat, n1_lon = _REF_LAT, _REF_LON
+    n2_lat, n2_lon = _offset_latlon(_REF_LAT, _REF_LON, east_m=0.0, north_m=120.0)
+    n3_lat, n3_lon = _offset_latlon(_REF_LAT, _REF_LON, east_m=0.0, north_m=180.0)
+
+    def _loc(lat: float, lon: float, valid: bool = True) -> object:
+      return SimpleNamespace(lat=lat, lon=lon, valid=lambda: valid)
+
+    fake_nodes = [
+      SimpleNamespace(id=1, location=_loc(n1_lat, n1_lon), tags={}),
+      SimpleNamespace(id=2, location=_loc(n2_lat, n2_lon), tags={"highway": "stop", "direction": "forward"}),
+      SimpleNamespace(id=3, location=_loc(n3_lat, n3_lon), tags={"highway": "crossing"}),
+      SimpleNamespace(id=4, location=_loc(0.0, 0.0, valid=False), tags={"highway": "give_way"}),
+    ]
+    fake_ways = [
+      SimpleNamespace(
+        id=9001,
+        tags={"highway": "tertiary", "maxspeed": "25 mph", "oneway": "no"},
+        nodes=[
+          SimpleNamespace(ref=1, location=_loc(n1_lat, n1_lon)),
+          SimpleNamespace(ref=2, location=_loc(n2_lat, n2_lon)),
+          SimpleNamespace(ref=3, location=_loc(n3_lat, n3_lon)),
+        ],
+      ),
+      SimpleNamespace(
+        id=9002,
+        tags={"building": "yes"},
+        nodes=[SimpleNamespace(ref=1, location=_loc(n1_lat, n1_lon))],
+      ),
+    ]
+
+    apply_calls: list[tuple[str, bool]] = []
+
+    class _FakeSimpleHandler:
+      def apply_file(self, filename: str, locations: bool = False) -> None:
+        apply_calls.append((filename, locations))
+        for n in fake_nodes:
+          self.node(n)
+        for w in fake_ways:
+          self.way(w)
+
+    fake_osmium = ModuleType("osmium")
+    fake_osmium.SimpleHandler = _FakeSimpleHandler  # type: ignore[attr-defined]
+
+    with tempfile.TemporaryDirectory() as tmpdir:
+      pbf_file = Path(tmpdir) / "washington-latest.osm.pbf"
+      empty_pbf = Path(tmpdir) / "empty.osm.pbf"
+      dst_db = Path(tmpdir) / "wa_stops.sqlite"
+      pbf_file.write_bytes(b"fake-pbf-header")
+      empty_pbf.write_bytes(b"")
+
+      # Missing & 0-byte PBF errors fail clearly before importing osmium
+      with self.assertRaises(FileNotFoundError):
+        build_index_from_pbf(Path(tmpdir) / "missing.osm.pbf", dst_db)
+      with self.assertRaises(ValueError):
+        build_index_from_pbf(empty_pbf, dst_db)
+
+      # Missing osmium raises actionable ImportError
+      with mock.patch.dict(sys.modules, {"osmium": None}):
+        with self.assertRaises(ImportError) as ctx:
+          build_index_from_pbf(pbf_file, dst_db)
+        self.assertIn("pip install osmium", str(ctx.exception))
+
+      # Full mocked osmium round-trip via CLI --pbf -> SQLite R-Tree -> MapAnchorTracker
+      with mock.patch.dict(sys.modules, {"osmium": fake_osmium}):
+        buf = io.StringIO()
+        with mock.patch("sys.stdout", buf):
+          rc = build_osm_main(["--pbf", str(pbf_file), "--output", str(dst_db)])
+        self.assertEqual(rc, 0)
+        self.assertEqual(len(apply_calls), 1)
+        self.assertTrue(apply_calls[0][1])  # locations=True
+        self.assertIn("pbf:washington-latest.osm.pbf", buf.getvalue())
+
+      with OsmSpatialIndex(dst_db, read_only=True) as idx:
+        self.assertTrue(idx.is_available)
+        self.assertEqual(idx.count_nodes(), 2)
+        tracker = MapAnchorTracker(idx)
+        anchor = tracker.update(n1_lat, n1_lon, bearing_deg=0.0, v_ego_mps=10.0)
+        self.assertIsNotNone(anchor)
+        assert anchor is not None
+        self.assertEqual(anchor.node_id, 2)
+        self.assertEqual(anchor.kind, StopKind.STOP_SIGN)
+        self.assertAlmostEqual(anchor.d_map_m, 120.0, delta=1.0)
+        self.assertAlmostEqual(anchor.speed_limit_mps, 25.0 * 0.44704, delta=0.05)
+
+  def test_overpass_mirror_fallback_and_helpful_error(self) -> None:
+    attempted: list[str] = []
+
+    class _FakeResp:
+      def __init__(self, payload: bytes) -> None:
+        self._payload = payload
+
+      def read(self) -> bytes:
+        return self._payload
+
+      def __enter__(self) -> _FakeResp:
+        return self
+
+      def __exit__(self, *args: object) -> None:
+        return None
+
+    def _urlopen_fallback(req: object, timeout: int = 180) -> _FakeResp:
+      del timeout
+      url = getattr(req, "full_url", "")
+      attempted.append(url)
+      if len(attempted) == 1:
+        raise urllib.error.HTTPError(url, 502, "Bad Gateway", {}, None)  # type: ignore[arg-type]
+      return _FakeResp(b'{"elements": []}')
+
+    with mock.patch("urllib.request.urlopen", side_effect=_urlopen_fallback):
+      result = fetch_overpass_json(
+        "[out:json];out;",
+        overpass_url="https://mirror1.example/api",
+        mirrors=("https://mirror1.example/api", "https://mirror2.example/api"),
+      )
+    self.assertEqual(result, {"elements": []})
+    self.assertEqual(attempted, ["https://mirror1.example/api", "https://mirror2.example/api"])
+
+    # When all mirrors fail with 502, raise clear error suggesting Geofabrik --pbf
+    def _urlopen_all_502(req: object, timeout: int = 180) -> _FakeResp:
+      del timeout
+      url = getattr(req, "full_url", "")
+      raise urllib.error.HTTPError(url, 502, "Bad Gateway", {}, None)  # type: ignore[arg-type]
+
+    with mock.patch("urllib.request.urlopen", side_effect=_urlopen_all_502):
+      with self.assertRaises(RuntimeError) as ctx:
+        fetch_overpass_json(
+          "[out:json];out;",
+          overpass_url="https://mirror1.example/api",
+          mirrors=("https://mirror1.example/api", "https://mirror2.example/api"),
+        )
+    msg = str(ctx.exception)
+    self.assertIn("502", msg)
+    self.assertIn("--pbf", msg)
+    self.assertIn("Geofabrik", msg)
 
 
 if __name__ == "__main__":

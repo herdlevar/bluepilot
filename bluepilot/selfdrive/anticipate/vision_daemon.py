@@ -18,7 +18,7 @@ Safety & Hardware Architecture (Snapdragon 845 MAX):
 from __future__ import annotations
 
 from collections.abc import Callable, Sequence
-from dataclasses import dataclass
+from dataclasses import dataclass, field
 import logging
 import math
 import os
@@ -48,10 +48,16 @@ from .types import (
 
 logger = logging.getLogger(__name__)
 
-# Comma four narrow telephoto camera defaults (verified in openpilot/common/transformations/camera.py)
+# Narrow telephoto camera presets (verified in openpilot/common/transformations/camera.py):
+# - tici / comma 3X (ar0231 / ox03c10): 1928x1208, focal_length = 2648.0 px
+# - mici / comma four (os04c10):        1344x760 (2688//2 x 1520//2), focal_length = 1141.5 px (1522.0 * 3 / 4)
 DEFAULT_FRAME_WIDTH: int = 1928
 DEFAULT_FRAME_HEIGHT: int = 1208
 DEFAULT_FOCAL_LENGTH_PX: float = 2648.0
+
+COMMA4_FRAME_WIDTH: int = 1344
+COMMA4_FRAME_HEIGHT: int = 760
+COMMA4_FOCAL_LENGTH_PX: float = 1141.5
 
 # Standard US MUTCD physical object dimensions (meters) for monocular distance estimation
 MUTCD_STOP_SIGN_SIZE_M: float = 0.75       # 30-inch R1-1 standard octagon
@@ -64,6 +70,32 @@ PHASE_ACTIVE_CLASSES: dict[int, frozenset[str]] = {
   2: frozenset({"stop_sign", "traffic_light", "vehicle_rear"}),
   3: frozenset(STAGE1_MUTCD_CLASSES),
 }
+
+# Pretrained COCO 80-class YOLO11n/YOLOv8n index -> canonical Maverick MUTCD class mapping
+COCO80_TO_MUTCD_CLASS_MAP: dict[int, str] = {
+  0: "pedestrian",     # COCO person
+  2: "vehicle_rear",   # COCO car
+  5: "vehicle_rear",   # COCO bus
+  7: "vehicle_rear",   # COCO truck
+  9: "traffic_light",  # COCO traffic light
+  11: "stop_sign",     # COCO stop sign
+}
+
+
+def infer_focal_length_px(frame_w: int, frame_h: int | None = None) -> float:
+  """Auto-select exact narrow-cam focal length from frame resolution.
+
+  - `width <= 1400`: comma four (`mici` / `os04c10`, 1344x760) -> `1141.5 px`
+  - `width >= 1800`: comma 3X (`tici` / `ar0231`/`ox03c10`, 1928x1208) -> `2648.0 px`
+  - Otherwise: proportional fallback scaled from comma four `os04c10` width.
+  """
+  del frame_h  # reserved for future aspect-ratio validation
+  w = max(1, int(frame_w))
+  if w <= 1400:
+    return COMMA4_FOCAL_LENGTH_PX
+  if w >= 1800:
+    return DEFAULT_FOCAL_LENGTH_PX
+  return COMMA4_FOCAL_LENGTH_PX * (float(w) / float(COMMA4_FRAME_WIDTH))
 
 _TL_NAME_TO_ENUM: dict[str, TrafficLightState] = {
   "UNKNOWN": TrafficLightState.UNKNOWN,
@@ -172,9 +204,10 @@ class HorizonCropper:
     self.y_max_norm = float(y_max_norm)
     self.pitch_offset_norm = float(pitch_offset_norm)
 
-  def set_pitch_offset(self, pitch_rad: float, focal_length_px: float = DEFAULT_FOCAL_LENGTH_PX) -> None:
+  def set_pitch_offset(self, pitch_rad: float, focal_length_px: float | None = None) -> None:
     """Adjust vertical crop window using calibrated camera pitch (positive = pitched up)."""
-    pixel_shift = math.tan(max(-0.15, min(0.15, float(pitch_rad)))) * focal_length_px
+    f_px = float(focal_length_px) if focal_length_px is not None else infer_focal_length_px(self.frame_width, self.frame_height)
+    pixel_shift = math.tan(max(-0.15, min(0.15, float(pitch_rad)))) * f_px
     self.pitch_offset_norm = max(-0.15, min(0.15, pixel_shift / max(1, self.frame_height)))
 
   def compute_meta(self, frame_w: int | None = None, frame_h: int | None = None) -> HorizonCropMeta:
@@ -340,6 +373,8 @@ class Stage1Config:
   inter_op_threads: int = 1
   has_objectness: bool = False
   preferred_backend: str = "auto"
+  class_id_map: dict[int, str] | None = None
+  auto_coco80_mapping: bool = True
 
   def resolved_active_classes(self) -> frozenset[str]:
     if self.active_classes is not None:
@@ -522,7 +557,12 @@ class Stage1Detector:
     crop_meta: HorizonCropMeta,
     input_hw: tuple[int, int] | None = None,
   ) -> list[RawDetection]:
-    """Decode YOLO11n / YOLOv8n (and optional YOLOv5 objectness) output tensor to full-frame detections."""
+    """Decode YOLO11n / YOLOv8n (and optional YOLOv5 objectness) output tensor to full-frame detections.
+
+    Supports both custom 7-class MUTCD models (`4 + 7 = 11` ch) and pretrained COCO 80-class
+    models (`4 + 80 = 84` ch or YOLOv5 `5 + 80 = 85` ch, automatically mapping COCO `stop_sign`,
+    `traffic_light`, `vehicle_rear`, and `pedestrian`).
+    """
     eff_hw = input_hw or self.config.input_hw
     arr = np.asarray(raw_output, dtype=np.float32)
     if arr.ndim == 3:
@@ -530,21 +570,33 @@ class Stage1Detector:
     if arr.ndim != 2:
       return []
 
-    num_classes = len(self.config.classes)
-    expected_ch = (5 + num_classes) if self.config.has_objectness else (4 + num_classes)
+    header_ch = 5 if self.config.has_objectness else 4
+    expected_custom_ch = header_ch + len(self.config.classes)
+    expected_coco_ch = header_ch + 80
 
     # YOLO11n / YOLOv8n ONNX export is typically [4 + C, N]; transpose to [N, 4 + C]
-    if arr.shape[0] == expected_ch and arr.shape[1] != expected_ch:
+    if arr.shape[0] in (expected_custom_ch, expected_coco_ch) and arr.shape[1] != arr.shape[0]:
       preds = arr.T
-    elif arr.shape[1] == expected_ch:
+    elif arr.shape[1] in (expected_custom_ch, expected_coco_ch):
       preds = arr
     elif arr.shape[0] < arr.shape[1] and arr.shape[0] >= 5:
       preds = arr.T
     else:
       preds = arr
 
-    if preds.shape[1] < 5:
+    if preds.shape[1] <= header_ch:
       return []
+
+    num_out_classes = int(preds.shape[1] - header_ch)
+    if self.config.class_id_map is not None:
+      id_to_name: dict[int, str] = {int(k): str(v) for k, v in self.config.class_id_map.items()}
+      cls_cols = num_out_classes
+    elif self.config.auto_coco80_mapping and num_out_classes == 80:
+      id_to_name = COCO80_TO_MUTCD_CLASS_MAP
+      cls_cols = 80
+    else:
+      cls_cols = min(len(self.config.classes), num_out_classes)
+      id_to_name = {i: self.config.classes[i] for i in range(cls_cols)}
 
     cx = preds[:, 0]
     cy = preds[:, 1]
@@ -553,15 +605,15 @@ class Stage1Detector:
 
     if self.config.has_objectness:
       obj = preds[:, 4:5]
-      cls_probs = preds[:, 5:5 + num_classes] * obj
+      cls_probs = preds[:, 5:5 + cls_cols] * obj
     else:
-      cls_probs = preds[:, 4:4 + num_classes]
+      cls_probs = preds[:, 4:4 + cls_cols]
 
     if cls_probs.shape[1] == 0:
       return []
 
-    class_ids = np.argmax(cls_probs, axis=1)
-    scores = cls_probs[np.arange(cls_probs.shape[0]), class_ids]
+    raw_class_ids = np.argmax(cls_probs, axis=1)
+    scores = cls_probs[np.arange(cls_probs.shape[0]), raw_class_ids]
 
     keep_mask = scores >= float(self.config.conf_threshold)
     if not np.any(keep_mask):
@@ -572,7 +624,34 @@ class Stage1Detector:
     bw = bw[keep_mask]
     bh = bh[keep_mask]
     scores = scores[keep_mask]
-    class_ids = class_ids[keep_mask]
+    raw_class_ids = raw_class_ids[keep_mask]
+
+    # Map surviving detections to canonical active MUTCD classes before NMS so overlapping
+    # COCO vehicle classes (car/bus/truck -> vehicle_rear) deduplicate cleanly and unmapped
+    # COCO classes are skipped early.
+    active = self.config.resolved_active_classes()
+    canonical_order: dict[str, int] = {name: i for i, name in enumerate(self.config.classes)}
+    mapped_indices: list[int] = []
+    mapped_names: list[str] = []
+    mapped_cids: list[int] = []
+    for i, raw_cid in enumerate(raw_class_ids):
+      cls_name = id_to_name.get(int(raw_cid))
+      if cls_name is None or cls_name not in active:
+        continue
+      mapped_indices.append(i)
+      mapped_names.append(cls_name)
+      mapped_cids.append(canonical_order.setdefault(cls_name, len(canonical_order)))
+
+    if not mapped_indices:
+      return []
+
+    idx_arr = np.asarray(mapped_indices, dtype=np.intp)
+    cx = cx[idx_arr]
+    cy = cy[idx_arr]
+    bw = bw[idx_arr]
+    bh = bh[idx_arr]
+    scores = scores[idx_arr]
+    canon_cids = np.asarray(mapped_cids, dtype=np.int32)
 
     # Handle models that emit normalized [0..1] coords vs input-pixel coords
     if np.max(np.maximum(bw, bh)) <= 1.5 and np.max(np.maximum(cx, cy)) <= 1.5:
@@ -585,20 +664,14 @@ class Stage1Detector:
     kept_indices = nms_boxes(
       boxes,
       scores,
-      class_ids,
+      canon_cids,
       iou_threshold=float(self.config.iou_threshold),
       max_detections=int(self.config.max_detections),
     )
 
-    active = self.config.resolved_active_classes()
     detections: list[RawDetection] = []
     for idx in kept_indices:
-      cid = int(class_ids[idx])
-      if cid < 0 or cid >= len(self.config.classes):
-        continue
-      cls_name = self.config.classes[cid]
-      if cls_name not in active:
-        continue
+      cls_name = mapped_names[idx]
       full_px = HorizonCropper.remap_box_to_full_px(boxes[idx], crop_meta, input_hw=eff_hw)
       full_norm = HorizonCropper.full_px_to_norm(full_px, crop_meta.frame_w, crop_meta.frame_h)
       detections.append(RawDetection(
@@ -882,7 +955,7 @@ class Stage2CropClassifier:
 class TrackerConfig:
   frame_width: int = DEFAULT_FRAME_WIDTH
   frame_height: int = DEFAULT_FRAME_HEIGHT
-  focal_length_px: float = DEFAULT_FOCAL_LENGTH_PX
+  focal_length_px: float | None = None
   stop_sign_size_m: float = MUTCD_STOP_SIGN_SIZE_M
   traffic_light_height_m: float = MUTCD_TRAFFIC_LIGHT_HEIGHT_M
   speed_limit_height_m: float = MUTCD_SPEED_LIMIT_HEIGHT_M
@@ -903,6 +976,22 @@ class TrackerConfig:
   close_range_coast_dist_m: float = 24.0
   close_range_coast_min_hits: int = 5
   close_range_coast_max_s: float = 10.0
+  _explicit_focal_length: bool = field(default=False, init=False, repr=False)
+
+  def __post_init__(self) -> None:
+    if self.focal_length_px is not None:
+      self._explicit_focal_length = True
+      self.focal_length_px = float(self.focal_length_px)
+    else:
+      self._explicit_focal_length = False
+      self.focal_length_px = infer_focal_length_px(self.frame_width, self.frame_height)
+
+  def effective_focal_length_px(self, frame_w: int | None = None, frame_h: int | None = None) -> float:
+    if self._explicit_focal_length and self.focal_length_px is not None:
+      return float(self.focal_length_px)
+    if frame_w is not None:
+      return infer_focal_length_px(frame_w, frame_h)
+    return float(self.focal_length_px) if self.focal_length_px is not None else infer_focal_length_px(self.frame_width, self.frame_height)
 
 
 @dataclass
@@ -944,15 +1033,23 @@ class MultiFrameTracker:
     self._next_track_id = 1
     self._last_timestamp_s = None
 
-  def estimate_distance_m(self, cls: str, bbox_px: Sequence[float]) -> float:
+  def sync_camera_intrinsics(self, frame_w: int, frame_h: int) -> float:
+    """Update frame size and auto-select focal length (preserving explicit overrides)."""
+    self.config.frame_width = int(frame_w)
+    self.config.frame_height = int(frame_h)
+    if not self.config._explicit_focal_length:
+      self.config.focal_length_px = infer_focal_length_px(frame_w, frame_h)
+    return self.config.effective_focal_length_px(frame_w, frame_h)
+
+  def estimate_distance_m(self, cls: str, bbox_px: Sequence[float], frame_w: int | None = None) -> float:
     """Monocular pinhole distance `d = (real_size_m * f_px) / observed_px`."""
     bw = max(1.0, float(bbox_px[2]) - float(bbox_px[0]))
     bh = max(1.0, float(bbox_px[3]) - float(bbox_px[1]))
-    f = float(self.config.focal_length_px)
+    f = self.config.effective_focal_length_px(frame_w)
 
     if cls == "stop_sign":
       # Vertical height resists horizontal yaw foreshortening on roadside signs;
-      # for a front-facing octagon bw == bh, yielding exact 0.75 * 2648 / bh.
+      # for a front-facing octagon bw == bh, yielding exact 0.75 * f_px / bh.
       obs_px = bh if (0.60 <= (bw / bh) <= 1.45) else math.sqrt(bw * bh)
       dist = (self.config.stop_sign_size_m * f) / max(obs_px, 1.0)
     elif cls == "traffic_light":
@@ -974,10 +1071,11 @@ class MultiFrameTracker:
     frame_w: int,
   ) -> tuple[float, bool, bool]:
     """Compute lateral offset (m, +right), forward-cone membership, and right-of-path flag."""
+    f = self.config.effective_focal_length_px(frame_w)
     cx = 0.5 * (float(bbox_px[0]) + float(bbox_px[2]))
     dx_px = cx - (0.5 * float(frame_w))
-    angle_deg = math.degrees(math.atan2(dx_px, float(self.config.focal_length_px)))
-    lateral_m = (dx_px / float(self.config.focal_length_px)) * distance_m if distance_m > 0.0 else 0.0
+    angle_deg = math.degrees(math.atan2(dx_px, f))
+    lateral_m = (dx_px / f) * distance_m if distance_m > 0.0 else 0.0
 
     in_cone = (
       abs(angle_deg) <= self.config.forward_cone_half_angle_deg
@@ -1007,7 +1105,7 @@ class MultiFrameTracker:
     bh = y2 - y1
 
     # Positive yaw_rate (left turn) shifts world features rightward (+x) in image
-    dx_yaw = float(self.config.focal_length_px) * float(yaw_rate) * dt
+    dx_yaw = self.config.effective_focal_length_px() * float(yaw_rate) * dt
     cx_pred = cx + dx_yaw
 
     # Forward motion radially expands box around image principal point
@@ -1045,6 +1143,7 @@ class MultiFrameTracker:
     """Associate detections to tracks, update monocular range & closing rate, and return tracked objects."""
     fw = int(frame_w) if frame_w is not None else self.config.frame_width
     fh = int(frame_h) if frame_h is not None else self.config.frame_height
+    self.sync_camera_intrinsics(fw, fh)
     dt = max(0.0, timestamp_s - self._last_timestamp_s) if self._last_timestamp_s is not None else 0.1
     if dt > 2.0:
       # Long gap (e.g. watchdog disable -> recovery): start fresh tracks
@@ -1540,6 +1639,9 @@ class SignVisionPipeline:
     t0 = time.perf_counter()
 
     crop_rgb, crop_meta = self.cropper.crop(rgb_frame)
+    self.cropper.frame_width = crop_meta.frame_w
+    self.cropper.frame_height = crop_meta.frame_h
+    self.tracker.sync_camera_intrinsics(crop_meta.frame_w, crop_meta.frame_h)
     raw_dets = self.stage1.detect(crop_rgb, crop_meta)
     refined_dets = self.stage2.refine_detections(rgb_frame, raw_dets)
     tracked = self.tracker.update(
@@ -1627,8 +1729,7 @@ class VisionIpcRunner:
         self.frame_height = int(getattr(self._client, "height", DEFAULT_FRAME_HEIGHT))
         self.pipeline.cropper.frame_width = self.frame_width
         self.pipeline.cropper.frame_height = self.frame_height
-        self.pipeline.tracker.config.frame_width = self.frame_width
-        self.pipeline.tracker.config.frame_height = self.frame_height
+        self.pipeline.tracker.sync_camera_intrinsics(self.frame_width, self.frame_height)
         return True
       time.sleep(0.05)
 
