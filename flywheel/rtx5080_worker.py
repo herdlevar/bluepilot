@@ -386,6 +386,7 @@ def _default_stage2_train(
 
   env = dict(os.environ)
   env["PYTHONPATH"] = str(cfg.repo_root)
+  no_window = getattr(subprocess, "CREATE_NO_WINDOW", 0) if os.name == "nt" else 0
   proc = subprocess.run(
     cmd,
     cwd=str(cfg.repo_root),
@@ -394,6 +395,7 @@ def _default_stage2_train(
     text=True,
     timeout=1800,
     check=False,
+    creationflags=no_window,
   )
   if proc.returncode != 0:
     raise RuntimeError(f"train_stage2 ({stage2_task}) failed (rc={proc.returncode}): {proc.stderr.strip() or proc.stdout.strip()}")

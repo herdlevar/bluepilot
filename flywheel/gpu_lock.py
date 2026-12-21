@@ -106,12 +106,14 @@ def list_running_process_names() -> list[str]:
   """Return running process image names (e.g. ['Wow.exe', 'ffmpeg.exe'])."""
   try:
     if os.name == "nt":
+      no_window = getattr(subprocess, "CREATE_NO_WINDOW", 0)
       res = subprocess.run(
         ["tasklist", "/FO", "CSV", "/NH"],
         capture_output=True,
         text=True,
         timeout=5,
         check=False,
+        creationflags=no_window,
       )
       if res.returncode != 0:
         return []
