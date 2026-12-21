@@ -33,6 +33,8 @@ from bluepilot.system.hardware.maverick_power import (
   UPLOAD_ATTR_VALUE,
   VoltageMovingAverage,
   get_current_wifi_ssid,
+  is_ssh_session_active,
+  is_sync_lease_active,
   is_upload_queue_idle,
   normalize_ssid,
 )
@@ -766,6 +768,118 @@ class TestPowerMonitoringHookIntegration(unittest.TestCase):
         fake_params.put_bool(PARAM_DEV_STAY_AWAKE, True)
         self.assertFalse(pm.should_shutdown(True, True, None, True))
         self.assertFalse(fake_params.get_bool(PARAM_DEV_STAY_AWAKE))
+
+
+class TestMaverickPowerPhase2SshAndSyncLease(unittest.TestCase):
+  def test_is_ssh_session_active_parses_proc_net_tcp_port_22(self):
+    with tempfile.TemporaryDirectory() as tmp:
+      tcp_file = os.path.join(tmp, "tcp")
+      # Only LISTEN (0A) on port 22 (0016) + ESTABLISHED (01) on port 80 (0050) -> False
+      with open(tcp_file, "w", encoding="utf-8") as fh:
+        fh.write("  sl  local_address rem_address   st\n")
+        fh.write("   0: 00000000:0016 00000000:0000 0A\n")
+        fh.write("   1: 8056A8C0:0050 3A56A8C0:C001 01\n")
+      self.assertFalse(is_ssh_session_active(proc_net_paths=(tcp_file,), port=22))
+
+      # Add ESTABLISHED (01) on port 22 (0016) -> True
+      with open(tcp_file, "a", encoding="utf-8") as fh:
+        fh.write("   2: 8056A8C0:0016 3A56A8C0:D123 01\n")
+      self.assertTrue(is_ssh_session_active(proc_net_paths=(tcp_file,), port=22))
+
+  def test_is_sync_lease_active_respects_expiry_and_ttl(self):
+    with tempfile.TemporaryDirectory() as tmp:
+      lease = os.path.join(tmp, "maverick_sync_lease")
+      self.assertFalse(is_sync_lease_active(lease_path=lease, now_wall=1000.0))
+
+      # Future explicit unix expiry timestamp -> True
+      with open(lease, "w", encoding="utf-8") as fh:
+        fh.write("1300.0\n")
+      self.assertTrue(is_sync_lease_active(lease_path=lease, max_age_s=600.0, now_wall=1000.0))
+
+      # Past explicit expiry timestamp -> False
+      with open(lease, "w", encoding="utf-8") as fh:
+        fh.write("900.0\n")
+      self.assertFalse(is_sync_lease_active(lease_path=lease, max_age_s=600.0, now_wall=1000.0))
+
+      # Non-numeric text falls back to mtime TTL
+      with open(lease, "w", encoding="utf-8") as fh:
+        fh.write("hil_soak pid=123\n")
+      os.utime(lease, (1000.0, 1000.0))
+      self.assertTrue(is_sync_lease_active(lease_path=lease, max_age_s=600.0, now_wall=1200.0))
+      self.assertFalse(is_sync_lease_active(lease_path=lease, max_age_s=600.0, now_wall=1700.0))
+
+  def test_ssh_and_sync_lease_prevent_95s_cutoff_while_1235v_and_2wh_always_win(self):
+    params = FakeParams({
+      PARAM_ENABLED: True,
+      PARAM_FAVORITE_SSID: "HomeWiFi",
+      PARAM_HOME_WINDOW_MIN: DEFAULT_HOME_WINDOW_MIN,
+      PARAM_AWAY_WINDOW_SEC: DEFAULT_AWAY_WINDOW_SEC,
+      PARAM_MIN_VOLTAGE: DEFAULT_MIN_VOLTAGE_V,
+      PARAM_MAX_OFFROAD_WH: DEFAULT_MAX_OFFROAD_WH,
+      PARAM_DEV_STAY_AWAKE: False,
+    })
+    clock = FakeClock(100.0)
+    env = {"ssh": True, "lease": False, "ssid": "HomeWiFi"}
+    policy = MaverickPowerPolicy(
+      params=params,
+      wifi_ssid_getter=lambda: env["ssid"],
+      upload_idle_checker=lambda: True,
+      ssh_active_checker=lambda: env["ssh"],
+      sync_lease_checker=lambda: env["lease"],
+      clock=clock,
+    )
+    offroad_ts = clock.now
+    # Simulate parked wake (started_seen=False) past 95s with active SSH & healthy 12.60V -> MUST STAY AWAKE!
+    for elapsed in (30.0, 95.0, 150.0, 300.0):
+      t = offroad_ts + elapsed
+      policy.update(12600.0, ignition=False, now=t)
+      self.assertFalse(
+        policy.should_shutdown(
+          ignition=False, in_car=True, offroad_timestamp=offroad_ts, started_seen=False, now=t, power_used_uwh=0.4e6,
+        ),
+        f"Active SSH session killed prematurely at {elapsed}s!",
+      )
+    st = policy.get_power_status_payload()
+    self.assertTrue(st["ssh_active"])
+    self.assertEqual(st["state"], "ssh_sync_active")
+    self.assertIn("voltage_lpf_v", st)
+    self.assertIn("sync_lease_active", st)
+    self.assertIn("shutdown_in_s", st)
+
+    # Also test sync_lease keeping awake when SSH is False
+    env["ssh"] = False
+    env["lease"] = True
+    t_lease = offroad_ts + 320.0
+    policy.update(12600.0, ignition=False, now=t_lease)
+    self.assertFalse(
+      policy.should_shutdown(
+        ignition=False, in_car=True, offroad_timestamp=offroad_ts, started_seen=False, now=t_lease, power_used_uwh=0.5e6,
+      )
+    )
+    self.assertTrue(policy.get_power_status_payload()["sync_lease_active"])
+
+    # Hard 12.35V voltage floor MUST override BOTH SSH and sync_lease immediately!
+    env["ssh"] = True
+    env["lease"] = True
+    for i in range(15):
+      t_low = t_lease + 10.0 + i
+      policy.update(12280.0, ignition=False, now=t_low)
+    self.assertTrue(
+      policy.should_shutdown(
+        ignition=False, in_car=True, offroad_timestamp=offroad_ts, started_seen=False, now=t_lease + 25.0, power_used_uwh=0.5e6,
+      )
+    )
+    self.assertEqual(policy.get_power_status()["shutdown_reason"], "low_voltage")
+
+    # Hard 2.0 Wh energy cap MUST override BOTH SSH and sync_lease immediately!
+    for i in range(15):
+      policy.update(12650.0, ignition=False, now=t_lease + 40.0 + i)
+    self.assertTrue(
+      policy.should_shutdown(
+        ignition=False, in_car=True, offroad_timestamp=offroad_ts, started_seen=False, now=t_lease + 55.0, power_used_uwh=2.1e6,
+      )
+    )
+    self.assertEqual(policy.get_power_status()["shutdown_reason"], "energy_cap")
 
 
 if __name__ == "__main__":

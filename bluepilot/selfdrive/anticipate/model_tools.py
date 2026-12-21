@@ -477,12 +477,25 @@ def _resize_rgb_bilinear(img: np.ndarray, out_h: int, out_w: int) -> np.ndarray:
   return img[np.ix_(y_idx, x_idx)]
 
 
+def preprocess_image_nchw_into(
+  img_rgb: np.ndarray,
+  out_nchw: np.ndarray,
+) -> np.ndarray:
+  """Zero-alloc resize/convert uint8 HxWx3 RGB directly into pre-allocated float32 `[1, 3, H, W]`."""
+  out_h, out_w = int(out_nchw.shape[2]), int(out_nchw.shape[3])
+  resized = _resize_rgb_bilinear(img_rgb, out_h, out_w)
+  scale = np.float32(1.0 / 255.0)
+  np.multiply(resized[..., 0], scale, out=out_nchw[0, 0], casting="unsafe")
+  np.multiply(resized[..., 1], scale, out=out_nchw[0, 1], casting="unsafe")
+  np.multiply(resized[..., 2], scale, out=out_nchw[0, 2], casting="unsafe")
+  return out_nchw
+
+
 def preprocess_image_nchw(img_rgb: np.ndarray, input_hw: tuple[int, int]) -> np.ndarray:
   """Resize uint8 HxWx3 RGB frame to float32 [1, 3, H, W] in [0.0, 1.0]."""
-  out_h, out_w = input_hw
-  resized = _resize_rgb_bilinear(img_rgb, out_h, out_w)
-  chw = np.transpose(resized.astype(np.float32) * (1.0 / 255.0), (2, 0, 1))
-  return np.ascontiguousarray(chw[None, ...], dtype=np.float32)
+  out_h, out_w = int(input_hw[0]), int(input_hw[1])
+  out = np.empty((1, 3, out_h, out_w), dtype=np.float32)
+  return preprocess_image_nchw_into(img_rgb, out)
 
 
 def _load_rgb_image(path: Path) -> np.ndarray:
@@ -665,7 +678,7 @@ def quantize_onnx_int8(
 def create_cpu_ort_session(
   model_path: Path,
   *,
-  intra_threads: int = 2,
+  intra_threads: int = 1,
   inter_threads: int = 1,
 ) -> Any:
   """Create a strictly CPU-only ONNX Runtime InferenceSession (never touches Adreno GPU)."""
@@ -679,6 +692,9 @@ def create_cpu_ort_session(
   opts.inter_op_num_threads = int(inter_threads)
   opts.execution_mode = ort.ExecutionMode.ORT_SEQUENTIAL
   opts.graph_optimization_level = ort.GraphOptimizationLevel.ORT_ENABLE_ALL
+  if hasattr(opts, "add_session_config_entry"):
+    opts.add_session_config_entry("session.intra_op.allow_spinning", "0")
+    opts.add_session_config_entry("session.set_denormal_as_zero", "1")
   return ort.InferenceSession(str(model_path), sess_options=opts, providers=["CPUExecutionProvider"])
 
 

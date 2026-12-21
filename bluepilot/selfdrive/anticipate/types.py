@@ -149,6 +149,8 @@ class EgoState:
   speed_limit_mode: int = 1
   speed_limit_offset_mph: int = 5
   green_chime_enabled: bool = True
+  openpilot_longitudinal: bool = True
+  vision_frame_ts_s: float = -1.0
 
   def to_dict(self) -> dict[str, Any]:
     return asdict(self)
@@ -258,6 +260,7 @@ class WatchdogStatus:
   healthy: bool = True
   reason: str = ""
   timestamp_s: float = 0.0
+  vision_frame_ts_s: float = -1.0
 
   def to_dict(self) -> dict[str, Any]:
     return {
@@ -271,6 +274,7 @@ class WatchdogStatus:
       "healthy": bool(self.healthy),
       "reason": self.reason,
       "timestamp_s": _safe_float(self.timestamp_s, 0.0),
+      "vision_frame_ts_s": _safe_float(self.vision_frame_ts_s, -1.0),
     }
 
 
@@ -307,6 +311,7 @@ class HybridRegenConfig:
   pscm_kappa_max_inv_m: float = 0.018
   curve_pre_apex_buffer_m: float = 15.0
   curve_min_speed_mps: float = 3.50
+  long_actuator_delay_s: float = 0.20
 
   @classmethod
   def from_profile(cls, profile: int | RegenProfile) -> HybridRegenConfig:
@@ -395,6 +400,9 @@ class AnticipateDecision:
   speed_limit_target_mps: float = -1.0
   green_light_ready: bool = False
   queue_looming_active: bool = False
+  sl_regen_active: bool = False
+  vision_stale: bool = False
+  openpilot_longitudinal: bool = True
 
   def to_dict(self) -> dict[str, Any]:
     tier = self.weather_tier if isinstance(self.weather_tier, WeatherTier) else WeatherTier(int(self.weather_tier))
@@ -438,4 +446,7 @@ class AnticipateDecision:
       "speed_limit_target_mps": _safe_float(self.speed_limit_target_mps, -1.0),
       "green_light_ready": bool(self.green_light_ready),
       "queue_looming_active": bool(self.queue_looming_active),
+      "sl_regen_active": bool(self.sl_regen_active),
+      "vision_stale": bool(self.vision_stale),
+      "openpilot_longitudinal": bool(self.openpilot_longitudinal),
     }

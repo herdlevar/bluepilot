@@ -3,9 +3,13 @@
 Runs on port 8090 (`http://<comma-ip>:8090`) so it never collides with BluePilot's
 portal (`8088`) or portal WebSocket (`8089`).
 
-Zero idle overhead: tracks an atomic count of connected stream clients and exposes
-`has_clients() -> bool` so the vision/daemon pipeline skips JPEG encoding and
-overlay rendering completely when zero browsers are viewing the stream.
+Zero idle overhead:
+- Tracks an atomic count of connected MJPEG stream clients (`MAX_STREAM_CLIENTS = 2`)
+  and exposes `has_clients() -> bool` so the vision/daemon pipeline skips JPEG encoding
+  and overlay rendering completely when zero browsers are viewing the stream.
+- Defers `_to_jsonable()` and dict normalization lazily until `/api/state` or
+  `get_state_snapshot()` is actually requested, eliminating 10 Hz serialization churn
+  on the `anticipated` control thread when idle.
 """
 
 from __future__ import annotations
@@ -35,6 +39,8 @@ DEFAULT_HUD_PORT = 8090
 DEFAULT_STREAM_HZ = 4.0
 MIN_STREAM_HZ = 1.0
 MAX_STREAM_HZ = 10.0
+MAX_STREAM_CLIENTS = 2
+DEFAULT_SERVE_POLL_INTERVAL_S = 1.0
 MJPEG_BOUNDARY = b"frame"
 
 
@@ -46,8 +52,26 @@ def _default_power_status() -> dict[str, Any]:
     "offroad_s": 0.0,
     "energy_wh": 0.0,
     "home_wifi": False,
+    "favorite_ssid": "",
     "dev_stay_awake": False,
+    "ssh_active": False,
+    "sync_lease_active": False,
+    "shutdown_in_s": None,
     "shutdown_reason": "",
+    "updated_mono_s": 0.0,
+  }
+
+
+def _default_system_health() -> dict[str, Any]:
+  return {
+    "selfdrived_lagging": False,
+    "model_name": "",
+    "osm_loaded": None,
+    "osm_path": "",
+    "openpilot_longitudinal": None,
+    "critical_cpu_max_perc": None,
+    "modeld_drop_perc": None,
+    "worker_alive": None,
   }
 
 
@@ -91,8 +115,9 @@ def _normalize_anticipate_dict(raw: dict[str, Any]) -> dict[str, Any]:
   base.setdefault("speed_limit_target_mps", -1.0)
   base.setdefault("green_light_ready", False)
   base.setdefault("queue_looming_active", False)
+  base.setdefault("vision_stale", False)
+  base.setdefault("openpilot_longitudinal", True)
   base.update(raw)
-  # Derive state_name if caller passed numeric state without state_name
   if "state" in raw and "state_name" not in raw:
     try:
       base["state_name"] = AnticipateStateCode(int(base["state"])).name
@@ -125,6 +150,28 @@ def _normalize_watchdog_dict(raw: dict[str, Any]) -> dict[str, Any]:
 def _normalize_power_dict(raw: dict[str, Any]) -> dict[str, Any]:
   base = _default_power_status()
   base.update(raw)
+  return base
+
+
+def _normalize_system_health_dict(
+  raw: dict[str, Any] | None,
+  *,
+  anticipate: dict[str, Any],
+  watchdog: dict[str, Any],
+  ego: dict[str, Any] | None,
+) -> dict[str, Any]:
+  base = _default_system_health()
+  if isinstance(raw, dict):
+    base.update(raw)
+  if base["openpilot_longitudinal"] is None:
+    if isinstance(ego, dict) and "openpilot_longitudinal" in ego:
+      base["openpilot_longitudinal"] = bool(ego["openpilot_longitudinal"])
+    elif "openpilot_longitudinal" in anticipate:
+      base["openpilot_longitudinal"] = bool(anticipate["openpilot_longitudinal"])
+  if not base["selfdrived_lagging"]:
+    wd_reason = str(watchdog.get("reason", "") or "").lower()
+    if bool(watchdog.get("selfdrived_lagging", False)) or "lag" in wd_reason:
+      base["selfdrived_lagging"] = True
   return base
 
 
@@ -181,11 +228,17 @@ body{
   font-family:-apple-system,BlinkMacSystemFont,"Segoe UI",Roboto,sans-serif;
 }
 .wrap{max-width:980px;margin:0 auto;display:grid;gap:10px}
+.stale-banner{
+  display:none;background:#7f1d1d;color:#fee2e2;border:1px solid #ef4444;border-radius:10px;
+  padding:9px 12px;font-weight:700;font-size:13px;letter-spacing:.3px;
+}
+.stale-banner.show{display:flex;align-items:center;justify-content:space-between;gap:8px}
+.wrap.stale .card{opacity:.72}
 .hdr{
   display:flex;flex-wrap:wrap;align-items:center;justify-content:space-between;gap:8px;
   background:var(--card);border:1px solid var(--border);border-radius:12px;padding:10px 12px;
 }
-.title{font-weight:700;font-size:16px;letter-spacing:.2px;display:flex;align-items:center;gap:8px}
+.title{font-weight:700;font-size:16px;letter-spacing:.2px;display:flex;flex-wrap:wrap;align-items:center;gap:8px}
 .badges{display:flex;flex-wrap:wrap;align-items:center;gap:6px}
 .pill{
   display:inline-flex;align-items:center;gap:5px;padding:4px 10px;border-radius:999px;
@@ -210,11 +263,15 @@ body{
 .pill-ok{background:#052e16;color:#86efac;border-color:#166534}
 .pill-warn{background:#451a03;color:#fcd34d;border-color:#b45309}
 .pill-bad{background:#450a0a;color:#fca5a5;border-color:#b91c1c}
+.health-bar{
+  display:flex;flex-wrap:wrap;align-items:center;gap:6px;
+  background:var(--card);border:1px solid var(--border);border-radius:10px;padding:7px 12px;
+}
 .grid{display:grid;grid-template-columns:1fr;gap:10px}
 @media(min-width:740px){.grid{grid-template-columns:1.25fr 1fr}}
 .card{background:var(--card);border:1px solid var(--border);border-radius:12px;padding:12px;display:grid;gap:10px}
 .card-h{
-  display:flex;align-items:center;justify-content:space-between;
+  display:flex;flex-wrap:wrap;align-items:center;justify-content:space-between;gap:6px;
   font-size:12px;text-transform:uppercase;letter-spacing:.7px;color:var(--muted);font-weight:700;
 }
 .cam-box{
@@ -230,7 +287,7 @@ body{
 .kv .k{font-size:11px;color:var(--muted);text-transform:uppercase}
 .kv .v{font-size:16px;font-weight:700;margin-top:2px;font-variant-numeric:tabular-nums}
 .meter{display:grid;gap:6px}
-.meter-row{display:grid;grid-template-columns:68px 1fr 56px;align-items:center;gap:8px;font-variant-numeric:tabular-nums}
+.meter-row{display:grid;grid-template-columns:68px 1fr 62px;align-items:center;gap:8px;font-variant-numeric:tabular-nums}
 .track{height:10px;background:#0a0f16;border:1px solid var(--border);border-radius:999px;overflow:hidden;position:relative}
 .fill{height:100%;border-radius:999px;transition:width .15s linear}
 .fill-osm{background:linear-gradient(90deg,#f59e0b,#fbbf24)}
@@ -258,7 +315,12 @@ th{color:var(--muted);font-weight:600;text-transform:uppercase;font-size:11px}
 </style>
 </head>
 <body>
-<div class="wrap">
+<div id="hudWrap" class="wrap">
+  <div id="staleBanner" class="stale-banner" role="alert">
+    <span id="staleBannerTxt">DISCONNECTED / STALE TELEMETRY (&gt;2s)</span>
+    <span id="staleAgeTxt" class="pill pill-bad">OFFLINE</span>
+  </div>
+
   <div class="hdr">
     <div class="title">
       <span>Maverick Anticipate HUD</span>
@@ -272,8 +334,17 @@ th{color:var(--muted);font-weight:600;text-transform:uppercase;font-size:11px}
     </div>
     <div class="badges">
       <span id="watchdogBadge" class="pill pill-ok">CPU --°C · -- Hz · -- ms</span>
+      <button id="unitBtn" class="btn" type="button" title="Toggle Imperial (mph/ft) vs Metric (kph/m)">Units: US (mph/ft)</button>
       <button id="streamBtn" class="btn" type="button">Pause Cam</button>
     </div>
+  </div>
+
+  <div class="health-bar">
+    <span id="opLongBadge" class="pill st-clear">OP Long: --</span>
+    <span id="rtLagBadge" class="pill pill-ok">RT: OK</span>
+    <span id="visFreshBadge" class="pill st-clear">Vision: --</span>
+    <span id="modelBadge" class="pill st-clear">Model: --</span>
+    <span id="osmBadge" class="pill st-clear">OSM: --</span>
   </div>
 
   <div class="grid">
@@ -303,17 +374,17 @@ th{color:var(--muted);font-weight:600;text-transform:uppercase;font-size:11px}
           <div class="meter-row">
             <span class="muted">OSM Map</span>
             <div class="track"><div id="barOsm" class="fill fill-osm" style="width:0%"></div></div>
-            <span id="txtOsm">-- m</span>
+            <span id="txtOsm">--</span>
           </div>
           <div class="meter-row">
             <span class="muted">Vision</span>
             <div class="track"><div id="barVis" class="fill fill-vis" style="width:0%"></div></div>
-            <span id="txtVis">-- m</span>
+            <span id="txtVis">--</span>
           </div>
           <div class="meter-row">
             <span><strong>Fused</strong></span>
             <div class="track"><div id="barFus" class="fill fill-fus" style="width:0%"></div></div>
-            <span id="txtFus"><strong>-- m</strong></span>
+            <span id="txtFus"><strong>--</strong></span>
           </div>
         </div>
         <div id="reasonTxt" class="muted" style="font-size:12px">Reason: idle</div>
@@ -383,14 +454,17 @@ th{color:var(--muted);font-weight:600;text-transform:uppercase;font-size:11px}
     <div class="card">
       <div class="card-h">
         <span>Maverick 12V Smart Power</span>
-        <span id="pwrWifi" class="pill st-clear">Wi-Fi: --</span>
+        <div class="badges">
+          <span id="pwrSsh" class="pill st-clear" style="display:none">SSH</span>
+          <span id="pwrWifi" class="pill st-clear">Wi-Fi: --</span>
+        </div>
       </div>
       <div class="kv-grid">
         <div class="kv"><div class="k">12V (10s LPF)</div><div id="pwrVolt" class="v">-- V</div></div>
-        <div class="kv"><div class="k">Offroad</div><div id="pwrOff" class="v">-- s</div></div>
+        <div class="kv"><div class="k">Offroad / Sleep</div><div id="pwrOff" class="v">-- s</div></div>
         <div class="kv"><div class="k">Energy</div><div id="pwrWh" class="v">-- Wh</div></div>
       </div>
-      <div style="display:flex;justify-content:space-between;font-size:12px">
+      <div style="display:flex;justify-content:space-between;font-size:12px;gap:8px;flex-wrap:wrap">
         <span id="pwrState" class="muted">State: UNKNOWN</span>
         <span id="pwrReason" class="muted">--</span>
       </div>
@@ -408,9 +482,35 @@ th{color:var(--muted);font-weight:600;text-transform:uppercase;font-size:11px}
     DRIVER_RELEASED_LATCHOUT: ["LATCHOUT", "st-latch"]
   };
   let streamOn = true;
+  let useMetric = false;
+  let lastOkMs = 0;
+  let lastData = null;
+  const STALE_MS = 2000;
+
+  const wrap = document.getElementById("hudWrap");
+  const staleBanner = document.getElementById("staleBanner");
+  const staleBannerTxt = document.getElementById("staleBannerTxt");
+  const staleAgeTxt = document.getElementById("staleAgeTxt");
   const img = document.getElementById("camImg");
   const camEmpty = document.getElementById("camEmpty");
   const streamBtn = document.getElementById("streamBtn");
+  const unitBtn = document.getElementById("unitBtn");
+
+  function esc(s){
+    return String(s ?? "").replace(/[&<>"']/g, c => ({'&':'&amp;','<':'&lt;','>':'&gt;','"':'&quot;',"'":'&#39;'}[c]));
+  }
+
+  function showStale(reason, ageLabel){
+    wrap.classList.add("stale");
+    staleBanner.classList.add("show");
+    staleBannerTxt.textContent = reason;
+    staleAgeTxt.textContent = ageLabel;
+  }
+
+  function clearStale(){
+    wrap.classList.remove("stale");
+    staleBanner.classList.remove("show");
+  }
 
   img.onload = () => { camEmpty.style.display = "none"; };
   img.onerror = () => { if (streamOn) camEmpty.style.display = "block"; };
@@ -426,17 +526,38 @@ th{color:var(--muted);font-weight:600;text-transform:uppercase;font-size:11px}
       streamBtn.textContent = "Resume Cam";
     }
   };
+  unitBtn.onclick = () => {
+    useMetric = !useMetric;
+    unitBtn.textContent = useMetric ? "Units: Metric (kph/m)" : "Units: US (mph/ft)";
+    if (lastData) render(lastData);
+  };
 
-  function fmtDist(d){ return (typeof d === "number" && d >= 0) ? d.toFixed(1) + " m" : "--"; }
-  function pctDist(d){ return (typeof d === "number" && d >= 0) ? Math.max(0, Math.min(100, (1 - d / 200) * 100)) : 0; }
-  function fmtSpeed(mps){ return (typeof mps === "number" && mps >= 0) ? (mps * 2.23694).toFixed(0) + " mph" : "--"; }
+  function fmtDist(d){
+    if (typeof d !== "number" || !isFinite(d) || d < 0) return "--";
+    if (useMetric) return d.toFixed(1) + " m";
+    return Math.round(d * 3.28084) + " ft";
+  }
+  function pctDist(d){ return (typeof d === "number" && isFinite(d) && d >= 0) ? Math.max(0, Math.min(100, (1 - d / 200) * 100)) : 0; }
+  function fmtSpeed(mps){
+    if (typeof mps !== "number" || !isFinite(mps) || mps < 0) return "--";
+    if (useMetric) return (mps * 3.6).toFixed(0) + " kph";
+    return (mps * 2.23694).toFixed(0) + " mph";
+  }
 
   function render(data){
+    lastData = data;
     const a = data.anticipate || {};
     const w = data.watchdog || {};
     const p = data.power || {};
     const e = data.ego || {};
+    const h = data.system_health || {};
     const dets = data.detections || [];
+
+    if (typeof data.state_age_s === "number" && data.state_age_s > 2.5) {
+      showStale("STALE DAEMON TELEMETRY — anticipated stopped updating", data.state_age_s.toFixed(1) + "s old");
+    } else {
+      clearStale();
+    }
 
     const stName = a.state_name || "CLEAR";
     const meta = STATE_META[stName] || [stName, "st-clear"];
@@ -458,6 +579,9 @@ th{color:var(--muted);font-weight:600;text-transform:uppercase;font-size:11px}
     } else if (a.shadow_mode) {
       modeEl.textContent = "SHADOW";
       modeEl.className = "pill pill-shadow";
+    } else if (h.openpilot_longitudinal === false) {
+      modeEl.textContent = "ACTIVE (NO OP LONG!)";
+      modeEl.className = "pill pill-warn";
     } else {
       modeEl.textContent = "ACTIVE";
       modeEl.className = "pill pill-live";
@@ -491,11 +615,8 @@ th{color:var(--muted);font-weight:600;text-transform:uppercase;font-size:11px}
       slEl.style.display = "none";
     }
 
-    const goEl = document.getElementById("greenReadyBadge");
-    goEl.style.display = a.green_light_ready ? "inline-flex" : "none";
-
-    const qEl = document.getElementById("queueBadge");
-    qEl.style.display = a.queue_looming_active ? "inline-flex" : "none";
+    document.getElementById("greenReadyBadge").style.display = a.green_light_ready ? "inline-flex" : "none";
+    document.getElementById("queueBadge").style.display = a.queue_looming_active ? "inline-flex" : "none";
 
     const curveEl = document.getElementById("curveBadge");
     if (a.curve_active) {
@@ -513,6 +634,69 @@ th{color:var(--muted);font-weight:600;text-transform:uppercase;font-size:11px}
     wb.textContent = "CPU " + temp.toFixed(1) + "°C · " + hz.toFixed(0) + " Hz · " + inf.toFixed(0) + " ms";
     wb.className = "pill " + (wMode === "DISABLED" ? "pill-bad" : wMode === "THROTTLED_4HZ" ? "pill-warn" : "pill-ok");
 
+    const opLongEl = document.getElementById("opLongBadge");
+    if (h.openpilot_longitudinal === true) {
+      opLongEl.textContent = "OP Long: ACTIVE";
+      opLongEl.className = "pill pill-ok";
+    } else if (h.openpilot_longitudinal === false) {
+      opLongEl.textContent = "Stock ACC (No Braking)";
+      opLongEl.className = "pill pill-warn";
+    } else {
+      opLongEl.textContent = "OP Long: --";
+      opLongEl.className = "pill st-clear";
+    }
+
+    const rtEl = document.getElementById("rtLagBadge");
+    if (h.selfdrived_lagging) {
+      rtEl.textContent = "SYSTEM LAGGING!";
+      rtEl.className = "pill pill-bad";
+    } else if (typeof h.critical_cpu_max_perc === "number") {
+      rtEl.textContent = "RT OK · Crit CPU " + Math.round(h.critical_cpu_max_perc) + "%";
+      rtEl.className = "pill " + (h.critical_cpu_max_perc >= 85 ? "pill-warn" : "pill-ok");
+    } else {
+      rtEl.textContent = "RT: OK";
+      rtEl.className = "pill pill-ok";
+    }
+
+    const visEl = document.getElementById("visFreshBadge");
+    if (wMode === "DISABLED") {
+      visEl.textContent = "Vision: OFF";
+      visEl.className = "pill pill-bad";
+    } else if (a.vision_stale) {
+      visEl.textContent = "Vision: STALE";
+      visEl.className = "pill pill-warn";
+    } else if (h.worker_alive === false) {
+      visEl.textContent = "Vision: WORKER DOWN";
+      visEl.className = "pill pill-bad";
+    } else {
+      visEl.textContent = "Vision: " + wMode;
+      visEl.className = "pill " + (wMode === "THROTTLED_4HZ" ? "pill-warn" : "pill-ok");
+    }
+
+    const mEl = document.getElementById("modelBadge");
+    if (h.model_name) {
+      mEl.textContent = "Model: " + h.model_name;
+      mEl.className = "pill pill-ok";
+    } else if (h.model_name === "") {
+      mEl.textContent = "Model: --";
+      mEl.className = "pill st-clear";
+    } else {
+      mEl.textContent = "Model: MISSING";
+      mEl.className = "pill pill-bad";
+    }
+
+    const oEl = document.getElementById("osmBadge");
+    if (h.osm_loaded === true) {
+      oEl.textContent = "OSM: LOADED";
+      oEl.className = "pill pill-ok";
+    } else if (h.osm_loaded === false) {
+      oEl.textContent = "OSM: MISSING";
+      oEl.className = "pill pill-bad";
+    } else {
+      oEl.textContent = "OSM: --";
+      oEl.className = "pill st-clear";
+    }
+
     document.getElementById("camMeta").textContent = "Frame #" + (data.frame_seq || 0) + " · " + (data.active_clients || 0) + " viewer(s)";
     document.getElementById("vTarget").textContent = fmtSpeed(a.v_target_mps);
     document.getElementById("stopKind").textContent = a.stop_kind_name || "NONE";
@@ -522,7 +706,7 @@ th{color:var(--muted);font-weight:600;text-transform:uppercase;font-size:11px}
     document.getElementById("nodeMeta").textContent = a.active_node_id ? ("OSM #" + a.active_node_id) : "Node: --";
     document.getElementById("txtOsm").textContent = fmtDist(a.map_dist_m);
     document.getElementById("txtVis").textContent = fmtDist(a.vision_dist_m);
-    document.getElementById("txtFus").innerHTML = "<strong>" + fmtDist(a.fused_dist_m) + "</strong>";
+    document.getElementById("txtFus").innerHTML = "<strong>" + esc(fmtDist(a.fused_dist_m)) + "</strong>";
     document.getElementById("barOsm").style.width = pctDist(a.map_dist_m) + "%";
     document.getElementById("barVis").style.width = pctDist(a.vision_dist_m) + "%";
     document.getElementById("barFus").style.width = pctDist(a.fused_dist_m) + "%";
@@ -563,11 +747,11 @@ th{color:var(--muted);font-weight:600;text-transform:uppercase;font-size:11px}
         if (d.in_forward_cone) flags.push('<span class="tag">CONE</span>');
         if (d.right_of_path) flags.push('<span class="tag">R-PATH</span>');
         if (d.brake_lights_on) flags.push('<span class="tag">BRAKE</span>');
-        if (d.speed_limit_mph > 0) flags.push('<span class="tag">SL ' + d.speed_limit_mph + '</span>');
-        return "<tr><td>#" + (d.track_id ?? 0) + "</td><td>" + (d.cls || d.stop_kind_name || "--") + "</td><td>" +
-          (d.light_state_name || "--") + "</td><td>" + fmtDist(d.distance_m) + "</td><td>" +
-          Math.round((d.confidence || 0) * 100) + "%</td><td>" + (d.hits ?? 0) + "</td><td>" +
-          ((d.closing_rate_mps || 0).toFixed(1)) + "</td><td>" + (flags.join("") || "--") + "</td></tr>";
+        if (d.speed_limit_mph > 0) flags.push('<span class="tag">SL ' + esc(d.speed_limit_mph) + '</span>');
+        return "<tr><td>#" + esc(d.track_id ?? 0) + "</td><td>" + esc(d.cls || d.stop_kind_name || "--") + "</td><td>" +
+          esc(d.light_state_name || "--") + "</td><td>" + esc(fmtDist(d.distance_m)) + "</td><td>" +
+          Math.round((d.confidence || 0) * 100) + "%</td><td>" + esc(d.hits ?? 0) + "</td><td>" +
+          ((Number(d.closing_rate_mps) || 0).toFixed(1)) + "</td><td>" + (flags.join("") || "--") + "</td></tr>";
       }).join("");
     }
 
@@ -576,21 +760,49 @@ th{color:var(--muted);font-weight:600;text-transform:uppercase;font-size:11px}
     const isDev = Boolean(p.dev_stay_awake) || pState === "dev_stay_awake";
     const isPwrEnabled = p.enabled !== undefined ? Boolean(p.enabled) : (pState !== "disabled" && pState !== "UNKNOWN");
     document.getElementById("pwrVolt").textContent = vLpf > 0 ? vLpf.toFixed(2) + " V" : "-- V";
-    document.getElementById("pwrOff").textContent = Math.round(p.offroad_s || 0) + " s";
-    document.getElementById("pwrWh").textContent = (p.energy_wh || 0).toFixed(2) + " Wh";
+    const sleepIn = typeof p.shutdown_in_s === "number" && p.shutdown_in_s >= 0 ? (" · -" + Math.round(p.shutdown_in_s) + "s") : "";
+    document.getElementById("pwrOff").textContent = Math.round(p.offroad_s || 0) + " s" + sleepIn;
+    document.getElementById("pwrWh").textContent = (Number(p.energy_wh) || 0).toFixed(2) + " Wh";
     document.getElementById("pwrState").textContent = "State: " + pState + (isDev ? " (DEV 60m)" : "");
     document.getElementById("pwrReason").textContent = p.shutdown_reason || (isPwrEnabled ? "Guard active" : "Stock power");
+
+    const sshEl = document.getElementById("pwrSsh");
+    if (p.ssh_active || p.sync_lease_active) {
+      sshEl.style.display = "inline-flex";
+      sshEl.textContent = p.sync_lease_active ? "SYNC LEASE" : "SSH ACTIVE";
+      sshEl.className = "pill pill-ok";
+    } else {
+      sshEl.style.display = "none";
+    }
+
     const wifiEl = document.getElementById("pwrWifi");
-    wifiEl.textContent = p.home_wifi ? "Home Wi-Fi" : "Away";
-    wifiEl.className = "pill " + (p.home_wifi ? "pill-ok" : "st-clear");
+    if (isPwrEnabled && !p.favorite_ssid && !p.home_wifi) {
+      wifiEl.textContent = "NO HOME SSID!";
+      wifiEl.className = "pill pill-warn";
+    } else {
+      wifiEl.textContent = p.home_wifi ? "Home Wi-Fi" : "Away";
+      wifiEl.className = "pill " + (p.home_wifi ? "pill-ok" : "st-clear");
+    }
   }
 
   async function poll(){
     if (!document.hidden) {
       try {
         const res = await fetch("/api/state", {cache: "no-store"});
-        if (res.ok) render(await res.json());
-      } catch (_e) {}
+        if (res.ok) {
+          lastOkMs = Date.now();
+          render(await res.json());
+        } else {
+          showStale("HUD API ERROR (HTTP " + res.status + ")", "ERR");
+        }
+      } catch (_e) {
+        const ageS = lastOkMs > 0 ? ((Date.now() - lastOkMs) / 1000).toFixed(1) + "s" : "OFFLINE";
+        showStale("DISCONNECTED / STALE TELEMETRY — comma four unreachable", ageS);
+      }
+      if (lastOkMs > 0 && (Date.now() - lastOkMs) > STALE_MS) {
+        const ageS = ((Date.now() - lastOkMs) / 1000).toFixed(1) + "s";
+        showStale("DISCONNECTED / STALE TELEMETRY (>2s)", ageS);
+      }
     }
     setTimeout(poll, 250);
   }
@@ -603,18 +815,34 @@ th{color:var(--muted);font-weight:600;text-transform:uppercase;font-size:11px}
 
 
 class HudStateStore:
-  """Thread-safe telemetry & MJPEG frame store shared between daemon and HTTP handlers."""
+  """Thread-safe telemetry & MJPEG frame store with lazy serialization when idle."""
 
-  def __init__(self, stream_hz: float = DEFAULT_STREAM_HZ) -> None:
+  def __init__(self, stream_hz: float = DEFAULT_STREAM_HZ, max_stream_clients: int = MAX_STREAM_CLIENTS) -> None:
     self._start_monotonic = time.monotonic()
     self._stream_hz = max(MIN_STREAM_HZ, min(MAX_STREAM_HZ, float(stream_hz)))
+    self._max_stream_clients = max(1, int(max_stream_clients))
     self._state_lock = threading.Lock()
-    self._anticipate: dict[str, Any] = _normalize_anticipate_dict({})
-    self._watchdog: dict[str, Any] = _normalize_watchdog_dict({})
-    self._power: dict[str, Any] = _normalize_power_dict({})
-    self._detections: list[dict[str, Any]] = []
-    self._map_anchor: dict[str, Any] | None = None
-    self._ego: dict[str, Any] | None = None
+
+    # Raw references updated cheaply in O(1) on 10 Hz daemon ticks (zero serialization when idle!)
+    self._raw_decision: Any = None
+    self._raw_watchdog: Any = None
+    self._raw_power: Any = None
+    self._raw_detections: tuple[Any, ...] = ()
+    self._raw_map_anchor: Any = None
+    self._raw_ego: Any = None
+    self._raw_system_health: Any = None
+    self._state_version: int = 0
+    self._state_updated_mono: float | None = None
+
+    # Lazily materialized JSON-safe snapshot cache
+    self._cached_version: int = -1
+    self._cached_anticipate: dict[str, Any] = _normalize_anticipate_dict({})
+    self._cached_watchdog: dict[str, Any] = _normalize_watchdog_dict({})
+    self._cached_power: dict[str, Any] = _normalize_power_dict({})
+    self._cached_detections: list[dict[str, Any]] = []
+    self._cached_map_anchor: dict[str, Any] | None = None
+    self._cached_ego: dict[str, Any] | None = None
+    self._cached_system_health: dict[str, Any] = _default_system_health()
 
     self._client_lock = threading.Lock()
     self._active_clients = 0
@@ -628,6 +856,17 @@ class HudStateStore:
   @property
   def stream_hz(self) -> float:
     return self._stream_hz
+
+  @property
+  def max_stream_clients(self) -> int:
+    return self._max_stream_clients
+
+  def try_add_client(self) -> bool:
+    with self._client_lock:
+      if self._active_clients >= self._max_stream_clients:
+        return False
+      self._active_clients += 1
+      return True
 
   def add_client(self) -> int:
     with self._client_lock:
@@ -656,30 +895,27 @@ class HudStateStore:
     detections: Sequence[Any] | None = None,
     map_anchor: Any = ...,
     ego: Any = ...,
+    system_health: Any = ...,
   ) -> None:
+    """Record latest telemetry references in O(1) without eager JSON/dict serialization."""
+    now_mono = time.monotonic()
     with self._state_lock:
       if decision is not None:
-        raw = _to_jsonable(decision)
-        if isinstance(raw, dict):
-          self._anticipate = _normalize_anticipate_dict(raw)
+        self._raw_decision = decision
       if watchdog is not None:
-        raw_w = _to_jsonable(watchdog)
-        if isinstance(raw_w, dict):
-          self._watchdog = _normalize_watchdog_dict(raw_w)
+        self._raw_watchdog = watchdog
       if power is not None:
-        raw_p = _to_jsonable(power)
-        if isinstance(raw_p, dict):
-          self._power = _normalize_power_dict(raw_p)
+        self._raw_power = dict(power) if isinstance(power, Mapping) else power
       if detections is not None:
-        self._detections = [
-          d for d in (_to_jsonable(item) for item in detections) if isinstance(d, dict)
-        ]
+        self._raw_detections = tuple(detections)
       if map_anchor is not ...:
-        raw_m = _to_jsonable(map_anchor)
-        self._map_anchor = raw_m if isinstance(raw_m, dict) else None
+        self._raw_map_anchor = map_anchor
       if ego is not ...:
-        raw_e = _to_jsonable(ego)
-        self._ego = raw_e if isinstance(raw_e, dict) else None
+        self._raw_ego = ego
+      if system_health is not ...:
+        self._raw_system_health = dict(system_health) if isinstance(system_health, Mapping) else system_health
+      self._state_version += 1
+      self._state_updated_mono = now_mono
 
   def update_frame(self, jpeg_bytes: bytes, timestamp_s: float | None = None) -> int:
     if not jpeg_bytes:
@@ -706,26 +942,85 @@ class HudStateStore:
       self._closed = True
       self._frame_cond.notify_all()
 
+  def _materialize_locked(self) -> None:
+    if self._cached_version == self._state_version:
+      return
+    if self._raw_decision is not None:
+      raw_d = _to_jsonable(self._raw_decision)
+      self._cached_anticipate = _normalize_anticipate_dict(raw_d) if isinstance(raw_d, dict) else _normalize_anticipate_dict({})
+    else:
+      self._cached_anticipate = _normalize_anticipate_dict({})
+
+    if self._raw_watchdog is not None:
+      raw_w = _to_jsonable(self._raw_watchdog)
+      self._cached_watchdog = _normalize_watchdog_dict(raw_w) if isinstance(raw_w, dict) else _normalize_watchdog_dict({})
+    else:
+      self._cached_watchdog = _normalize_watchdog_dict({})
+
+    if self._raw_power is not None:
+      raw_p = _to_jsonable(self._raw_power)
+      self._cached_power = _normalize_power_dict(raw_p) if isinstance(raw_p, dict) else _normalize_power_dict({})
+    else:
+      self._cached_power = _normalize_power_dict({})
+
+    self._cached_detections = [
+      d for d in (_to_jsonable(item) for item in self._raw_detections) if isinstance(d, dict)
+    ]
+
+    if self._raw_map_anchor is not None:
+      raw_m = _to_jsonable(self._raw_map_anchor)
+      self._cached_map_anchor = raw_m if isinstance(raw_m, dict) else None
+    else:
+      self._cached_map_anchor = None
+
+    if self._raw_ego is not None:
+      raw_e = _to_jsonable(self._raw_ego)
+      self._cached_ego = raw_e if isinstance(raw_e, dict) else None
+    else:
+      self._cached_ego = None
+
+    raw_h = _to_jsonable(self._raw_system_health) if self._raw_system_health is not None else None
+    self._cached_system_health = _normalize_system_health_dict(
+      raw_h if isinstance(raw_h, dict) else None,
+      anticipate=self._cached_anticipate,
+      watchdog=self._cached_watchdog,
+      ego=self._cached_ego,
+    )
+    self._cached_version = self._state_version
+
   def snapshot(self, hud_port: int) -> dict[str, Any]:
+    now_mono = time.monotonic()
     with self._state_lock:
-      anticipate = dict(self._anticipate)
-      watchdog = dict(self._watchdog)
-      power = dict(self._power)
-      detections = list(self._detections)
-      map_anchor = dict(self._map_anchor) if self._map_anchor is not None else None
-      ego = dict(self._ego) if self._ego is not None else None
+      self._materialize_locked()
+      anticipate = dict(self._cached_anticipate)
+      watchdog = dict(self._cached_watchdog)
+      power = dict(self._cached_power)
+      detections = list(self._cached_detections)
+      map_anchor = dict(self._cached_map_anchor) if self._cached_map_anchor is not None else None
+      ego = dict(self._cached_ego) if self._cached_ego is not None else None
+      system_health = dict(self._cached_system_health)
+      state_version = self._state_version
+      state_age_s = (
+        round(max(0.0, now_mono - self._state_updated_mono), 3)
+        if self._state_updated_mono is not None
+        else None
+      )
     with self._frame_cond:
       frame_seq = self._frame_seq
     return {
       "ok": True,
-      "uptime_s": round(time.monotonic() - self._start_monotonic, 3),
+      "uptime_s": round(now_mono - self._start_monotonic, 3),
       "hud_port": int(hud_port),
       "active_clients": self.active_client_count(),
+      "max_clients": self._max_stream_clients,
       "stream_hz": self._stream_hz,
       "frame_seq": frame_seq,
+      "state_version": state_version,
+      "state_age_s": state_age_s,
       "anticipate": anticipate,
       "watchdog": watchdog,
       "power": power,
+      "system_health": system_health,
       "map_anchor": map_anchor,
       "ego": ego,
       "detections": detections,
@@ -774,7 +1069,17 @@ class _HudRequestHandler(BaseHTTPRequestHandler):
     stop_event = srv.stop_event
     min_interval_s = 1.0 / store.stream_hz
 
-    store.add_client()
+    if not store.try_add_client():
+      self._send_json(
+        HTTPStatus.SERVICE_UNAVAILABLE,
+        {
+          "ok": False,
+          "error": "max_stream_clients_reached",
+          "max_clients": store.max_stream_clients,
+        },
+      )
+      return
+
     try:
       self.send_response(int(HTTPStatus.OK))
       self.send_header(
@@ -839,6 +1144,7 @@ class _HudRequestHandler(BaseHTTPRequestHandler):
           "service": "anticipate_hud",
           "port": srv.server_port,
           "active_clients": srv.store.active_client_count(),
+          "max_clients": srv.store.max_stream_clients,
         },
       )
       return
@@ -869,10 +1175,13 @@ class AnticipateHudServer:
     host: str = DEFAULT_HUD_HOST,
     port: int = DEFAULT_HUD_PORT,
     stream_hz: float = DEFAULT_STREAM_HZ,
+    max_stream_clients: int = MAX_STREAM_CLIENTS,
+    poll_interval: float = DEFAULT_SERVE_POLL_INTERVAL_S,
   ) -> None:
     self._host = host
     self._requested_port = int(port)
-    self._store = HudStateStore(stream_hz=stream_hz)
+    self._poll_interval = max(0.1, float(poll_interval))
+    self._store = HudStateStore(stream_hz=stream_hz, max_stream_clients=max_stream_clients)
     self._stop_event = threading.Event()
     self._httpd: _AnticipateThreadingHTTPServer | None = None
     self._thread: threading.Thread | None = None
@@ -912,6 +1221,7 @@ class AnticipateHudServer:
     detections: Sequence[Any] | None = None,
     map_anchor: Any = ...,
     ego: Any = ...,
+    system_health: Any = ...,
   ) -> None:
     self._store.update_state(
       decision=decision,
@@ -920,6 +1230,7 @@ class AnticipateHudServer:
       detections=detections,
       map_anchor=map_anchor,
       ego=ego,
+      system_health=system_health,
     )
 
   def update_frame(self, jpeg_bytes: bytes, timestamp_s: float | None = None) -> int:
@@ -953,7 +1264,11 @@ class AnticipateHudServer:
       if self._httpd is not None:
         return
       self._stop_event.clear()
-      self._store = HudStateStore(stream_hz=self._store.stream_hz) if self._store._closed else self._store
+      self._store = (
+        HudStateStore(stream_hz=self._store.stream_hz, max_stream_clients=self._store.max_stream_clients)
+        if self._store._closed
+        else self._store
+      )
       httpd = _AnticipateThreadingHTTPServer(
         (self._host, self._requested_port),
         _HudRequestHandler,
@@ -963,7 +1278,7 @@ class AnticipateHudServer:
       self._httpd = httpd
       self._thread = threading.Thread(
         target=httpd.serve_forever,
-        kwargs={"poll_interval": 0.1},
+        kwargs={"poll_interval": self._poll_interval},
         name="anticipate_hud_server",
         daemon=True,
       )

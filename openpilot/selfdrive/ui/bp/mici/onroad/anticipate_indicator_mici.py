@@ -5,6 +5,9 @@ Follows BluePilot UI performance rules strictly:
 - Cached params refresh only every `PARAM_REFRESH_FRAMES` (~1s at 60 FPS) inside `_update_state()`.
 - Ultra-glanceable vector icon + distance countdown + compact progress bar tailored to MICI's
   536x240 OLED (476x240 onroad content rect, or narrower beside navigation).
+- Unmistakable visual separation between SHADOW (cool slate/indigo) and ACTIVE (red/amber/green).
+- Explicit degradation & daemon-offline badges (`VIS OFF`, `WD 4Hz`, `VIS STALE`, `ANT DEAD`).
+- Supports 1-tap kill/pause via `check_tap()` + `handle_tap()` wired from `MiciHudRendererBP`.
 """
 
 from __future__ import annotations
@@ -57,9 +60,14 @@ MAX_PROGRESS_DIST_M = 180.0
 METERS_TO_FEET = 3.28084
 MPS_TO_MPH = 2.23694
 MPS_TO_KPH = 3.6
+DAEMON_STARTUP_GRACE_S = 5.0
+DAEMON_STALE_TIMEOUT_S = 2.0
+TAP_FEEDBACK_DURATION_S = 2.0
+MIN_TAP_TARGET_W = 72.0
+MIN_TAP_TARGET_H = 48.0
 
 # RGBA color tuples (pure Python so visual math is testable without raylib)
-COLOR_CARD_BG = (12, 16, 22, 205)
+COLOR_CARD_BG = (12, 16, 22, 212)
 COLOR_CARD_BORDER = (55, 68, 84, 210)
 COLOR_BAR_TRACK = (32, 40, 52, 220)
 COLOR_AMBER = (255, 179, 0, 255)
@@ -69,8 +77,18 @@ COLOR_GREEN = (34, 197, 94, 255)
 COLOR_TEAL = (20, 184, 166, 255)
 COLOR_WHITE = (255, 255, 255, 245)
 COLOR_DARK = (15, 20, 28, 240)
-COLOR_SHADOW_BG = (79, 70, 229, 220)
+# Distinct cool slate/indigo palette for Shadow Mode (unmistakable vs Active red/amber/green)
+COLOR_SHADOW_CARD_BG = (20, 22, 46, 224)
+COLOR_SHADOW_BORDER = (129, 140, 248, 238)
+COLOR_SHADOW_ACCENT = (129, 140, 248, 255)
+COLOR_SHADOW_BG = (67, 56, 202, 235)
 COLOR_SHADOW_TEXT = (238, 242, 255, 255)
+# Ambient & health badge colors
+COLOR_ACTIVE_AMBIENT_BG = (16, 130, 80, 218)
+COLOR_DEGRADED_BG = (180, 83, 9, 240)
+COLOR_DEGRADED_TEXT = (254, 243, 199, 255)
+COLOR_DEAD_BG = (185, 28, 28, 245)
+COLOR_TOAST_BG = (30, 41, 59, 242)
 COLOR_WET_BG = (2, 132, 199, 232)
 COLOR_WET_TEXT = (224, 242, 254, 255)
 COLOR_SNOW_BG = (194, 65, 12, 240)
@@ -93,7 +111,11 @@ OCTAGON_STOP_KINDS = frozenset({
 
 @dataclass(frozen=True, slots=True)
 class AudioCueSpec:
-  """Mapping from an Anticipate AudioCue to an openpilot/BluePilot AudibleAlert."""
+  """Mapping from an Anticipate AudioCue to a single-shot openpilot/BluePilot AudibleAlert.
+
+  Note: Never map Anticipate cues to looping alerts like `warningSoft` (`critical.wav`,
+  infinite loop in `soundd.py`). All cues MUST use finite 1-shot sounds.
+  """
 
   cue: AudioCue
   audible_alert: str
@@ -108,13 +130,13 @@ AUDIO_CUE_SPECS: dict[AudioCue, AudioCueSpec] = {
     AudioCue.SOFT_LOCK_TICK, "promptSingleLow", "Soft lock/coast tick", 2.5, 0.55,
   ),
   AudioCue.HOLD_CHIME: AudioCueSpec(
-    AudioCue.HOLD_CHIME, "prompt", "Gentle standstill hold double-chime", 4.0, 0.70,
+    AudioCue.HOLD_CHIME, "prompt", "Gentle standstill hold chime", 4.0, 0.70,
   ),
   AudioCue.YELLOW_COMMIT_WARN: AudioCueSpec(
-    AudioCue.YELLOW_COMMIT_WARN, "warningSoft", "Yellow commit point-of-no-return tone", 3.0, 0.85,
+    AudioCue.YELLOW_COMMIT_WARN, "preAlert", "Single-shot yellow commit point-of-no-return tone", 3.0, 0.80,
   ),
   AudioCue.WATCHDOG_DEGRADED: AudioCueSpec(
-    AudioCue.WATCHDOG_DEGRADED, "warningSoft", "Vision watchdog degraded/disabled tone", 10.0, 0.80,
+    AudioCue.WATCHDOG_DEGRADED, "prompt", "Single-shot vision watchdog degraded/disabled tone", 10.0, 0.75,
   ),
   AudioCue.GREEN_LIGHT_CHIME: AudioCueSpec(
     AudioCue.GREEN_LIGHT_CHIME, "promptSingleHigh", "Smart green-light ready chime", 8.0, 0.80,
@@ -125,7 +147,7 @@ AUDIO_CUE_SPECS: dict[AudioCue, AudioCueSpec] = {
 class AnticipateAudioCueMapper:
   """Pure-Python state-transition audio cue mapper with per-cue cooldown debouncing."""
 
-  def __init__(self, *, emit_in_shadow: bool = True) -> None:
+  def __init__(self, *, emit_in_shadow: bool = False) -> None:
     self._emit_in_shadow = bool(emit_in_shadow)
     self._prev_state: AnticipateStateCode = AnticipateStateCode.CLEAR
     self._prev_watchdog: WatchdogMode = WatchdogMode.FULL_10HZ
@@ -281,6 +303,8 @@ class AnticipateSnapshot:
   speed_limit_target_mps: float = -1.0
   green_light_ready: bool = False
   queue_looming_active: bool = False
+  vision_stale: bool = False
+  openpilot_longitudinal: bool = True
   reason: str = ""
 
 
@@ -288,8 +312,8 @@ class AnticipateSnapshot:
 class MicroBadge:
   """Compact high-contrast micro-badge pill for the 1.9-inch 300 PPI OLED."""
 
-  kind: str  # "go", "snow_shadow", "queue", "wet", "speed_limit"
-  text: str  # "GO!", "SNOW SHADOW", "QUEUE", "WET", "SL 35"
+  kind: str  # "safety_fallback", "daemon_offline", "watchdog_disabled", "watchdog_throttled", "vision_stale", "no_op_long", "go", "snow_shadow", "queue", "wet", "speed_limit", "ambient_shadow", "ambient_active", "tap_feedback"
+  text: str
   bg_rgba: tuple[int, int, int, int]
   text_rgba: tuple[int, int, int, int]
   pulse_hz: float = 0.0
@@ -315,10 +339,13 @@ class AnticipateVisualState:
   mode_tag: str = "HIDDEN"
   icon_shape: str = "none"  # "octagon", "circle", "diamond", "speed_limit", "proceed_arrow", "yellow_pass", "curve"
   accent_rgba: tuple[int, int, int, int] = COLOR_AMBER
+  card_bg_rgba: tuple[int, int, int, int] = COLOR_CARD_BG
+  border_rgba: tuple[int, int, int, int] | None = None
   primary_text: str = ""
   progress_ratio: float = 0.0
   pulse_hz: float = 0.0
   show_shadow_badge: bool = False
+  shadow_label: str = "SHADOW"
   distance_m: float = -1.0
   state: AnticipateStateCode = AnticipateStateCode.CLEAR
   show_card: bool = False
@@ -445,6 +472,8 @@ def _extract_snapshot(msg: Any) -> AnticipateSnapshot:
     speed_limit_target_mps=float(_get_field(msg, "speed_limit_target_mps", "speedLimitTargetMps", -1.0)),
     green_light_ready=bool(_get_field(msg, "green_light_ready", "greenLightReady", False)),
     queue_looming_active=bool(_get_field(msg, "queue_looming_active", "queueLoomingActive", False)),
+    vision_stale=bool(_get_field(msg, "vision_stale", "visionStale", False)),
+    openpilot_longitudinal=bool(_get_field(msg, "openpilot_longitudinal", "openpilotLongitudinal", True)),
     reason=str(_get_field(msg, "reason", "reason", "") or ""),
   )
 
@@ -483,17 +512,26 @@ def _distance_progress(distance_m: float) -> float:
 def _build_micro_badges(
   snapshot: AnticipateSnapshot,
   *,
+  effective_shadow: bool = False,
   exclude_kinds: frozenset[str] = frozenset(),
   max_badges: int = MAX_MICRO_BADGES,
 ) -> tuple[MicroBadge, ...]:
   """Select up to `max_badges` compact priority-ordered OLED micro-badges (zero clutter)."""
   badges: list[MicroBadge] = []
   if "safety_invariant_trip" in snapshot.reason and "safety_fallback" not in exclude_kinds:
-    badges.append(MicroBadge("safety_fallback", "SAFE FB", COLOR_SNOW_BG, COLOR_SNOW_TEXT, pulse_hz=2.0))
+    badges.append(MicroBadge("safety_fallback", "SAFE FB", COLOR_DEAD_BG, COLOR_WHITE, pulse_hz=2.0))
+  if snapshot.watchdog_mode == WatchdogMode.DISABLED and "watchdog_disabled" not in exclude_kinds:
+    badges.append(MicroBadge("watchdog_disabled", "VIS OFF", COLOR_DEAD_BG, COLOR_WHITE, pulse_hz=1.5))
+  elif snapshot.vision_stale and "vision_stale" not in exclude_kinds:
+    badges.append(MicroBadge("vision_stale", "VIS STALE", COLOR_DEGRADED_BG, COLOR_DEGRADED_TEXT))
+  if (not effective_shadow) and (not snapshot.openpilot_longitudinal) and "no_op_long" not in exclude_kinds:
+    badges.append(MicroBadge("no_op_long", "NO LONG", COLOR_DEGRADED_BG, COLOR_DEGRADED_TEXT))
   if snapshot.green_light_ready and "go" not in exclude_kinds:
     badges.append(MicroBadge("go", "GO!", COLOR_GO_BG, COLOR_GO_TEXT, pulse_hz=3.0))
   if (snapshot.weather_shadow_latched or snapshot.weather_tier == WeatherTier.SNOW_SHADOW) and "snow_shadow" not in exclude_kinds:
     badges.append(MicroBadge("snow_shadow", "SNOW SHADOW", COLOR_SNOW_BG, COLOR_SNOW_TEXT))
+  if snapshot.watchdog_mode == WatchdogMode.THROTTLED_4HZ and "watchdog_throttled" not in exclude_kinds:
+    badges.append(MicroBadge("watchdog_throttled", "WD 4Hz", COLOR_DEGRADED_BG, COLOR_DEGRADED_TEXT))
   if snapshot.queue_looming_active and "queue" not in exclude_kinds:
     badges.append(MicroBadge("queue", "QUEUE", COLOR_QUEUE_BG, COLOR_QUEUE_TEXT))
   if (
@@ -523,8 +561,29 @@ def compute_indicator_visual(
   enabled_override: bool | None = None,
   shadow_override: bool | None = None,
   metric: bool = True,
+  daemon_alive: bool = True,
+  show_ambient_pill: bool = True,
 ) -> AnticipateVisualState:
   """Pure state -> visual mapping for the comma four 1.9-inch OLED indicator."""
+  if enabled_override is False:
+    return AnticipateVisualState(visible=False, show_card=False, mode_tag="HIDDEN", state=AnticipateStateCode.CLEAR)
+
+  # Explicit offline warning when feature is enabled but `anticipated` is dead/stale.
+  if enabled_override is True and (not daemon_alive or not snapshot.valid):
+    dead_badge = MicroBadge("daemon_offline", "ANT DEAD", COLOR_DEAD_BG, COLOR_WHITE, pulse_hz=1.5)
+    return AnticipateVisualState(
+      visible=True,
+      show_card=False,
+      mode_tag="DAEMON_OFFLINE",
+      icon_shape="none",
+      accent_rgba=COLOR_DEAD_BG,
+      primary_text="ANT DEAD",
+      pulse_hz=1.5,
+      show_shadow_badge=False,
+      state=AnticipateStateCode.CLEAR,
+      micro_badges=(dead_badge,),
+    )
+
   enabled = snapshot.enabled if enabled_override is None else (enabled_override and snapshot.enabled)
   shadow = snapshot.shadow_mode if shadow_override is None else (shadow_override or snapshot.shadow_mode)
 
@@ -534,7 +593,9 @@ def compute_indicator_visual(
   state = snapshot.state
   dist_m = _resolve_distance_m(snapshot)
   effective_shadow = bool(shadow or snapshot.weather_shadow_latched)
-  badges = _build_micro_badges(snapshot)
+  card_bg = COLOR_SHADOW_CARD_BG if effective_shadow else COLOR_CARD_BG
+  border_rgba = COLOR_SHADOW_BORDER if effective_shadow else None
+  badges = _build_micro_badges(snapshot, effective_shadow=effective_shadow)
 
   if state == AnticipateStateCode.MAP_PRE_COAST:
     shape = _resolve_stop_icon_shape(snapshot.stop_kind)
@@ -549,14 +610,16 @@ def compute_indicator_visual(
       show_card=True,
       mode_tag="MAP_PRE_COAST",
       icon_shape=shape,
-      accent_rgba=COLOR_AMBER,
+      accent_rgba=COLOR_SHADOW_ACCENT if effective_shadow else COLOR_AMBER,
+      card_bg_rgba=card_bg,
+      border_rgba=border_rgba,
       primary_text=primary,
       progress_ratio=_distance_progress(dist_m) if dist_m >= 0.0 else max(0.15, min(1.0, abs(snapshot.a_target_mps2) / 1.2)),
       pulse_hz=0.0,
       show_shadow_badge=effective_shadow,
       distance_m=dist_m,
       state=state,
-      micro_badges=_build_micro_badges(snapshot, exclude_kinds=exclude),
+      micro_badges=_build_micro_badges(snapshot, effective_shadow=effective_shadow, exclude_kinds=exclude),
     )
 
   if state == AnticipateStateCode.VISION_CONFIRMED_BRAKING:
@@ -566,7 +629,9 @@ def compute_indicator_visual(
       show_card=True,
       mode_tag="VISION_CONFIRMED_BRAKING",
       icon_shape=shape,
-      accent_rgba=COLOR_RED,
+      accent_rgba=COLOR_SHADOW_ACCENT if effective_shadow else COLOR_RED,
+      card_bg_rgba=card_bg,
+      border_rgba=border_rgba,
       primary_text=format_distance_label(dist_m, metric=metric),
       progress_ratio=_distance_progress(dist_m),
       pulse_hz=0.0,
@@ -583,14 +648,34 @@ def compute_indicator_visual(
         show_card=True,
         mode_tag="GREEN_LIGHT_READY",
         icon_shape="proceed_arrow",
-        accent_rgba=COLOR_GREEN,
+        accent_rgba=COLOR_SHADOW_ACCENT if effective_shadow else COLOR_GREEN,
+        card_bg_rgba=card_bg,
+        border_rgba=border_rgba,
         primary_text="GO!",
         progress_ratio=1.0,
-        pulse_hz=3.0,
+        pulse_hz=2.0 if effective_shadow else 3.0,
         show_shadow_badge=effective_shadow,
         distance_m=0.0,
         state=state,
-        micro_badges=_build_micro_badges(snapshot, exclude_kinds=frozenset({"go"})),
+        micro_badges=_build_micro_badges(snapshot, effective_shadow=effective_shadow, exclude_kinds=frozenset({"go"})),
+      )
+    # In Shadow Mode, NEVER flash "GO / RES" because Shadow is NOT holding the truck's brakes.
+    if effective_shadow:
+      return AnticipateVisualState(
+        visible=True,
+        show_card=True,
+        mode_tag="STOPPED_HOLD",
+        icon_shape="proceed_arrow",
+        accent_rgba=COLOR_SHADOW_ACCENT,
+        card_bg_rgba=card_bg,
+        border_rgba=border_rgba,
+        primary_text="HOLD",
+        progress_ratio=1.0,
+        pulse_hz=0.0,
+        show_shadow_badge=True,
+        distance_m=0.0,
+        state=state,
+        micro_badges=badges,
       )
     return AnticipateVisualState(
       visible=True,
@@ -598,10 +683,12 @@ def compute_indicator_visual(
       mode_tag="STOPPED_HOLD",
       icon_shape="proceed_arrow",
       accent_rgba=COLOR_GREEN,
+      card_bg_rgba=card_bg,
+      border_rgba=border_rgba,
       primary_text="GO / RES",
       progress_ratio=1.0,
       pulse_hz=1.6,
-      show_shadow_badge=effective_shadow,
+      show_shadow_badge=False,
       distance_m=0.0,
       state=state,
       micro_badges=badges,
@@ -613,10 +700,12 @@ def compute_indicator_visual(
       show_card=True,
       mode_tag="YELLOW_COMMIT",
       icon_shape="yellow_pass",
-      accent_rgba=COLOR_YELLOW_FLASH,
-      primary_text="PASS",
+      accent_rgba=COLOR_SHADOW_ACCENT if effective_shadow else COLOR_YELLOW_FLASH,
+      card_bg_rgba=card_bg,
+      border_rgba=border_rgba,
+      primary_text="YEL" if effective_shadow else "PASS",
       progress_ratio=1.0,
-      pulse_hz=4.0,
+      pulse_hz=0.0 if effective_shadow else 4.0,
       show_shadow_badge=effective_shadow,
       distance_m=dist_m,
       state=state,
@@ -630,7 +719,9 @@ def compute_indicator_visual(
       show_card=True,
       mode_tag="CURVE_REGEN",
       icon_shape="curve",
-      accent_rgba=COLOR_TEAL,
+      accent_rgba=COLOR_SHADOW_ACCENT if effective_shadow else COLOR_TEAL,
+      card_bg_rgba=card_bg,
+      border_rgba=border_rgba,
       primary_text=format_curve_speed_label(snapshot.curve_v_target_mps, metric=metric),
       progress_ratio=max(0.15, min(1.0, abs(snapshot.a_target_mps2) / 1.5)),
       pulse_hz=0.0,
@@ -640,7 +731,7 @@ def compute_indicator_visual(
       micro_badges=badges,
     )
 
-  # Surface compact v2 micro-badges (WET, SNOW SHADOW, SL <mph>, GO!, QUEUE) cleanly without an empty card
+  # Surface compact v2/health micro-badges cleanly without an empty card
   if badges:
     top = badges[0]
     return AnticipateVisualState(
@@ -658,7 +749,35 @@ def compute_indicator_visual(
       micro_badges=badges,
     )
 
-  # CLEAR and DRIVER_RELEASED_LATCHOUT stay completely hidden (zero clutter)
+  # Ambient mode pill in CLEAR so driver always knows ACT vs SHD and has a 1-tap pause target
+  if show_ambient_pill and state == AnticipateStateCode.CLEAR:
+    if effective_shadow:
+      amb = MicroBadge("ambient_shadow", "SHD", COLOR_SHADOW_BG, COLOR_SHADOW_TEXT)
+      return AnticipateVisualState(
+        visible=True,
+        show_card=False,
+        mode_tag="AMBIENT_SHADOW",
+        icon_shape="none",
+        accent_rgba=COLOR_SHADOW_BG,
+        primary_text="SHD",
+        show_shadow_badge=False,
+        state=state,
+        micro_badges=(amb,),
+      )
+    amb = MicroBadge("ambient_active", "ACT", COLOR_ACTIVE_AMBIENT_BG, COLOR_WHITE)
+    return AnticipateVisualState(
+      visible=True,
+      show_card=False,
+      mode_tag="AMBIENT_ACTIVE",
+      icon_shape="none",
+      accent_rgba=COLOR_ACTIVE_AMBIENT_BG,
+      primary_text="ACT",
+      show_shadow_badge=False,
+      state=state,
+      micro_badges=(amb,),
+    )
+
+  # DRIVER_RELEASED_LATCHOUT (without higher-priority badges) stays hidden
   return AnticipateVisualState(visible=False, show_card=False, mode_tag="HIDDEN", state=state)
 
 
@@ -668,20 +787,20 @@ def compute_micro_badge_rects(
   *,
   show_card: bool,
 ) -> tuple[MicroBadgeRect, ...]:
-  """Right-align up to 2 compact micro-badges below the card (or top-right when card hidden)."""
+  """Right-align up to 2 legible (>=15px) micro-badges clear of MiciComplication (y < 110)."""
   if not badges:
     return ()
-  font_size = 12 if layout.compact else 13
-  pill_h = 18.0 if layout.compact else 20.0
-  pad_x = 6.0 if layout.compact else 7.0
+  font_size = 15 if layout.compact else 16
+  pill_h = 20.0 if layout.compact else 22.0
+  pad_x = 7.0 if layout.compact else 8.0
   gap = 5.0
-  y = (layout.card_y + layout.card_h + 5.0) if show_card else layout.card_y
+  y = (layout.card_y + layout.card_h + 4.0) if show_card else layout.card_y
   right_edge = layout.card_x + layout.card_w
 
   rects: list[MicroBadgeRect] = []
   cursor_right = right_edge
   for badge in badges:
-    est_text_w = max(18.0, len(badge.text) * font_size * 0.60)
+    est_text_w = max(24.0, len(badge.text) * font_size * 0.58)
     pill_w = round(est_text_w + pad_x * 2.0, 1)
     x = round(cursor_right - pill_w, 1)
     rects.append(MicroBadgeRect(badge=badge, x=x, y=y, w=pill_w, h=pill_h, font_size=font_size))
@@ -697,42 +816,42 @@ def compute_indicator_layout(
   *,
   primary_text: str = "",
 ) -> IndicatorLayout:
-  """Compute top-right MICI OLED layout clear of borders, DM, wheel, and complication."""
+  """Compute top-right MICI OLED layout clear of 25px rounded border and MiciComplication (y >= 114)."""
   compact = rect_w < 340.0
-  margin_right = 14.0 if compact else 24.0
-  margin_top = 14.0 if compact else 18.0
-  card_w = min(116.0, max(86.0, rect_w - 28.0)) if compact else 132.0
-  card_h = min(68.0, max(54.0, rect_h - 28.0)) if compact else 76.0
+  margin_right = 20.0 if compact else 28.0
+  margin_top = 16.0 if compact else 18.0
+  card_w = min(124.0, max(92.0, rect_w - 36.0)) if compact else 136.0
+  card_h = min(58.0, max(52.0, rect_h - 32.0)) if compact else 64.0
 
   card_x = rect_x + max(4.0, rect_w - card_w - margin_right)
   card_y = rect_y + margin_top
 
-  bar_h = 6.0
+  bar_h = 5.0
   bar_pad_x = 10.0
   bar_x = card_x + bar_pad_x
-  bar_y = card_y + card_h - bar_h - 7.0
+  bar_y = card_y + card_h - bar_h - 5.0
   bar_w = max(20.0, card_w - bar_pad_x * 2.0)
 
   body_h = bar_y - card_y
-  icon_radius = 15.0 if compact else 18.0
-  icon_cx = card_x + 10.0 + icon_radius
-  icon_cy = card_y + body_h * 0.54
+  icon_radius = 13.0 if compact else 15.0
+  icon_cx = card_x + 8.0 + icon_radius
+  icon_cy = card_y + body_h * 0.52
 
-  text_x = icon_cx + icon_radius + 8.0
-  text_max_w = max(24.0, (card_x + card_w - 8.0) - text_x)
-  text_cy = icon_cy + 4.0
+  text_x = icon_cx + icon_radius + 7.0
+  text_max_w = max(24.0, (card_x + card_w - 6.0) - text_x)
+  text_cy = card_y + body_h * 0.68
 
   if len(primary_text) >= 6:
-    font_size = 18 if compact else 20
+    font_size = 17 if compact else 19
   elif len(primary_text) >= 5:
-    font_size = 21 if compact else 24
+    font_size = 19 if compact else 22
   else:
-    font_size = 24 if compact else 28
+    font_size = 22 if compact else 25
 
-  shadow_pill_w = 34.0
-  shadow_pill_h = 16.0
-  shadow_pill_x = card_x + card_w - shadow_pill_w - 5.0
-  shadow_pill_y = card_y + 4.0
+  shadow_pill_w = 42.0 if compact else 60.0
+  shadow_pill_h = 18.0
+  shadow_pill_x = card_x + card_w - shadow_pill_w - 4.0
+  shadow_pill_y = card_y + 3.0
 
   return IndicatorLayout(
     card_x=card_x,
@@ -754,7 +873,7 @@ def compute_indicator_layout(
     shadow_pill_y=shadow_pill_y,
     shadow_pill_w=shadow_pill_w,
     shadow_pill_h=shadow_pill_h,
-    shadow_font_size=13,
+    shadow_font_size=15,
     compact=compact,
   )
 
@@ -772,7 +891,7 @@ def _rl_color(rgba: tuple[int, int, int, int], alpha_override: int | None = None
 
 
 class AnticipateIndicatorMici(Widget):
-  """Ultra-glanceable 1.9-inch OLED onroad widget for Maverick Anticipatory Pilot."""
+  """Ultra-glanceable 1.9-inch OLED onroad widget with 1-tap kill/pause for Maverick Anticipate."""
 
   def __init__(self, params: Any = None, param_refresh_frames: int = PARAM_REFRESH_FRAMES):
     super().__init__()
@@ -786,6 +905,9 @@ class AnticipateIndicatorMici(Widget):
     self._visual = AnticipateVisualState()
     self._audio_mapper = AnticipateAudioCueMapper()
     self._last_audio_cue: AudioCue = AudioCue.NONE
+    self._hit_rect: tuple[float, float, float, float] | None = None
+    self._tap_feedback_text: str = ""
+    self._tap_feedback_until: float = 0.0
     self._font_bold = gui_app.font(FontWeight.BOLD) if gui_app is not None and FontWeight is not None else None
     self._font_semi_bold = gui_app.font(FontWeight.SEMI_BOLD) if gui_app is not None and FontWeight is not None else None
     self._read_params()
@@ -798,12 +920,55 @@ class AnticipateIndicatorMici(Widget):
   def last_audio_cue(self) -> AudioCue:
     return self._last_audio_cue
 
+  @property
+  def hit_rect(self) -> tuple[float, float, float, float] | None:
+    return self._hit_rect
+
+  def clear_hit_rect(self) -> None:
+    self._hit_rect = None
+
+  def check_tap(self, mouse_pos: Any) -> bool:
+    """Return True if `mouse_pos` lands inside the active indicator tap target."""
+    if self._hit_rect is None or mouse_pos is None:
+      return False
+    hx, hy, hw, hh = self._hit_rect
+    if hw <= 0.0 or hh <= 0.0:
+      return False
+    px = float(getattr(mouse_pos, "x", mouse_pos[0] if isinstance(mouse_pos, (tuple, list)) else -1.0))
+    py = float(getattr(mouse_pos, "y", mouse_pos[1] if isinstance(mouse_pos, (tuple, list)) else -1.0))
+    return hx <= px <= (hx + hw) and hy <= py <= (hy + hh)
+
+  def handle_tap(self, *, now_s: float | None = None) -> str:
+    """1-tap safety escape hatch: Active -> force Shadow; Shadow -> pause/disable Anticipate."""
+    if not self._anticipate_enabled or self._bp_params is None:
+      return ""
+    ts = time.monotonic() if now_s is None else float(now_s)
+    if not self._shadow_mode_param:
+      self._shadow_mode_param = True
+      try:
+        self._bp_params.put_bool("AnticipateShadowMode", True, block=False)
+      except TypeError:
+        self._bp_params.put_bool("AnticipateShadowMode", True)
+      self._tap_feedback_text = "-> SHADOW"
+      self._tap_feedback_until = ts + TAP_FEEDBACK_DURATION_S
+      return "forced_shadow"
+
+    self._anticipate_enabled = False
+    try:
+      self._bp_params.put_bool("AnticipateEnabled", False, block=False)
+    except TypeError:
+      self._bp_params.put_bool("AnticipateEnabled", False)
+    self._tap_feedback_text = "ANT PAUSED"
+    self._tap_feedback_until = ts + TAP_FEEDBACK_DURATION_S
+    return "paused"
+
   def set_decision(self, decision: AnticipateDecision | Any | None, *, metric: bool = True) -> AnticipateVisualState:
     """Inject a decision directly (useful for unit tests, replay, or frame rendering tests)."""
     if decision is None:
       self._override_snapshot = None
       self._snapshot = AnticipateSnapshot()
       self._visual = AnticipateVisualState(visible=False)
+      self._hit_rect = None
       return self._visual
     snap = _extract_snapshot(decision)
     self._override_snapshot = snap
@@ -836,40 +1001,64 @@ class AnticipateIndicatorMici(Widget):
       self._anticipate_enabled = False
       self._shadow_mode_param = True
 
-  def _read_cereal_snapshot(self) -> AnticipateSnapshot:
+  def _read_cereal_snapshot(self, now_s: float) -> tuple[AnticipateSnapshot, bool]:
+    """Return `(snapshot, daemon_alive)` from `ui_state.sm`."""
     if ui_state is None or getattr(ui_state, "sm", None) is None:
-      return AnticipateSnapshot()
+      return AnticipateSnapshot(), False
     sm = ui_state.sm
+    started_time = float(getattr(ui_state, "started_time", 0.0) or 0.0)
+    in_startup_grace = started_time > 0.0 and (now_s - started_time) < DAEMON_STARTUP_GRACE_S
     try:
       if "anticipateState" not in sm.recv_frame:
-        return AnticipateSnapshot()
+        return AnticipateSnapshot(), in_startup_grace
       if sm.recv_frame["anticipateState"] < ui_state.started_frame:
-        return AnticipateSnapshot()
+        return AnticipateSnapshot(), in_startup_grace
       if "anticipateState" in sm.alive and not sm.alive["anticipateState"]:
-        return AnticipateSnapshot()
-      return _extract_snapshot(sm["anticipateState"])
+        return AnticipateSnapshot(), False
+      recv_time = getattr(sm, "recv_time", None)
+      if isinstance(recv_time, dict) and "anticipateState" in recv_time:
+        rt = float(recv_time["anticipateState"])
+        if rt > 0.0 and (now_s - rt) > DAEMON_STALE_TIMEOUT_S:
+          return AnticipateSnapshot(), False
+      return _extract_snapshot(sm["anticipateState"]), True
     except (KeyError, AttributeError, TypeError):
-      return AnticipateSnapshot()
+      return AnticipateSnapshot(), False
 
   def _update_state(self) -> None:
+    now_s = time.monotonic()
     self._param_counter += 1
     if self._param_counter >= self._param_refresh_frames:
       self._param_counter = 0
       self._read_params()
 
+    if self._tap_feedback_text and now_s < self._tap_feedback_until:
+      toast = MicroBadge("tap_feedback", self._tap_feedback_text, COLOR_TOAST_BG, COLOR_WHITE)
+      self._visual = AnticipateVisualState(
+        visible=True,
+        show_card=False,
+        mode_tag="TAP_FEEDBACK",
+        accent_rgba=COLOR_TOAST_BG,
+        primary_text=self._tap_feedback_text,
+        micro_badges=(toast,),
+      )
+      return
+    self._tap_feedback_text = ""
+
     if self._override_snapshot is not None:
       snap = self._override_snapshot
       enabled_override = None
       shadow_override = None
+      daemon_alive = True
     else:
       if not self._anticipate_enabled:
         self._snapshot = AnticipateSnapshot()
         self._visual = AnticipateVisualState(visible=False)
+        self._hit_rect = None
         self._last_audio_cue = self._audio_mapper.update(
           AnticipateStateCode.CLEAR, enabled=False,
         )
         return
-      snap = self._read_cereal_snapshot()
+      snap, daemon_alive = self._read_cereal_snapshot(now_s)
       enabled_override = self._anticipate_enabled
       shadow_override = self._shadow_mode_param
 
@@ -880,6 +1069,7 @@ class AnticipateIndicatorMici(Widget):
       enabled_override=enabled_override,
       shadow_override=shadow_override,
       metric=metric,
+      daemon_alive=daemon_alive,
     )
     effective_enabled = snap.enabled if enabled_override is None else (enabled_override and snap.enabled)
     effective_shadow = snap.shadow_mode if shadow_override is None else (shadow_override or snap.shadow_mode)
@@ -908,7 +1098,8 @@ class AnticipateIndicatorMici(Widget):
       rl.draw_poly(rl.Vector2(cx, cy), 4, r, 45.0, accent)
       dark = _rl_color(COLOR_DARK, accent_alpha)
       rl.draw_poly_lines_ex(rl.Vector2(cx, cy), 4, r - 1.5, 45.0, 2.0, dark)
-      rl.draw_poly(rl.Vector2(cx, cy), 8, r * 0.42, 22.5, _rl_color(COLOR_RED, accent_alpha))
+      inner_col = COLOR_SHADOW_BG if visual.show_shadow_badge else COLOR_RED
+      rl.draw_poly(rl.Vector2(cx, cy), 8, r * 0.42, 22.5, _rl_color(inner_col, accent_alpha))
     elif visual.icon_shape == "speed_limit":
       # Compact US MUTCD white/black speed limit plate
       plate = rl.Rectangle(cx - r * 0.85, cy - r * 0.95, r * 1.7, r * 1.9)
@@ -928,18 +1119,21 @@ class AnticipateIndicatorMici(Widget):
       badge_rect = rl.Rectangle(cx - r, cy - r * 0.85, r * 2.0, r * 1.7)
       rl.draw_rectangle_rounded(badge_rect, 0.35, 6, accent)
       dark = _rl_color(COLOR_DARK, accent_alpha)
-      # Bold exclamation glyph inside amber flash badge
       rl.draw_line_ex(rl.Vector2(cx, cy - r * 0.48), rl.Vector2(cx, cy + r * 0.12), 4.0, dark)
       rl.draw_circle(int(cx), int(cy + r * 0.42), 2.5, dark)
     elif visual.icon_shape == "curve":
       rl.draw_circle(int(cx), int(cy), r, accent)
-      # Compact S-curve road arc glyph
       rl.draw_line_ex(rl.Vector2(cx - r * 0.35, cy + r * 0.45), rl.Vector2(cx - r * 0.10, cy - r * 0.10), 3.0, white)
       rl.draw_line_ex(rl.Vector2(cx - r * 0.10, cy - r * 0.10), rl.Vector2(cx + r * 0.38, cy - r * 0.40), 3.0, white)
 
-  def _draw_micro_badges(self, layout: IndicatorLayout, visual: AnticipateVisualState, now_s: float) -> None:
+  def _draw_micro_badges(
+    self,
+    layout: IndicatorLayout,
+    visual: AnticipateVisualState,
+    now_s: float,
+  ) -> tuple[MicroBadgeRect, ...]:
     if not visual.micro_badges:
-      return
+      return ()
     badge_rects = compute_micro_badge_rects(layout, visual.micro_badges, show_card=visual.show_card)
     font = self._font_semi_bold or self._font_bold
     for brect in badge_rects:
@@ -952,11 +1146,45 @@ class AnticipateIndicatorMici(Widget):
         tx = brect.x + (brect.w - dims.x) * 0.5
         ty = brect.y + (brect.h - dims.y) * 0.5
         rl.draw_text_ex(font, badge.text, rl.Vector2(tx, ty), brect.font_size, 0, _rl_color(badge.text_rgba))
+    return badge_rects
+
+  def _update_hit_rect(
+    self,
+    layout: IndicatorLayout,
+    visual: AnticipateVisualState,
+    badge_rects: tuple[MicroBadgeRect, ...],
+  ) -> None:
+    if not visual.visible:
+      self._hit_rect = None
+      return
+    xs: list[float] = []
+    ys: list[float] = []
+    x2s: list[float] = []
+    y2s: list[float] = []
+    if visual.show_card:
+      xs.append(layout.card_x)
+      ys.append(layout.card_y)
+      x2s.append(layout.card_x + layout.card_w)
+      y2s.append(layout.card_y + layout.card_h)
+    for br in badge_rects:
+      xs.append(br.x)
+      ys.append(br.y)
+      x2s.append(br.x + br.w)
+      y2s.append(br.y + br.h)
+    if not xs:
+      self._hit_rect = None
+      return
+    min_x, min_y = min(xs), min(ys)
+    max_x, max_y = max(x2s), max(y2s)
+    w = max(MIN_TAP_TARGET_W, max_x - min_x + 12.0)
+    h = max(MIN_TAP_TARGET_H, max_y - min_y + 12.0)
+    self._hit_rect = (max_x + 6.0 - w, max(0.0, min_y - 6.0), w, h)
 
   def _render(self, rect: rl.Rectangle) -> None:
     """Render the glanceable indicator card & micro-badges (ZERO param/file/USB reads)."""
     visual = self._visual
     if not visual.visible or rl is None:
+      self._hit_rect = None
       return
 
     layout = compute_indicator_layout(
@@ -970,10 +1198,11 @@ class AnticipateIndicatorMici(Widget):
 
     if visual.show_card:
       accent_alpha = _pulse_alpha(visual.accent_rgba[3], visual.pulse_hz, now_s)
+      border_col = visual.border_rgba if visual.border_rgba is not None else visual.accent_rgba
 
       card_rect = rl.Rectangle(layout.card_x, layout.card_y, layout.card_w, layout.card_h)
-      rl.draw_rectangle_rounded(card_rect, 0.28, 8, _rl_color(COLOR_CARD_BG))
-      rl.draw_rectangle_rounded_lines_ex(card_rect, 0.28, 8, 2.0, _rl_color(visual.accent_rgba, min(200, accent_alpha)))
+      rl.draw_rectangle_rounded(card_rect, 0.28, 8, _rl_color(visual.card_bg_rgba))
+      rl.draw_rectangle_rounded_lines_ex(card_rect, 0.28, 8, 2.5, _rl_color(border_col, min(235, accent_alpha)))
 
       self._draw_icon(layout, visual, accent_alpha)
 
@@ -992,8 +1221,9 @@ class AnticipateIndicatorMici(Widget):
         fill_rect = rl.Rectangle(layout.bar_x, layout.bar_y, fill_w, layout.bar_h)
         rl.draw_rectangle_rounded(fill_rect, 0.5, 4, _rl_color(visual.accent_rgba, accent_alpha))
 
-      # Subtle tiny `SHD` pill in top-right corner when Shadow Mode is active
+      # Prominent `SHADOW` (or compact `SHD`) pill in top-right corner when Shadow Mode is active
       if visual.show_shadow_badge:
+        pill_label = "SHD" if layout.compact else visual.shadow_label
         pill_rect = rl.Rectangle(
           layout.shadow_pill_x,
           layout.shadow_pill_y,
@@ -1002,16 +1232,17 @@ class AnticipateIndicatorMici(Widget):
         )
         rl.draw_rectangle_rounded(pill_rect, 0.45, 4, _rl_color(COLOR_SHADOW_BG))
         if self._font_semi_bold is not None:
-          shd_dims = measure_text_cached(self._font_semi_bold, "SHD", layout.shadow_font_size)
+          shd_dims = measure_text_cached(self._font_semi_bold, pill_label, layout.shadow_font_size)
           sx = layout.shadow_pill_x + (layout.shadow_pill_w - shd_dims.x) * 0.5
           sy = layout.shadow_pill_y + (layout.shadow_pill_h - shd_dims.y) * 0.5
           rl.draw_text_ex(
             self._font_semi_bold,
-            "SHD",
+            pill_label,
             rl.Vector2(sx, sy),
             layout.shadow_font_size,
             0,
             _rl_color(COLOR_SHADOW_TEXT),
           )
 
-    self._draw_micro_badges(layout, visual, now_s)
+    badge_rects = self._draw_micro_badges(layout, visual, now_s)
+    self._update_hit_rect(layout, visual, badge_rects)

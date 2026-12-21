@@ -4,8 +4,10 @@ Pure stdlib Python (zero opendbc/numpy/cereal dependencies) so it runs identical
 on comma four (aarch64) and Windows/Linux development hosts.
 
 Fuses four passive/read-only signal sources:
-1. Traction & Slip (highest priority):
-   - `carState.espActive` (Ford ESC intervention)
+1. Traction & Slip (highest priority where vehicle CAN populates signals; note
+   `opendbc/car/ford/carstate.py` does not currently populate `espActive` or
+   `wheelSpeeds` on Ford Maverick, so Maverick relies on sources 2-4):
+   - `carState.espActive` (ESC intervention)
    - Sustained FWD front-vs-rear wheel-slip delta (`wheel_slip_mps > 1.2` for
      `>= 0.3 s` while `v_ego_mps > 5.0`).
 2. Passive Read-Only Bus-0 Ford CAN decode (`decode_ford_weather_can_frames`),
@@ -13,8 +15,9 @@ Fuses four passive/read-only signal sources:
    Ford Maverick Hybrid `rlog.zst` captures:
    - `0x083` (`131`): `WiprFront_D_Stat` (`3|4@0+`, byte 0 bits `[3:0]`):
      `0=OFF`, `1=AUTO_OFF`, `2=OFF_MOVING`, `3=MAN_INT_OFF`, `12=AUTO_ADJUST` -> OFF;
-     `4=MAN_INT_ON`, `5=MAN_LOW`, `6=MAN_HIGH`, `7=MIST_FLICK`, `8=WASH`,
-     `9=AUTO_LOW`, `10=AUTO_HIGH`, `11=COURTESYWIPE` -> ACTIVE;
+     `7=MIST_FLICK`, `8=WASH`, `11=COURTESYWIPE` -> TRANSIENT (ignored so a dry
+     windshield-washer spray at `<= 2 C` never false-latches `SNOW_SHADOW`);
+     `4=MAN_INT_ON`, `5=MAN_LOW`, `6=MAN_HIGH`, `9=AUTO_LOW`, `10=AUTO_HIGH` -> ACTIVE;
      `13=RESERVED`, `14=STALLED`, `15=NO_DATA_EXISTS` -> invalid/ignored.
    - `0x178` (`376`, `EngineClimateData`): `AirAmbTe_D_Qf` (`35|2@0+`, quality
      factor `>= 2`), `AirAmb_Te_ActlFilt` (`49|10@0+`) with fallback to
@@ -22,9 +25,11 @@ Fuses four passive/read-only signal sources:
    - `0x3B3` (`BodyInfo_3_FD1`) is explicitly NOT decoded for wipers (byte 2
      contains dashboard backlight LED dimming, not wiper state).
    - Silently ignored when absent, malformed, fault-coded, or outside physical bounds.
-3. Narrow-cam visibility heuristics (`cam_snow_glare`, `cam_wet_glare`):
-   - `cam_snow_glare` reinforces freezing-temp SNOW_SHADOW (never solo-triggers a drop).
-   - `cam_wet_glare` triggers Tier-1 WET decel softening.
+3. Narrow-cam visibility heuristics (`cam_snow_glare`, `cam_wet_glare`, both
+   temporally debounced for `>= 3.0 s` so bright winter concrete or dusk
+   headlights never cause single-frame false trips):
+   - Sustained `cam_snow_glare` reinforces freezing-temp SNOW_SHADOW (never solo-triggers).
+   - Sustained `cam_wet_glare` triggers Tier-1 WET decel softening with exit hysteresis.
 4. Manual `mici` override (`AnticipateWeatherMode`):
    - `AUTO (0)`, `DRY (1)` (forces DRY & clears ignition latch),
      `WET (2)`, `SNOW_SHADOW (3)` (forces SNOW_SHADOW & latches).
@@ -57,7 +62,8 @@ FORD_BODY_INFO_3_FD1_ADDR = 0x3B3  # 947: BodyInfo_3_FD1 (lamps/doors/dimming ON
 _WIPER_STAT_BYTE_INDEX = 0
 _WIPER_STAT_MASK = 0x0F
 FORD_WIPER_OFF_STATES: frozenset[int] = frozenset({0, 1, 2, 3, 12})
-FORD_WIPER_ACTIVE_STATES: frozenset[int] = frozenset({4, 5, 6, 7, 8, 9, 10, 11})
+FORD_WIPER_TRANSIENT_STATES: frozenset[int] = frozenset({7, 8, 11})
+FORD_WIPER_ACTIVE_STATES: frozenset[int] = frozenset({4, 5, 6, 9, 10})
 FORD_WIPER_INVALID_STATES: frozenset[int] = frozenset({13, 14, 15})
 
 # EngineClimateData (0x178 / 376):
@@ -78,6 +84,8 @@ DEFAULT_WHEEL_SLIP_THRESHOLD_MPS = 1.2
 DEFAULT_WHEEL_SLIP_MIN_DURATION_S = 0.3
 DEFAULT_WHEEL_SLIP_MIN_SPEED_MPS = 5.0
 DEFAULT_FREEZING_TEMP_C = 2.0
+DEFAULT_GLARE_MIN_DURATION_S = 3.0
+DEFAULT_WET_GLARE_CLEAR_DURATION_S = 3.0
 
 WET_COMFORT_DECEL_SCALE = 0.60  # -2.0 -> -1.2 m/s^2
 WET_PRE_COAST_SCALE = 1.25  # 180 -> 225 m
@@ -124,7 +132,9 @@ class WeatherAssessment:
       return cfg
     eff_comfort = max(0.8, cfg.comfort_decel_max_mps2 * self.comfort_decel_scale)
     eff_regen_max = min(cfg.regen_sweet_max_mps2, eff_comfort)
-    eff_emergency = max(eff_comfort, cfg.emergency_decel_max_mps2 * self.comfort_decel_scale)
+    # Wet WA asphalt (mu~0.45 -> ~4.4 m/s^2 tire limit) supports up to 2.5 m/s^2 emergency
+    # braking headroom so downhill wet stops never overshoot while comfort remains -1.2 m/s^2.
+    eff_emergency = max(eff_comfort, min(cfg.emergency_decel_max_mps2, 2.50))
     eff_pre_coast = cfg.map_pre_coast_start_m * self.pre_coast_scale
     eff_yellow = (
       min(cfg.yellow_commit_decel_mps2, self.yellow_commit_decel_mps2)
@@ -234,7 +244,7 @@ def _decode_wiper_stat(dat: bytes) -> tuple[int, bool] | None:
   stat = dat[_WIPER_STAT_BYTE_INDEX] & _WIPER_STAT_MASK
   if stat in FORD_WIPER_ACTIVE_STATES:
     return stat, True
-  if stat in FORD_WIPER_OFF_STATES:
+  if stat in FORD_WIPER_OFF_STATES or stat in FORD_WIPER_TRANSIENT_STATES:
     return stat, False
   return None
 
@@ -330,15 +340,23 @@ class WeatherGuard:
     wheel_slip_min_duration_s: float = DEFAULT_WHEEL_SLIP_MIN_DURATION_S,
     wheel_slip_min_speed_mps: float = DEFAULT_WHEEL_SLIP_MIN_SPEED_MPS,
     freezing_temp_c: float = DEFAULT_FREEZING_TEMP_C,
+    glare_min_duration_s: float = DEFAULT_GLARE_MIN_DURATION_S,
+    wet_glare_clear_duration_s: float = DEFAULT_WET_GLARE_CLEAR_DURATION_S,
   ) -> None:
     self.wheel_slip_threshold_mps = float(wheel_slip_threshold_mps)
     self.wheel_slip_min_duration_s = float(wheel_slip_min_duration_s)
     self.wheel_slip_min_speed_mps = float(wheel_slip_min_speed_mps)
     self.freezing_temp_c = float(freezing_temp_c)
+    self.glare_min_duration_s = max(0.0, float(glare_min_duration_s))
+    self.wet_glare_clear_duration_s = max(0.0, float(wet_glare_clear_duration_s))
 
     self._shadow_latched: bool = False
     self._latch_reason: str = ""
     self._wheel_slip_duration_s: float = 0.0
+    self._snow_glare_duration_s: float = 0.0
+    self._wet_glare_duration_s: float = 0.0
+    self._wet_glare_clear_s: float = 0.0
+    self._wet_glare_active: bool = False
     self._last_assessment: WeatherAssessment = WeatherAssessment()
 
   @property
@@ -350,10 +368,14 @@ class WeatherGuard:
     return self._last_assessment
 
   def reset_latch(self) -> None:
-    """Clear the ignition-cycle SNOW_SHADOW latch and slip timer."""
+    """Clear the ignition-cycle SNOW_SHADOW latch, slip timer, and glare debounce timers."""
     self._shadow_latched = False
     self._latch_reason = ""
     self._wheel_slip_duration_s = 0.0
+    self._snow_glare_duration_s = 0.0
+    self._wet_glare_duration_s = 0.0
+    self._wet_glare_clear_s = 0.0
+    self._wet_glare_active = False
     self._last_assessment = WeatherAssessment()
 
   def reset(self) -> None:
@@ -390,6 +412,10 @@ class WeatherGuard:
       self._shadow_latched = False
       self._latch_reason = ""
       self._wheel_slip_duration_s = 0.0
+      self._snow_glare_duration_s = 0.0
+      self._wet_glare_duration_s = 0.0
+      self._wet_glare_clear_s = 0.0
+      self._wet_glare_active = False
       self._last_assessment = WeatherAssessment(
         tier=WeatherTier.DRY,
         shadow_latched=False,
@@ -411,11 +437,31 @@ class WeatherGuard:
     else:
       self._wheel_slip_duration_s = 0.0
 
+    # Temporal debounce (>= 3.0 s) on camera snow/wet glare to reject bright concrete & dusk headlights
+    if bool(ego.cam_snow_glare):
+      self._snow_glare_duration_s += step_dt
+    else:
+      self._snow_glare_duration_s = 0.0
+    sustained_snow_glare = (self._snow_glare_duration_s + 1e-9) >= self.glare_min_duration_s
+
+    if bool(ego.cam_wet_glare):
+      self._wet_glare_duration_s += step_dt
+      self._wet_glare_clear_s = 0.0
+      if (self._wet_glare_duration_s + 1e-9) >= self.glare_min_duration_s:
+        self._wet_glare_active = True
+    else:
+      self._wet_glare_duration_s = 0.0
+      if self._wet_glare_active:
+        self._wet_glare_clear_s += step_dt
+        if (self._wet_glare_clear_s + 1e-9) >= self.wet_glare_clear_duration_s:
+          self._wet_glare_active = False
+          self._wet_glare_clear_s = 0.0
+
     sustained_slip = (self._wheel_slip_duration_s + 1e-9) >= self.wheel_slip_min_duration_s
     freezing_precip = (
       ambient_temp_c is not None
       and float(ambient_temp_c) <= self.freezing_temp_c
-      and (wipers_on or bool(ego.cam_snow_glare))
+      and (wipers_on or sustained_snow_glare)
     )
 
     # Tier 2: SNOW_SHADOW latch triggers
@@ -454,7 +500,7 @@ class WeatherGuard:
       wet_reason = "manual_wet"
     elif wipers_on:
       wet_reason = "wipers_active"
-    elif bool(ego.cam_wet_glare):
+    elif self._wet_glare_active:
       wet_reason = "cam_wet_glare"
 
     if wet_reason:

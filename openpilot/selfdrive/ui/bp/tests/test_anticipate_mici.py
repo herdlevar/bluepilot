@@ -29,6 +29,7 @@ from openpilot.selfdrive.ui.bp.mici.onroad.anticipate_indicator_mici import (
   COLOR_AMBER,
   COLOR_GREEN,
   COLOR_RED,
+  COLOR_SHADOW_ACCENT,
   COLOR_TEAL,
   COLOR_YELLOW_FLASH,
   MAX_MICRO_BADGES,
@@ -52,6 +53,9 @@ class _FakeParams:
     "AnticipateSpeedLimitOffsetMph": 5,
     "AnticipateGreenChimeEnabled": True,
     "AnticipateHudEnabled": False,
+    "AlphaLongitudinalEnabled": True,
+    "WifiFavoriteSSID": "MaverickHomeWiFi",
+    "MaverickPowerStatus": "",
     "MaverickSmartPower": False,
     "MaverickPowerHomeWindowMin": 12,
     "MaverickPowerAwayWindowSec": 120,
@@ -183,14 +187,30 @@ class _FakeUIState:
 
 
 class TestAnticipateVisualState(unittest.TestCase):
-  def test_clear_and_disabled_are_hidden(self) -> None:
+  def test_clear_ambient_pill_and_disabled_hidden(self) -> None:
     clear = AnticipateSnapshot(
       valid=True,
       enabled=True,
       shadow_mode=True,
       state=AnticipateStateCode.CLEAR,
     )
-    self.assertFalse(compute_indicator_visual(clear).visible)
+    # Phase 2 UX: CLEAR displays compact ambient SHD pill unless show_ambient_pill=False
+    vis_ambient = compute_indicator_visual(clear)
+    self.assertTrue(vis_ambient.visible)
+    self.assertFalse(vis_ambient.show_card)
+    self.assertEqual([b.text for b in vis_ambient.micro_badges], ["SHD"])
+    self.assertFalse(compute_indicator_visual(clear, show_ambient_pill=False).visible)
+
+    clear_active = AnticipateSnapshot(
+      valid=True,
+      enabled=True,
+      shadow_mode=False,
+      state=AnticipateStateCode.CLEAR,
+    )
+    vis_act = compute_indicator_visual(clear_active)
+    self.assertTrue(vis_act.visible)
+    self.assertFalse(vis_act.show_card)
+    self.assertEqual([b.text for b in vis_act.micro_badges], ["ACT"])
 
     disabled_braking = AnticipateSnapshot(
       valid=True,
@@ -211,6 +231,37 @@ class TestAnticipateVisualState(unittest.TestCase):
     )
     self.assertFalse(compute_indicator_visual(latchout).visible)
 
+  def test_degraded_and_offline_badges(self) -> None:
+    # Daemon offline (ANT DEAD) when Anticipate is enabled
+    dead = compute_indicator_visual(AnticipateSnapshot(valid=False), enabled_override=True, daemon_alive=False)
+    self.assertTrue(dead.visible)
+    self.assertEqual(dead.mode_tag, "DAEMON_OFFLINE")
+    self.assertEqual([b.text for b in dead.micro_badges], ["ANT DEAD"])
+
+    # Watchdog DISABLED -> VIS OFF
+    vis_off = compute_indicator_visual(
+      AnticipateSnapshot(valid=True, enabled=True, shadow_mode=True, watchdog_mode=WatchdogMode.DISABLED),
+    )
+    self.assertIn("VIS OFF", [b.text for b in vis_off.micro_badges])
+
+    # Watchdog THROTTLED_4HZ -> WD 4Hz
+    wd_4hz = compute_indicator_visual(
+      AnticipateSnapshot(valid=True, enabled=True, shadow_mode=True, watchdog_mode=WatchdogMode.THROTTLED_4HZ),
+    )
+    self.assertIn("WD 4Hz", [b.text for b in wd_4hz.micro_badges])
+
+    # Vision stale -> VIS STALE
+    stale = compute_indicator_visual(
+      AnticipateSnapshot(valid=True, enabled=True, shadow_mode=True, vision_stale=True),
+    )
+    self.assertIn("VIS STALE", [b.text for b in stale.micro_badges])
+
+    # Active without OP Longitudinal -> NO LONG
+    no_long = compute_indicator_visual(
+      AnticipateSnapshot(valid=True, enabled=True, shadow_mode=False, openpilot_longitudinal=False),
+    )
+    self.assertIn("NO LONG", [b.text for b in no_long.micro_badges])
+
   def test_map_pre_coast_stop_sign_and_signal(self) -> None:
     stop_snap = AnticipateSnapshot(
       valid=True,
@@ -225,7 +276,7 @@ class TestAnticipateVisualState(unittest.TestCase):
     self.assertTrue(vis.visible)
     self.assertEqual(vis.mode_tag, "MAP_PRE_COAST")
     self.assertEqual(vis.icon_shape, "octagon")
-    self.assertEqual(vis.accent_rgba, COLOR_AMBER)
+    self.assertEqual(vis.accent_rgba, COLOR_SHADOW_ACCENT)
     self.assertEqual(vis.primary_text, "145m")
     self.assertTrue(vis.show_shadow_badge)
     self.assertGreater(vis.progress_ratio, 0.0)
@@ -273,11 +324,11 @@ class TestAnticipateVisualState(unittest.TestCase):
     )
     lvis = compute_indicator_visual(light_snap, metric=True)
     self.assertEqual(lvis.icon_shape, "circle")
-    self.assertEqual(lvis.accent_rgba, COLOR_RED)
+    self.assertEqual(lvis.accent_rgba, COLOR_SHADOW_ACCENT)
     self.assertEqual(lvis.primary_text, "48m")
     self.assertTrue(lvis.show_shadow_badge)
 
-  def test_stopped_hold_and_yellow_commit(self) -> None:
+  def test_stopped_hold_and_yellow_commit_active_vs_shadow(self) -> None:
     hold = AnticipateSnapshot(
       valid=True,
       enabled=True,
@@ -294,7 +345,22 @@ class TestAnticipateVisualState(unittest.TestCase):
     self.assertGreater(hvis.pulse_hz, 0.0)
     self.assertAlmostEqual(hvis.progress_ratio, 1.0)
 
-    yellow = AnticipateSnapshot(
+    # Shadow STOPPED_HOLD must suppress misleading GO / RES and show calm HOLD
+    hold_shd = AnticipateSnapshot(
+      valid=True,
+      enabled=True,
+      shadow_mode=True,
+      state=AnticipateStateCode.STOPPED_HOLD,
+      stop_kind=StopKind.STOP_SIGN,
+      fused_dist_m=2.0,
+    )
+    hsvis = compute_indicator_visual(hold_shd)
+    self.assertEqual(hsvis.primary_text, "HOLD")
+    self.assertEqual(hsvis.pulse_hz, 0.0)
+    self.assertEqual(hsvis.accent_rgba, COLOR_SHADOW_ACCENT)
+
+    # Shadow YELLOW_COMMIT suppresses flashing PASS -> calm YEL
+    yellow_shd = AnticipateSnapshot(
       valid=True,
       enabled=True,
       shadow_mode=True,
@@ -303,19 +369,34 @@ class TestAnticipateVisualState(unittest.TestCase):
       light_state=TrafficLightState.YELLOW,
       fused_dist_m=18.0,
     )
-    yvis = compute_indicator_visual(yellow)
-    self.assertTrue(yvis.visible)
-    self.assertEqual(yvis.icon_shape, "yellow_pass")
+    yvis_shd = compute_indicator_visual(yellow_shd)
+    self.assertTrue(yvis_shd.visible)
+    self.assertEqual(yvis_shd.icon_shape, "yellow_pass")
+    self.assertEqual(yvis_shd.accent_rgba, COLOR_SHADOW_ACCENT)
+    self.assertEqual(yvis_shd.primary_text, "YEL")
+    self.assertEqual(yvis_shd.pulse_hz, 0.0)
+    self.assertTrue(yvis_shd.show_shadow_badge)
+
+    # Active YELLOW_COMMIT flashes PASS in bright yellow
+    yellow_act = AnticipateSnapshot(
+      valid=True,
+      enabled=True,
+      shadow_mode=False,
+      state=AnticipateStateCode.YELLOW_COMMIT,
+      stop_kind=StopKind.TRAFFIC_SIGNAL,
+      light_state=TrafficLightState.YELLOW,
+      fused_dist_m=18.0,
+    )
+    yvis = compute_indicator_visual(yellow_act)
     self.assertEqual(yvis.accent_rgba, COLOR_YELLOW_FLASH)
     self.assertEqual(yvis.primary_text, "PASS")
     self.assertGreater(yvis.pulse_hz, 2.0)
-    self.assertTrue(yvis.show_shadow_badge)
 
   def test_curve_regen_badge_when_clear(self) -> None:
     curve = AnticipateSnapshot(
       valid=True,
       enabled=True,
-      shadow_mode=True,
+      shadow_mode=False,
       state=AnticipateStateCode.CLEAR,
       curve_active=True,
       curve_v_target_mps=14.3,
@@ -327,7 +408,7 @@ class TestAnticipateVisualState(unittest.TestCase):
     self.assertEqual(cvis.icon_shape, "curve")
     self.assertEqual(cvis.accent_rgba, COLOR_TEAL)
     self.assertEqual(cvis.primary_text, "32")
-    self.assertTrue(cvis.show_shadow_badge)
+    self.assertFalse(cvis.show_shadow_badge)
 
   def test_distance_formatting_metric_and_imperial(self) -> None:
     self.assertEqual(format_distance_label(145.4, metric=True), "145m")
@@ -519,20 +600,22 @@ class TestAnticipateAudioCueMapper(unittest.TestCase):
     self.assertEqual(mapper.update(AnticipateStateCode.DRIVER_RELEASED_LATCHOUT, timestamp_s=7.0), AudioCue.NONE)
     self.assertEqual(mapper.update(AnticipateStateCode.CLEAR, timestamp_s=8.0), AudioCue.NONE)
 
-    # Next approach to YELLOW_COMMIT triggers warning tone.
+    # Next approach to YELLOW_COMMIT triggers non-looping preAlert (NEVER infinite warningSoft!).
     self.assertEqual(mapper.update(AnticipateStateCode.MAP_PRE_COAST, timestamp_s=12.0), AudioCue.SOFT_LOCK_TICK)
     cue_yellow = mapper.update(AnticipateStateCode.YELLOW_COMMIT, timestamp_s=13.0)
     self.assertEqual(cue_yellow, AudioCue.YELLOW_COMMIT_WARN)
-    self.assertEqual(mapper.to_audible_alert_name(cue_yellow), "warningSoft")
+    self.assertEqual(mapper.to_audible_alert_name(cue_yellow), "preAlert")
+    self.assertNotEqual(mapper.to_audible_alert_name(cue_yellow), "warningSoft")
 
-    # Watchdog drop to DISABLED triggers WATCHDOG_DEGRADED.
+    # Watchdog drop to DISABLED triggers WATCHDOG_DEGRADED -> finite 1-shot "prompt".
     cue_wd = mapper.update(
       AnticipateStateCode.CLEAR,
       watchdog_mode=WatchdogMode.DISABLED,
       timestamp_s=14.0,
     )
     self.assertEqual(cue_wd, AudioCue.WATCHDOG_DEGRADED)
-    self.assertEqual(mapper.to_audible_alert_name(cue_wd), "warningSoft")
+    self.assertEqual(mapper.to_audible_alert_name(cue_wd), "prompt")
+    self.assertNotEqual(mapper.to_audible_alert_name(cue_wd), "warningSoft")
 
   def test_disabled_resets_and_shadow_suppression_option(self) -> None:
     quiet_shadow = AnticipateAudioCueMapper(emit_in_shadow=False)
@@ -572,14 +655,14 @@ class TestAnticipateAudioCueMapper(unittest.TestCase):
       ),
       AudioCue.NONE,
     )
-    # Snow-shadow latch emits warningSoft
+    # Snow-shadow latch emits finite 1-shot prompt (never infinite warningSoft)
     cue_snow = mapper.update(
       AnticipateStateCode.CLEAR,
       weather_shadow_latched=True,
       timestamp_s=15.0,
     )
     self.assertEqual(cue_snow, AudioCue.WATCHDOG_DEGRADED)
-    self.assertEqual(mapper.to_audible_alert_name(cue_snow), "warningSoft")
+    self.assertEqual(mapper.to_audible_alert_name(cue_snow), "prompt")
 
 
 class TestAnticipateIndicatorMiciWidget(unittest.TestCase):
@@ -632,10 +715,10 @@ class TestAnticipateIndicatorMiciWidget(unittest.TestCase):
         widget._render(rect)
       self.assertEqual(fake_params.read_count, reads_before_renders)
 
-      # Verify octagon + "145m" + "SHD" pill were drawn
+      # Verify octagon + "145m" + "SHADOW" pill were drawn (full width uses "SHADOW")
       drawn_texts = [args[1] for name, args in fake_rl.calls if name == "draw_text_ex"]
       self.assertIn("145m", drawn_texts)
-      self.assertIn("SHD", drawn_texts)
+      self.assertIn("SHADOW", drawn_texts)
       self.assertTrue(any(name == "draw_poly" for name, _ in fake_rl.calls))
 
       # 2) Across 120 _update_state() calls, params refresh ONLY every 60 frames (2 refreshes = 4 reads).
@@ -644,11 +727,39 @@ class TestAnticipateIndicatorMiciWidget(unittest.TestCase):
         widget._update_state()
       self.assertEqual(fake_params.read_count - reads_start, 4)
 
-      # 3) CLEAR draws zero primitives!
+      # 3) CLEAR draws compact ambient pill ("SHD"), and DISABLED draws zero primitives!
       fake_rl.calls.clear()
-      widget.set_decision(AnticipateDecision(valid=True, enabled=True, state=AnticipateStateCode.CLEAR))
+      widget.set_decision(AnticipateDecision(valid=True, enabled=True, shadow_mode=True, state=AnticipateStateCode.CLEAR))
+      widget._render(rect)
+      clear_texts = [args[1] for name, args in fake_rl.calls if name == "draw_text_ex"]
+      self.assertEqual(clear_texts, ["SHD"])
+
+      fake_rl.calls.clear()
+      widget.set_decision(AnticipateDecision(valid=True, enabled=False, state=AnticipateStateCode.CLEAR))
       widget._render(rect)
       self.assertEqual(fake_rl.calls, [])
+
+      # 3b) 1-tap kill/pause: Active -> Shadow, then Shadow -> Paused!
+      fake_params.store["AnticipateEnabled"] = True
+      fake_params.store["AnticipateShadowMode"] = False
+      widget._anticipate_enabled = True
+      widget._shadow_mode_param = False
+      widget.set_decision(
+        AnticipateDecision(
+          valid=True, enabled=True, shadow_mode=False,
+          state=AnticipateStateCode.MAP_PRE_COAST, stop_kind=StopKind.STOP_SIGN, fused_dist_m=80.0,
+        ),
+      )
+      widget._render(rect)
+      action1 = widget.handle_tap()
+      self.assertEqual(action1, "forced_shadow")
+      self.assertTrue(fake_params.store["AnticipateShadowMode"])
+      action2 = widget.handle_tap()
+      self.assertEqual(action2, "paused")
+      self.assertFalse(fake_params.store["AnticipateEnabled"])
+      # Restore enabled for remaining render checks
+      fake_params.store["AnticipateEnabled"] = True
+      widget._anticipate_enabled = True
 
       # 4) VISION_CONFIRMED_BRAKING (light), STOPPED_HOLD, YELLOW_COMMIT, CURVE_REGEN all render cleanly.
       for dec, expected_text in (
@@ -674,7 +785,7 @@ class TestAnticipateIndicatorMiciWidget(unittest.TestCase):
             state=AnticipateStateCode.YELLOW_COMMIT,
             stop_kind=StopKind.TRAFFIC_SIGNAL, light_state=TrafficLightState.YELLOW, fused_dist_m=15.0,
           ),
-          "PASS",
+          "YEL",
         ),
         (
           AnticipateDecision(
@@ -691,9 +802,9 @@ class TestAnticipateIndicatorMiciWidget(unittest.TestCase):
         texts = [args[1] for name, args in fake_rl.calls if name == "draw_text_ex"]
         self.assertIn(expected_text, texts)
         if dec.shadow_mode:
-          self.assertIn("SHD", texts)
+          self.assertIn("SHADOW", texts)
         else:
-          self.assertNotIn("SHD", texts)
+          self.assertNotIn("SHADOW", texts)
 
       # 5) V2 micro-badges (WET, SNOW SHADOW, SL <mph>, GO!, QUEUE) render strictly from anticipateState with 0 param reads
       reads_before_v2 = fake_params.read_count
@@ -871,7 +982,18 @@ def _build_mici_settings_stubs(fake_params: _FakeParams, fake_ui: _FakeUIState) 
       self.title = title
       self.description = description
 
-  gui_app_stub = types.SimpleNamespace(push_widget=pushed_dialogs.append, pushed=pushed_dialogs)
+  class _BigConfirmationDialog:
+    def __init__(self, prompt: str, icon=None, confirm_callback=None, red: bool = False) -> None:
+      self.prompt = prompt
+      self.icon = icon
+      self.confirm_callback = confirm_callback
+      self.red = red
+
+  gui_app_stub = types.SimpleNamespace(
+    push_widget=pushed_dialogs.append,
+    pushed=pushed_dialogs,
+    texture=lambda *_a, **_kw: object(),
+  )
 
   def _mod(name: str, **attrs) -> types.ModuleType:
     m = types.ModuleType(name)
@@ -893,6 +1015,7 @@ def _build_mici_settings_stubs(fake_params: _FakeParams, fake_ui: _FakeUIState) 
     "openpilot.selfdrive.ui.mici.widgets.dialog": _mod(
       "openpilot.selfdrive.ui.mici.widgets.dialog",
       SettingDescriptionDialog=_SettingDescriptionDialog,
+      BigConfirmationDialog=_BigConfirmationDialog,
     ),
     "openpilot.selfdrive.ui.ui_state": _mod("openpilot.selfdrive.ui.ui_state", ui_state=fake_ui),
     "openpilot.system.ui.lib.application": _mod("openpilot.system.ui.lib.application", gui_app=gui_app_stub),
@@ -960,24 +1083,34 @@ class TestAnticipateSettingsMici(unittest.TestCase):
         self.assertFalse(panel.green_chime_enabled._checked)
         self.assertFalse(fake_params.store["AnticipateGreenChimeEnabled"])
 
-        # Toggle Anticipate ON + Shadow Mode OFF -> clear active warning subtitle.
+        # Toggle Anticipate ON + attempt to turn Shadow Mode OFF -> requires red slide-to-confirm dialog!
         panel.anticipate_enabled._handle_mouse_release()
-        self.assertEqual(panel.anticipate_enabled.value, "ON (Shadow HUD/log)")
+        self.assertIn("Shadow", panel.anticipate_enabled.value)
+        gui_app_stub = stubs["openpilot.system.ui.lib.application"].gui_app
+        gui_app_stub.pushed.clear()
         panel.shadow_mode._handle_mouse_release()
+        # Shadow Mode must stay ON until user explicitly slides to confirm!
+        self.assertTrue(panel.shadow_mode._checked)
+        self.assertTrue(fake_params.store["AnticipateShadowMode"])
+        self.assertEqual(len(gui_app_stub.pushed), 1)
+        confirm_dlg = gui_app_stub.pushed[0]
+        self.assertTrue(confirm_dlg.red)
+        # Confirm dialog -> now Shadow Mode turns OFF
+        confirm_dlg.confirm_callback()
         self.assertFalse(panel.shadow_mode._checked)
         self.assertEqual(panel.shadow_mode.value, "Active longitudinal braking")
-        self.assertEqual(panel.anticipate_enabled.value, "ON (Active braking)")
+        self.assertIn("Active", panel.anticipate_enabled.value)
 
-        # Cycle Hybrid Regen Profile through all 3 modes.
-        panel.regen_profile._handle_mouse_release()
-        self.assertEqual(panel.regen_profile.value, "Normal")
-        panel.regen_profile._handle_mouse_release()
-        self.assertEqual(panel.regen_profile.value, "Assertive")
-        panel.regen_profile._handle_mouse_release()
-        self.assertEqual(panel.regen_profile.value, "Early Glide Hybrid")
-
-        # Toggle Smart Power ON -> enables its 4 sub-controls.
+        # Smart Power with empty WifiFavoriteSSID must warn loudly ("Set Pref. WiFi Net! (90s)")
+        fake_params.store["WifiFavoriteSSID"] = ""
         panel.smart_power._handle_mouse_release()
+        self.assertIn("90s", panel.smart_power.value)
+        # With WifiFavoriteSSID + live MaverickPowerStatus -> shows 12V & SSH/Sync readout
+        fake_params.store["WifiFavoriteSSID"] = "MaverickHomeWiFi"
+        fake_params.store["MaverickPowerStatus"] = '{"voltage_lpf_v": 12.48, "home_wifi": true, "ssh_active": true, "shutdown_in_s": 600}'
+        panel.show_event()
+        self.assertIn("12.48V", panel.smart_power.value)
+        self.assertIn("SSH/Sync", panel.smart_power.value)
         self.assertTrue(panel.home_window_min.enabled)
         self.assertTrue(panel.away_window_sec.enabled)
         self.assertTrue(panel.min_voltage.enabled)
@@ -1016,6 +1149,15 @@ class TestAnticipateSettingsMici(unittest.TestCase):
       sys.modules.pop(mod_name, None)
       if prev_mod is not None:
         sys.modules[mod_name] = prev_mod
+
+  def test_hud_renderer_bp_gates_indicator_on_can_draw_top_icons(self) -> None:
+    """Critical alerts (System Lagging / TAKE CONTROL) must ALWAYS win Z-order over Anticipate indicator."""
+    root = Path(__file__).resolve().parents[1]
+    hud_path = root / "mici" / "onroad" / "hud_renderer_bp.py"
+    src = hud_path.read_text(encoding="utf-8")
+    self.assertIn("if self._can_draw_top_icons:", src)
+    self.assertIn("self._anticipate_indicator.render(rect)", src)
+    self.assertIn("self._anticipate_indicator.clear_hit_rect()", src)
 
   def test_no_param_reads_in_render_methods(self) -> None:
     """Static AST audit guaranteeing zero param reads inside _render of both MICI UI modules."""

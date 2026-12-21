@@ -4,25 +4,32 @@
 Safety & Hardware Architecture (Snapdragon 845 MAX):
   - `modeld` runs at 20 Hz on the Adreno 630 GPU and is safety-critical.
   - This pipeline NEVER uses the GPU: Stage 1 and Stage 2 execute strictly on
-    CPU cores via ONNX Runtime (`CPUExecutionProvider`, `intra_op_num_threads=2`,
-    `inter_op_num_threads=1`) or OpenCV DNN CPU (`cv2.dnn.DNN_BACKEND_OPENCV`,
-    `cv2.dnn.DNN_TARGET_CPU`, `cv2.setNumThreads(2)`) with Linux CPU affinity
-    pinning + `os.nice(10)`.
-  - `ComputeWatchdog` monitors `modeld` frame drops / execution time, CPU thermal
-    load (`deviceState.cpuTempC`), and own inference latency, smoothly stepping
-    `FULL_10HZ -> THROTTLED_4HZ -> DISABLED` so driving control cleanly falls back
-    to Chill/ACC + OSM when compute or thermal headroom is tight.
+    isolated Silver Core 2 via ONNX Runtime (`CPUExecutionProvider`,
+    `intra_op_num_threads=1`, `inter_op_num_threads=1`, `allow_spinning=0`,
+    `set_denormal_as_zero=1`) or OpenCV DNN CPU (`cv2.dnn.DNN_BACKEND_OPENCV`,
+    `cv2.dnn.DNN_TARGET_CPU`, `cv2.setNumThreads(1)`) inside a decoupled
+    `VisionWorkerProcess` (`spawn`) with Linux CPU affinity `{2}` +
+    `SCHED_IDLE` + `IONICE_CLASS_IDLE` + `nice(19)`.
+  - `ComputeWatchdog` monitors `selfdrivedLagging`, critical Cores 3-7 CPU
+    utilization, `modeld` frame drops / age / execution time, CPU thermal load,
+    and own inference latency, smoothly stepping
+    `FULL_10HZ -> THROTTLED_4HZ -> DISABLED` so driving control cleanly falls
+    back to Chill/ACC + OSM when compute or thermal headroom is tight.
   - Degrades cleanly on PC/CI hosts without `visionipc`, `cereal`, `onnxruntime`,
     or `cv2` installed.
 """
 from __future__ import annotations
 
 from collections.abc import Callable, Sequence
+import ctypes
 from dataclasses import dataclass, field
+import gc
 import logging
 import math
+import multiprocessing
 import os
 from pathlib import Path
+import platform
 import sys
 import time
 from typing import Any
@@ -138,20 +145,17 @@ def _align_up(val: int, alignment: int) -> int:
   return ((val + alignment - 1) // alignment) * alignment
 
 
-def nv12_to_rgb(
+def _unpack_nv12_planes(
   nv12_bytes: bytes | bytearray | memoryview | np.ndarray,
   width: int,
   height: int,
   stride: int | None = None,
   y_height: int | None = None,
-) -> np.ndarray:
-  """Convert a Qualcomm/Venus NV12 frame buffer to HxWx3 uint8 RGB.
-
-  Uses OpenCV when installed and falls back to vectorized pure-NumPy BT.601 decoding.
-  """
+) -> tuple[np.ndarray, np.ndarray, int]:
+  """Zero-copy 2D numpy views `(y_2d, uv_2d, uv_height)` over a Qualcomm/Venus NV12 buffer."""
   eff_stride = stride if stride is not None and stride >= width else width
   eff_y_height = y_height if y_height is not None and y_height >= height else height
-  uv_height = height // 2
+  uv_height = max(1, height // 2)
 
   buf = np.frombuffer(nv12_bytes, dtype=np.uint8) if not isinstance(nv12_bytes, np.ndarray) else nv12_bytes.reshape(-1)
   y_plane_size = eff_stride * eff_y_height
@@ -161,6 +165,164 @@ def nv12_to_rgb(
 
   y_2d = buf[:y_plane_size].reshape(eff_y_height, eff_stride)[:height, :width]
   uv_2d = buf[y_plane_size:y_plane_size + eff_stride * uv_height].reshape(uv_height, eff_stride)[:, :width]
+  return y_2d, uv_2d, uv_height
+
+
+_NV12_LUT_CACHE_MAX: int = 64
+_NV12_LUT_CACHE: dict[
+  tuple[int, int, int, int, int, int, int, int],
+  tuple[np.ndarray, np.ndarray, np.ndarray, np.ndarray, np.ndarray],
+] = {}
+
+
+def _get_nv12_sample_lut(
+  rx1: int,
+  ry1: int,
+  rx2: int,
+  ry2: int,
+  out_h: int,
+  out_w: int,
+  uv_height: int,
+  max_uv_pair: int,
+) -> tuple[np.ndarray, np.ndarray, np.ndarray, np.ndarray, np.ndarray]:
+  """Return cached index arrays `(ys_col, xs_row, uv_rows_col, uv_cols_row, uv_cols_v_row)`."""
+  key = (rx1, ry1, rx2, ry2, out_h, out_w, uv_height, max_uv_pair)
+  cached = _NV12_LUT_CACHE.get(key)
+  if cached is not None:
+    return cached
+
+  ys = np.linspace(ry1, ry2 - 1, out_h).astype(np.int32)
+  xs = np.linspace(rx1, rx2 - 1, out_w).astype(np.int32)
+  uv_rows = np.minimum(uv_height - 1, ys >> 1)
+  uv_cols = np.minimum(max_uv_pair, (xs >> 1) << 1)
+  entry = (ys[:, None], xs[None, :], uv_rows[:, None], uv_cols[None, :], (uv_cols + 1)[None, :])
+  if len(_NV12_LUT_CACHE) >= _NV12_LUT_CACHE_MAX:
+    _NV12_LUT_CACHE.clear()
+  _NV12_LUT_CACHE[key] = entry
+  return entry
+
+
+def _yuv_int16_to_rgb_u8(y_i16: np.ndarray, u_i16: np.ndarray, v_i16: np.ndarray) -> np.ndarray:
+  """7-bit fixed-point BT.601 YUV (int16, U/V centered at 0) -> uint8 RGB.
+
+  Strictly overflow-free across the entire 0..255 input domain (max |227 * -128| = 29056 <= 32767)
+  while doubling ARM64 NEON lane width and halving cache/RAM traffic vs int32.
+  """
+  r = np.clip(y_i16 + ((179 * v_i16 + 64) >> 7), 0, 255).astype(np.uint8)
+  g = np.clip(y_i16 - ((44 * u_i16 + 91 * v_i16 + 64) >> 7), 0, 255).astype(np.uint8)
+  b = np.clip(y_i16 + ((227 * u_i16 + 64) >> 7), 0, 255).astype(np.uint8)
+  return np.stack((r, g, b), axis=-1)
+
+
+class _Nv12Scratch:
+  """Pre-allocated scratch buffers eliminating steady-state heap churn during NV12 -> NCHW."""
+
+  def __init__(self, out_h: int, out_w: int) -> None:
+    self.out_h = int(out_h)
+    self.out_w = int(out_w)
+    self.y_i16 = np.empty((self.out_h, self.out_w), dtype=np.int16)
+    self.u_i16 = np.empty((self.out_h, self.out_w), dtype=np.int16)
+    self.v_i16 = np.empty((self.out_h, self.out_w), dtype=np.int16)
+    self.tmp_i16 = np.empty((self.out_h, self.out_w), dtype=np.int16)
+    self.tmp2_i16 = np.empty((self.out_h, self.out_w), dtype=np.int16)
+    self.nchw_f32 = np.empty((1, 3, self.out_h, self.out_w), dtype=np.float32)
+
+
+def nv12_subrect_to_nchw_into(
+  y_2d: np.ndarray,
+  uv_2d: np.ndarray,
+  uv_height: int,
+  x1: int,
+  y1: int,
+  x2: int,
+  y2: int,
+  *,
+  scratch: _Nv12Scratch,
+) -> np.ndarray:
+  """Fused zero-alloc NV12 subrect -> contiguous `float32 [1, 3, H, W]` RGB `[0, 1]`."""
+  height, width = int(y_2d.shape[0]), int(y_2d.shape[1])
+  rx1 = max(0, min(width - 1, int(x1)))
+  ry1 = max(0, min(height - 1, int(y1)))
+  rx2 = max(rx1 + 1, min(width, int(x2)))
+  ry2 = max(ry1 + 1, min(height, int(y2)))
+
+  max_uv_pair = max(0, (uv_2d.shape[1] - 2) & ~1)
+  ys_col, xs_row, uv_rows_col, uv_cols_row, uv_cols_v_row = _get_nv12_sample_lut(
+    rx1, ry1, rx2, ry2, scratch.out_h, scratch.out_w, uv_height, max_uv_pair,
+  )
+
+  np.copyto(scratch.y_i16, y_2d[ys_col, xs_row], casting="unsafe")
+  np.copyto(scratch.u_i16, uv_2d[uv_rows_col, uv_cols_row], casting="unsafe")
+  np.subtract(scratch.u_i16, 128, out=scratch.u_i16)
+  np.copyto(scratch.v_i16, uv_2d[uv_rows_col, uv_cols_v_row], casting="unsafe")
+  np.subtract(scratch.v_i16, 128, out=scratch.v_i16)
+
+  inv255 = np.float32(1.0 / 255.0)
+  out_c = scratch.nchw_f32[0]
+
+  # R channel: clip(y + ((179 * v + 64) >> 7), 0, 255) / 255
+  np.multiply(scratch.v_i16, 179, out=scratch.tmp_i16)
+  np.add(scratch.tmp_i16, 64, out=scratch.tmp_i16)
+  np.right_shift(scratch.tmp_i16, 7, out=scratch.tmp_i16)
+  np.add(scratch.tmp_i16, scratch.y_i16, out=scratch.tmp_i16)
+  np.clip(scratch.tmp_i16, 0, 255, out=scratch.tmp_i16)
+  np.multiply(scratch.tmp_i16, inv255, out=out_c[0], casting="unsafe")
+
+  # G channel: clip(y - ((44 * u + 91 * v + 64) >> 7), 0, 255) / 255
+  np.multiply(scratch.u_i16, 44, out=scratch.tmp_i16)
+  np.multiply(scratch.v_i16, 91, out=scratch.tmp2_i16)
+  np.add(scratch.tmp_i16, scratch.tmp2_i16, out=scratch.tmp_i16)
+  np.add(scratch.tmp_i16, 64, out=scratch.tmp_i16)
+  np.right_shift(scratch.tmp_i16, 7, out=scratch.tmp_i16)
+  np.subtract(scratch.y_i16, scratch.tmp_i16, out=scratch.tmp_i16)
+  np.clip(scratch.tmp_i16, 0, 255, out=scratch.tmp_i16)
+  np.multiply(scratch.tmp_i16, inv255, out=out_c[1], casting="unsafe")
+
+  # B channel: clip(y + ((227 * u + 64) >> 7), 0, 255) / 255
+  np.multiply(scratch.u_i16, 227, out=scratch.tmp_i16)
+  np.add(scratch.tmp_i16, 64, out=scratch.tmp_i16)
+  np.right_shift(scratch.tmp_i16, 7, out=scratch.tmp_i16)
+  np.add(scratch.tmp_i16, scratch.y_i16, out=scratch.tmp_i16)
+  np.clip(scratch.tmp_i16, 0, 255, out=scratch.tmp_i16)
+  np.multiply(scratch.tmp_i16, inv255, out=out_c[2], casting="unsafe")
+
+  return scratch.nchw_f32
+
+
+def copy_nv12_roi_snapshot(
+  y_2d: np.ndarray,
+  uv_2d: np.ndarray,
+  uv_height: int,
+  y1: int,
+  y2: int,
+) -> tuple[np.ndarray, np.ndarray, int]:
+  """Copy ONLY the even-aligned vertical horizon band out of VisionIPC ION mmap (`< 0.5 ms`).
+
+  Prevents `camerad` ring-buffer reuse from tearing Stage-2 crops while Stage-1 is running.
+  Returns `(y_strip_copy, uv_strip_copy, strip_y_offset)`.
+  """
+  frame_h = int(y_2d.shape[0])
+  y_start = max(0, (int(y1) & ~1))
+  y_end = min(frame_h, _align_up(max(y_start + 2, int(y2)), 2))
+  uv_start = min(max(0, uv_height - 1), y_start >> 1)
+  uv_end = min(uv_height, max(uv_start + 1, (y_end + 1) >> 1))
+  y_strip = np.array(y_2d[y_start:y_end, :], dtype=np.uint8, copy=True)
+  uv_strip = np.array(uv_2d[uv_start:uv_end, :], dtype=np.uint8, copy=True)
+  return y_strip, uv_strip, y_start
+
+
+def nv12_to_rgb(
+  nv12_bytes: bytes | bytearray | memoryview | np.ndarray,
+  width: int,
+  height: int,
+  stride: int | None = None,
+  y_height: int | None = None,
+) -> np.ndarray:
+  """Convert a Qualcomm/Venus NV12 frame buffer to HxWx3 uint8 RGB.
+
+  Uses OpenCV when installed and falls back to 7-bit fixed-point int16 BT.601 decoding.
+  """
+  y_2d, uv_2d, _ = _unpack_nv12_planes(nv12_bytes, width, height, stride=stride, y_height=y_height)
 
   try:
     import cv2  # type: ignore[import-not-found]
@@ -169,17 +331,73 @@ def nv12_to_rgb(
   except ImportError:
     pass
 
-  # Pure-NumPy BT.601 YUV420 NV12 -> RGB conversion
-  u_half = uv_2d[:, 0::2].astype(np.float32) - 128.0
-  v_half = uv_2d[:, 1::2].astype(np.float32) - 128.0
+  u_half = uv_2d[:, 0::2].astype(np.int16) - np.int16(128)
+  v_half = uv_2d[:, 1::2].astype(np.int16) - np.int16(128)
   u_full = np.repeat(np.repeat(u_half, 2, axis=0), 2, axis=1)[:height, :width]
   v_full = np.repeat(np.repeat(v_half, 2, axis=0), 2, axis=1)[:height, :width]
-  y_f = y_2d.astype(np.float32)
+  return _yuv_int16_to_rgb_u8(y_2d.astype(np.int16), u_full, v_full)
 
-  r = np.clip(y_f + 1.402 * v_full, 0.0, 255.0)
-  g = np.clip(y_f - 0.344136 * u_full - 0.714136 * v_full, 0.0, 255.0)
-  b = np.clip(y_f + 1.772 * u_full, 0.0, 255.0)
-  return np.stack((r, g, b), axis=-1).astype(np.uint8)
+
+def nv12_subrect_to_rgb(
+  nv12_bytes: bytes | bytearray | memoryview | np.ndarray,
+  width: int,
+  height: int,
+  x1: int,
+  y1: int,
+  x2: int,
+  y2: int,
+  *,
+  out_hw: tuple[int, int] | None = None,
+  stride: int | None = None,
+  y_height: int | None = None,
+) -> np.ndarray:
+  """Zero-full-frame-copy NV12 sub-rectangle extractor + optional direct resize to RGB uint8.
+
+  Converts ONLY the requested ROI (or cached-LUT strided target `out_hw`) directly from Y/UV
+  planes using overflow-free 7-bit int16 BT.601 math.
+  """
+  y_2d, uv_2d, uv_height = _unpack_nv12_planes(nv12_bytes, width, height, stride=stride, y_height=y_height)
+  return _nv12_planes_subrect_to_rgb(y_2d, uv_2d, uv_height, x1, y1, x2, y2, out_hw=out_hw)
+
+
+def _nv12_planes_subrect_to_rgb(
+  y_2d: np.ndarray,
+  uv_2d: np.ndarray,
+  uv_height: int,
+  x1: int,
+  y1: int,
+  x2: int,
+  y2: int,
+  *,
+  out_hw: tuple[int, int] | None = None,
+) -> np.ndarray:
+  """Direct Y/UV plane subrect extraction to RGB uint8 (shared by full frame & copied strips)."""
+  height, width = int(y_2d.shape[0]), int(y_2d.shape[1])
+  rx1 = max(0, min(width - 1, int(x1)))
+  ry1 = max(0, min(height - 1, int(y1)))
+  rx2 = max(rx1 + 1, min(width, int(x2)))
+  ry2 = max(ry1 + 1, min(height, int(y2)))
+  max_uv_pair = max(0, (uv_2d.shape[1] - 2) & ~1)
+
+  if out_hw is not None:
+    out_h = max(1, int(out_hw[0]))
+    out_w = max(1, int(out_hw[1]))
+    ys_col, xs_row, uv_rows_col, uv_cols_row, uv_cols_v_row = _get_nv12_sample_lut(
+      rx1, ry1, rx2, ry2, out_h, out_w, uv_height, max_uv_pair,
+    )
+    y_sub = y_2d[ys_col, xs_row].astype(np.int16)
+    u_sub = uv_2d[uv_rows_col, uv_cols_row].astype(np.int16) - np.int16(128)
+    v_sub = uv_2d[uv_rows_col, uv_cols_v_row].astype(np.int16) - np.int16(128)
+  else:
+    y_sub = y_2d[ry1:ry2, rx1:rx2].astype(np.int16)
+    ys = np.arange(ry1, ry2, dtype=np.int32)
+    xs = np.arange(rx1, rx2, dtype=np.int32)
+    uv_rows = np.minimum(uv_height - 1, ys >> 1)
+    uv_cols = np.minimum(max_uv_pair, (xs >> 1) << 1)
+    u_sub = uv_2d[uv_rows[:, None], uv_cols[None, :]].astype(np.int16) - np.int16(128)
+    v_sub = uv_2d[uv_rows[:, None], (uv_cols + 1)[None, :]].astype(np.int16) - np.int16(128)
+
+  return _yuv_int16_to_rgb_u8(y_sub, u_sub, v_sub)
 
 
 @dataclass(slots=True)
@@ -395,7 +613,7 @@ class Stage1Config:
   conf_threshold: float = 0.35
   iou_threshold: float = 0.45
   max_detections: int = 32
-  intra_op_threads: int = 4
+  intra_op_threads: int = 1
   inter_op_threads: int = 1
   has_objectness: bool = False
   preferred_backend: str = "auto"
@@ -430,13 +648,27 @@ class _CpuOnnxRunner:
     self._cv2 = cv2_module
     self._cv2_net = cv2_net
 
-  def run(self, img_rgb: np.ndarray, input_hw: tuple[int, int]) -> np.ndarray | None:
+  def run_nchw(self, tensor_nchw: np.ndarray) -> np.ndarray | None:
+    """Run CPU inference directly on a pre-formatted `float32 [1, 3, H, W]` RGB `[0, 1]` tensor."""
     if self.backend_name == "onnxruntime" and self._ort_session is not None:
-      tensor = preprocess_image_nchw(img_rgb, input_hw)
-      outputs = self._ort_session.run(None, {self._ort_input_name: tensor})
+      outputs = self._ort_session.run(None, {self._ort_input_name: tensor_nchw})
       if not outputs:
         return None
       return np.asarray(outputs[0], dtype=np.float32)
+
+    if self.backend_name == "opencv_dnn" and self._cv2_net is not None:
+      self._cv2_net.setInput(tensor_nchw)
+      out = self._cv2_net.forward()
+      if out is None:
+        return None
+      return np.asarray(out, dtype=np.float32)
+
+    return None
+
+  def run(self, img_rgb: np.ndarray, input_hw: tuple[int, int]) -> np.ndarray | None:
+    if self.backend_name == "onnxruntime" and self._ort_session is not None:
+      tensor = preprocess_image_nchw(img_rgb, input_hw)
+      return self.run_nchw(tensor)
 
     if self.backend_name == "opencv_dnn" and self._cv2_net is not None and self._cv2 is not None:
       in_h, in_w = int(input_hw[0]), int(input_hw[1])
@@ -461,7 +693,7 @@ class _CpuOnnxRunner:
 def _load_cpu_onnx_runner(
   model_path: Path,
   *,
-  intra_op_threads: int = 2,
+  intra_op_threads: int = 1,
   inter_op_threads: int = 1,
   preferred_backend: str = "auto",
   stage_label: str = "ONNX",
@@ -491,9 +723,10 @@ def _load_cpu_onnx_runner(
       opts.inter_op_num_threads = int(inter_op_threads)
       opts.execution_mode = ort.ExecutionMode.ORT_SEQUENTIAL
       opts.graph_optimization_level = ort.GraphOptimizationLevel.ORT_ENABLE_ALL
-      # Disable OpenMP busy-spinning so oversubscribed mobile cores never stall (6x faster on SD845)
+      # Disable OpenMP busy-spinning & flush denormals to zero for deterministic SD845 Silver-core timing
       if hasattr(opts, "add_session_config_entry"):
         opts.add_session_config_entry("session.intra_op.allow_spinning", "0")
+        opts.add_session_config_entry("session.set_denormal_as_zero", "1")
       # Strictly CPUExecutionProvider: NEVER touch Adreno 630 GPU (owned by modeld)
       session = ort.InferenceSession(
         str(model_path),
@@ -714,6 +947,15 @@ class Stage1Detector:
         bbox_norm=full_norm,
       ))
     return detections
+
+  def detect_nchw(self, tensor_nchw: np.ndarray, crop_meta: HorizonCropMeta) -> list[RawDetection]:
+    """Run Stage-1 ONNX detection directly on a fused `float32 [1, 3, H, W]` tensor."""
+    if self._runner is None:
+      return []
+    raw_out = self._runner.run_nchw(tensor_nchw)
+    if raw_out is None:
+      return []
+    return self.decode_yolo_output(raw_out, crop_meta, input_hw=self.config.input_hw)
 
   def detect(self, crop_rgb: np.ndarray, crop_meta: HorizonCropMeta) -> list[RawDetection]:
     """Run Stage-1 detection on the horizon crop and apply phase gating."""
@@ -982,6 +1224,74 @@ def estimate_frame_visibility_flags(rgb_u8: np.ndarray) -> dict[str, bool]:
   return {"snow_glare": bool(snow_glare), "wet_glare": bool(wet_glare)}
 
 
+def estimate_nv12_visibility_flags(
+  y_2d: np.ndarray,
+  uv_2d: np.ndarray,
+  uv_height: int,
+) -> dict[str, bool]:
+  """Zero-RGB raw NV12 snow/wet glare heuristic directly on strided Y/U/V planes (`< 0.2 ms`)."""
+  h, w = int(y_2d.shape[0]), int(y_2d.shape[1])
+  if h < 16 or w < 16:
+    return {"snow_glare": False, "wet_glare": False}
+
+  out_h = min(96, h)
+  out_w = min(128, w)
+  max_uv_pair = max(0, (uv_2d.shape[1] - 2) & ~1)
+  ys_col, xs_row, uv_rows_col, uv_cols_row, uv_cols_v_row = _get_nv12_sample_lut(
+    0, 0, w, h, out_h, out_w, uv_height, max_uv_pair,
+  )
+
+  y_sub = y_2d[ys_col, xs_row]
+  sh, sw = int(y_sub.shape[0]), int(y_sub.shape[1])
+  if sh < 8 or sw < 8:
+    return {"snow_glare": False, "wet_glare": False}
+
+  luma = y_sub.astype(np.float32) * (1.0 / 255.0)
+  sky_y1, sky_y2 = max(0, int(sh * 0.05)), max(1, int(sh * 0.35))
+  sky_x1, sky_x2 = max(0, int(sw * 0.10)), max(1, int(sw * 0.90))
+  road_y1, road_y2 = max(0, int(sh * 0.58)), max(1, int(sh * 0.92))
+  road_x1, road_x2 = max(0, int(sw * 0.15)), max(1, int(sw * 0.85))
+
+  sky_luma = luma[sky_y1:sky_y2, sky_x1:sky_x2]
+  road_luma = luma[road_y1:road_y2, road_x1:road_x2]
+  if sky_luma.size == 0 or road_luma.size == 0:
+    return {"snow_glare": False, "wet_glare": False}
+
+  # Evaluate chroma saturation ONLY on the lower road band (avoids full-frame U/V decode)
+  road_uv_rows = uv_rows_col[road_y1:road_y2, :]
+  road_u = uv_2d[road_uv_rows, uv_cols_row[:, road_x1:road_x2]].astype(np.float32) - 128.0
+  road_v = uv_2d[road_uv_rows, uv_cols_v_row[:, road_x1:road_x2]].astype(np.float32) - 128.0
+  road_chroma = np.hypot(road_u, road_v) * (1.0 / 128.0)
+  road_sat = np.where(road_luma > 1e-4, np.minimum(1.0, road_chroma / np.maximum(road_luma, 0.25)), 0.0)
+
+  sky_mean = float(np.mean(sky_luma))
+  road_mean = float(np.mean(road_luma))
+  road_std = float(np.std(road_luma))
+  road_sat_mean = float(np.mean(road_sat))
+  road_bright_frac = float(np.mean(road_luma >= 0.65))
+
+  snow_glare = (
+    road_mean >= 0.68
+    and road_bright_frac >= 0.55
+    and road_std <= 0.16
+    and road_sat_mean <= 0.22
+  )
+
+  road_p50 = float(np.percentile(road_luma, 50))
+  road_p95 = float(np.percentile(road_luma, 95))
+  road_specular_frac = float(np.mean(road_luma >= 0.72))
+
+  wet_glare = (
+    (not snow_glare)
+    and sky_mean <= 0.42
+    and road_p95 >= 0.72
+    and (road_p95 - road_p50) >= 0.30
+    and road_std >= 0.12
+    and 0.015 <= road_specular_frac <= 0.55
+  )
+  return {"snow_glare": bool(snow_glare), "wet_glare": bool(wet_glare)}
+
+
 def discover_stage2_models(models_dir: str | Path = DEFAULT_STAGE2_MODELS_DIR) -> dict[str, Path | None]:
   """Auto-discover Stage-2 FP32 ONNX models in `models_dir` without crashing when missing."""
   root = Path(models_dir)
@@ -1005,7 +1315,7 @@ class Stage2Config:
   tl_min_confidence: float = 0.55
   sl_min_confidence: float = 0.65
   crop_pad_ratio: float = 0.12
-  intra_op_threads: int = 2
+  intra_op_threads: int = 1
   inter_op_threads: int = 1
   preferred_backend: str = "auto"
   enable_hsv_sanity_check: bool = True
@@ -1226,6 +1536,103 @@ class Stage2CropClassifier:
           det.brake_lights_on = detect_vehicle_brake_lights(raw_crop)
     return raw_detections
 
+  def _padded_crop_bounds(self, bbox_px: Sequence[float], frame_w: int, frame_h: int) -> tuple[int, int, int, int] | None:
+    if frame_w <= 0 or frame_h <= 0:
+      return None
+    x1, y1, x2, y2 = (float(bbox_px[0]), float(bbox_px[1]), float(bbox_px[2]), float(bbox_px[3]))
+    bw = max(1.0, x2 - x1)
+    bh = max(1.0, y2 - y1)
+    pad_x = bw * self.crop_pad_ratio
+    pad_y = bh * self.crop_pad_ratio
+    ix1 = max(0, min(frame_w - 1, int(math.floor(x1 - pad_x))))
+    iy1 = max(0, min(frame_h - 1, int(math.floor(y1 - pad_y))))
+    ix2 = max(ix1 + 1, min(frame_w, int(math.ceil(x2 + pad_x))))
+    iy2 = max(iy1 + 1, min(frame_h, int(math.ceil(y2 + pad_y))))
+    return (ix1, iy1, ix2, iy2)
+
+  def refine_detections_from_nv12_planes(
+    self,
+    y_strip: np.ndarray,
+    uv_strip: np.ndarray,
+    *,
+    strip_y_offset: int,
+    width: int,
+    height: int,
+    raw_detections: list[RawDetection],
+  ) -> list[RawDetection]:
+    """Enrich Stage-1 boxes using a copied NV12 horizon strip (immune to ION ring overwrites)."""
+    strip_h = int(y_strip.shape[0])
+    strip_uv_h = int(uv_strip.shape[0])
+    for det in raw_detections:
+      if det.cls not in ("traffic_light", "speed_limit_sign", "speed_limit", "vehicle_rear"):
+        continue
+      bounds = self._padded_crop_bounds(det.bbox_px, width, height)
+      if bounds is None:
+        continue
+      ry1 = max(0, min(strip_h - 1, bounds[1] - strip_y_offset))
+      ry2 = max(ry1 + 1, min(strip_h, bounds[3] - strip_y_offset))
+      raw_crop = _nv12_planes_subrect_to_rgb(
+        y_strip, uv_strip, strip_uv_h, bounds[0], ry1, bounds[2], ry2, out_hw=None,
+      )
+      if det.cls == "traffic_light":
+        if det.light_state == TrafficLightState.UNKNOWN or self._tl_backend is not None or self._tl_session is not None:
+          state, conf = self.classify_traffic_light(raw_crop)
+          if state != TrafficLightState.UNKNOWN or det.light_state == TrafficLightState.UNKNOWN:
+            det.light_state = state
+            det.light_confidence = conf
+      elif det.cls in ("speed_limit_sign", "speed_limit"):
+        mph, conf = self.classify_speed_limit(raw_crop)
+        if mph > 0 and conf >= self.sl_min_confidence:
+          det.speed_limit_mph = mph
+      elif det.cls == "vehicle_rear":
+        if not det.brake_lights_on:
+          det.brake_lights_on = detect_vehicle_brake_lights(raw_crop)
+    return raw_detections
+
+  def refine_detections_from_nv12(
+    self,
+    nv12_bytes: bytes | bytearray | memoryview | np.ndarray,
+    width: int,
+    height: int,
+    raw_detections: list[RawDetection],
+    *,
+    stride: int | None = None,
+    y_height: int | None = None,
+  ) -> list[RawDetection]:
+    """Enrich Stage-1 boxes by decoding ONLY each tiny native-res crop directly from NV12."""
+    for det in raw_detections:
+      if det.cls not in ("traffic_light", "speed_limit_sign", "speed_limit", "vehicle_rear"):
+        continue
+      bounds = self._padded_crop_bounds(det.bbox_px, width, height)
+      if bounds is None:
+        continue
+      raw_crop = nv12_subrect_to_rgb(
+        nv12_bytes,
+        width,
+        height,
+        bounds[0],
+        bounds[1],
+        bounds[2],
+        bounds[3],
+        out_hw=None,
+        stride=stride,
+        y_height=y_height,
+      )
+      if det.cls == "traffic_light":
+        if det.light_state == TrafficLightState.UNKNOWN or self._tl_backend is not None or self._tl_session is not None:
+          state, conf = self.classify_traffic_light(raw_crop)
+          if state != TrafficLightState.UNKNOWN or det.light_state == TrafficLightState.UNKNOWN:
+            det.light_state = state
+            det.light_confidence = conf
+      elif det.cls in ("speed_limit_sign", "speed_limit"):
+        mph, conf = self.classify_speed_limit(raw_crop)
+        if mph > 0 and conf >= self.sl_min_confidence:
+          det.speed_limit_mph = mph
+      elif det.cls == "vehicle_rear":
+        if not det.brake_lights_on:
+          det.brake_lights_on = detect_vehicle_brake_lights(raw_crop)
+    return raw_detections
+
 
 @dataclass
 class TrackerConfig:
@@ -1253,7 +1660,12 @@ class TrackerConfig:
   min_speed_for_receding_filter_mps: float = 2.0
   close_range_coast_dist_m: float = 24.0
   close_range_coast_min_hits: int = 5
-  close_range_coast_max_s: float = 10.0
+  close_range_coast_max_s: float = 3.0
+  close_range_coast_stop_sign_max_s: float = 8.0
+  close_range_coast_stop_sign_max_dist_m: float = 18.0
+  close_range_coast_stop_sign_max_v_ego_mps: float = 8.0
+  close_range_coast_min_closing_mps: float = 0.3
+  close_range_coast_min_confidence: float = 0.55
   _explicit_focal_length: bool = field(default=False, init=False, repr=False)
 
   def __post_init__(self) -> None:
@@ -1573,6 +1985,8 @@ class MultiFrameTracker:
           and tr.distance_m > 1.2
           and tr.distance_m <= self.config.close_range_coast_dist_m
           and tr.in_forward_cone
+          and tr.confidence >= self.config.close_range_coast_min_confidence
+          and (tr.coasting_s > 0.0 or tr.closing_rate_mps > self.config.close_range_coast_min_closing_mps)
           and (
             tr.cls == "stop_sign"
             or (
@@ -1581,7 +1995,19 @@ class MultiFrameTracker:
             )
           )
         )
-        if eligible_close_coast and (tr.coasting_s + dt) <= self.config.close_range_coast_max_s:
+        # Traffic lights stay strictly capped at 3.0 s blind coast (can turn GREEN out of FOV);
+        # static roadside stop signs (never turn green) get up to 8.0 s during low-speed final
+        # hybrid feathering (<=18 m, <=8 m/s) after exiting the 40 deg narrow telephoto FOV.
+        eff_coast_max_s = (
+          self.config.close_range_coast_stop_sign_max_s
+          if (
+            tr.cls == "stop_sign"
+            and tr.distance_m <= self.config.close_range_coast_stop_sign_max_dist_m
+            and float(v_ego) <= self.config.close_range_coast_stop_sign_max_v_ego_mps
+          )
+          else self.config.close_range_coast_max_s
+        )
+        if eligible_close_coast and (tr.coasting_s + dt) <= eff_coast_max_s:
           # Confirmed stop/signal exited narrow telephoto camera's ~40 deg HFOV close to the
           # stop line: dead-reckon remaining distance cleanly via ego odometry.
           tr.coasting_s += dt
@@ -1640,29 +2066,64 @@ class MultiFrameTracker:
 
 @dataclass(slots=True)
 class HealthSnapshot:
-  """Device thermal and `modeld` health telemetry fed into `ComputeWatchdog`."""
+  """Device thermal, CPU utilization, `selfdrived`, and `modeld` health telemetry for `ComputeWatchdog`."""
   cpu_temp_c: float = 55.0
   modeld_dropped_frames: int = 0
   modeld_frame_drop_perc: float = 0.0
   modeld_exec_ms: float = 18.0
   timestamp_s: float = 0.0
+  selfdrived_lagging: bool = False
+  cpu_usage_perc: float = 0.0
+  core4_usage_perc: float = 0.0
+  critical_core_max_perc: float = 0.0
+  critical_core_max_id: int = -1
+  modeld_frame_age: int = 0
+
+
+def _linux_set_ionice_idle(tid: int = 0) -> bool:
+  """Set Linux I/O scheduling priority to `IOPRIO_CLASS_IDLE` via syscall (`SYS_ioprio_set`)."""
+  if not sys.platform.startswith("linux"):
+    return False
+  arch = platform.machine().lower()
+  if arch in ("aarch64", "arm64"):
+    sys_ioprio_set = 30
+  elif arch in ("x86_64", "amd64"):
+    sys_ioprio_set = 251
+  else:
+    return False
+  try:
+    libc = ctypes.CDLL("libc.so.6", use_errno=True)
+    ioprio_who_process = 1
+    ioprio_class_idle = 3
+    ioprio_val = (ioprio_class_idle << 13) | 0
+    rc = int(libc.syscall(sys_ioprio_set, ioprio_who_process, int(tid), ioprio_val))
+    return rc == 0
+  except Exception:
+    return False
 
 
 @dataclass
 class WatchdogConfig:
-  # Pin to Silver cores (0-3) on Snapdragon 845: AGNOS 19.9 runs safety-critical
-  # modeld/ui/card/controlsd/locationd on Gold cores (4-7); Silver cores stay idle
-  # and deliver ~4.6-6.2 Hz with allow_spinning=0 and zero Gold-core contention.
-  cpu_cores: tuple[int, ...] = (0, 1, 2, 3)
-  nice_increment: int = 10
+  # Pin strictly to Silver Core 2 ONLY on Snapdragon 845 under Linux SCHED_IDLE + IONICE_CLASS_IDLE:
+  # - Core 0: shared Silver UI/system pool
+  # - Core 1: sensord (SCHED_FIFO 1) + i2c_geni + msm_vidc + GPIO IRQs -> keep clear!
+  # - Core 2: ONLY Silver core with ZERO dedicated RT daemon and ZERO dedicated IRQ!
+  # - Core 3: pandad CAN/SPI (SCHED_FIFO 54) + encoderd H.265 -> NEVER touch!
+  # - Cores 4-7: selfdrived/controlsd/card (4), plannerd/radard/ui (5), camerad (6), modeld (7) -> NEVER touch!
+  cpu_cores: tuple[int, ...] = (2,)
+  use_sched_idle: bool = True
+  use_ionice_idle: bool = True
+  nice_increment: int = 19
   repin_interval_s: float = 5.0
+  thread_audit_interval_s: float = 5.0
   sysfs_cpu_online_path: str = "/sys/devices/system/cpu/online"
   full_hz: float = 10.0
   throttled_hz: float = 4.0
-  temp_warn_c: float = 78.0
-  temp_warn_clear_c: float = 74.0
-  temp_disable_c: float = 85.0
-  temp_disable_clear_c: float = 79.0
+  max_duty_cycle: float = 0.25
+  temp_warn_c: float = 75.0
+  temp_warn_clear_c: float = 71.0
+  temp_disable_c: float = 82.0
+  temp_disable_clear_c: float = 76.0
   infer_throttle_ms: float = 240.0
   infer_recover_ms: float = 200.0
   infer_disable_ms: float = 360.0
@@ -1673,6 +2134,17 @@ class WatchdogConfig:
   modeld_drop_perc_disable: float = 5.0
   modeld_drops_warn: int = 2
   modeld_drops_disable: int = 5
+  modeld_frame_age_warn: int = 3
+  modeld_frame_age_disable: int = 6
+  cpu_usage_warn_perc: float = 72.0
+  cpu_usage_warn_clear_perc: float = 65.0
+  cpu_usage_disable_perc: float = 85.0
+  cpu_usage_disable_clear_perc: float = 74.0
+  core4_usage_warn_perc: float = 78.0
+  core4_usage_disable_perc: float = 90.0
+  critical_core_warn_perc: float = 78.0
+  critical_core_disable_perc: float = 90.0
+  lag_disable_hold_s: float = 60.0
   recovery_hold_s: float = 5.0
   disable_recovery_hold_s: float = 10.0
 
@@ -1713,6 +2185,8 @@ class ComputeWatchdog:
     self._high_infer_streak: int = 0
     self._healthy_since_ts: float | None = None
     self._last_infer_ms: float = 0.0
+    self._duty_infer_ms: float = 0.0
+    self._last_frame_mono_ts: float = -1.0
     self._last_health: HealthSnapshot = HealthSnapshot()
     self.isolation_applied: bool = False
     self.isolation_detail: str = "not_applied"
@@ -1720,6 +2194,30 @@ class ComputeWatchdog:
     self._preferred_cores_pinned: bool = False
     self._isolation_requested: bool = False
     self._last_repin_check_ts: float = -1e9
+    self._last_thread_audit_ts: float = -1e9
+    self._lag_disable_until_ts: float = -1e9
+    self.sched_idle_applied: bool = False
+    self.ionice_idle_applied: bool = False
+
+  @staticmethod
+  def _list_other_thread_tids(proc_task_dir: str = "/proc/self/task") -> list[int]:
+    """Return integer Linux thread IDs belonging to this process excluding the calling thread."""
+    task_root = Path(proc_task_dir)
+    if not task_root.is_dir():
+      return []
+    self_tid = os.gettid() if hasattr(os, "gettid") else -1
+    tids: list[int] = []
+    try:
+      for entry in task_root.iterdir():
+        try:
+          tid = int(entry.name)
+        except ValueError:
+          continue
+        if tid != self_tid:
+          tids.append(tid)
+    except OSError:
+      return []
+    return sorted(tids)
 
   @property
   def mode(self) -> WatchdogMode:
@@ -1769,12 +2267,21 @@ class ComputeWatchdog:
     return chosen
 
   def _try_pin_cores(self, chosen: list[int], fallback_pool: set[int]) -> tuple[bool, tuple[int, ...], str]:
-    """Apply `os.sched_setaffinity` safely, falling back gracefully on hotplug race `OSError`."""
+    """Apply `os.sched_setaffinity` safely across calling thread + all sibling worker threads."""
     if not chosen or not hasattr(os, "sched_setaffinity"):
       return False, (), "affinity=unsupported_os"
 
+    def _pin_siblings(cpu_mask: set[int]) -> None:
+      for tid in self._list_other_thread_tids():
+        try:
+          os.sched_setaffinity(tid, cpu_mask)
+        except OSError:
+          pass
+
     try:
-      os.sched_setaffinity(0, set(chosen))
+      mask = set(chosen)
+      os.sched_setaffinity(0, mask)
+      _pin_siblings(mask)
       return True, tuple(chosen), f"affinity={chosen}"
     except OSError as exc:
       # Hotplug race: a core may have just gone offline; retry with remaining online cores
@@ -1782,14 +2289,57 @@ class ComputeWatchdog:
       if remaining:
         retry = remaining[-min(2, len(remaining)):]
         try:
-          os.sched_setaffinity(0, set(retry))
+          mask = set(retry)
+          os.sched_setaffinity(0, mask)
+          _pin_siblings(mask)
           return True, tuple(retry), f"affinity_fallback={retry}"
         except OSError as retry_exc:
           return False, (), f"affinity_err={retry_exc}"
       return False, (), f"affinity_err={exc}"
 
+  def _apply_sched_and_prio_to_tids(self, tids: Sequence[int]) -> None:
+    """Enforce `SCHED_IDLE`, `nice`, and `IONICE_CLASS_IDLE` on sibling threads."""
+    use_sched = self.config.use_sched_idle and hasattr(os, "sched_setscheduler") and hasattr(os, "SCHED_IDLE")
+    sched_param = os.sched_param(0) if use_sched else None
+    has_setpriority = hasattr(os, "setpriority") and hasattr(os, "PRIO_PROCESS")
+    nice_val = int(self.config.nice_increment)
+    for tid in tids:
+      if use_sched and sched_param is not None:
+        try:
+          os.sched_setscheduler(tid, os.SCHED_IDLE, sched_param)
+        except OSError:
+          pass
+      if has_setpriority:
+        try:
+          os.setpriority(os.PRIO_PROCESS, tid, nice_val)
+        except OSError:
+          pass
+      if self.config.use_ionice_idle:
+        _linux_set_ionice_idle(tid)
+
+  def audit_thread_isolation(self, timestamp_s: float | None = None) -> int:
+    """Re-verify affinity, `SCHED_IDLE`, `nice`, and `ionice` across all `/proc/self/task/*` threads.
+
+    Catches late-spawned worker threads (e.g., ONNX Runtime, ZMQ I/O, HUD threads) even after
+    preferred cores are already pinned. Returns the number of sibling threads audited.
+    """
+    now_s = timestamp_s if timestamp_s is not None else time.monotonic()
+    self._last_thread_audit_ts = now_s
+    tids = self._list_other_thread_tids()
+    if not tids:
+      return 0
+    if self.pinned_cores and hasattr(os, "sched_setaffinity"):
+      mask = set(self.pinned_cores)
+      for tid in tids:
+        try:
+          os.sched_setaffinity(tid, mask)
+        except OSError:
+          pass
+    self._apply_sched_and_prio_to_tids(tids)
+    return len(tids)
+
   def repin_cpu_cores(self, timestamp_s: float | None = None) -> bool:
-    """Re-attempt pinning to preferred Gold cores (e.g. when AGNOS brings cores 4-7 online onroad)."""
+    """Re-attempt pinning to preferred cores and re-apply `SCHED_IDLE`/`nice`/`ionice`."""
     now_s = timestamp_s if timestamp_s is not None else time.monotonic()
     self._last_repin_check_ts = now_s
     if not hasattr(os, "sched_setaffinity") or not hasattr(os, "sched_getaffinity"):
@@ -1803,7 +2353,7 @@ class ComputeWatchdog:
       return False
 
     requested = set(self.config.cpu_cores)
-    # Only promote if the new selection improves overlap with preferred Gold cores
+    # Only promote if the new selection improves overlap with preferred cores
     cur_overlap = len(set(self.pinned_cores) & requested)
     new_overlap = len(set(chosen) & requested)
     if self.pinned_cores and new_overlap <= cur_overlap:
@@ -1817,14 +2367,26 @@ class ComputeWatchdog:
       self._preferred_cores_pinned = bool(requested) and requested.issubset(set(pinned_tuple))
       self.isolation_applied = True
       self.isolation_detail = detail
+      if self.config.use_sched_idle and hasattr(os, "sched_setscheduler") and hasattr(os, "SCHED_IDLE"):
+        try:
+          os.sched_setscheduler(0, os.SCHED_IDLE, os.sched_param(0))
+          self.sched_idle_applied = True
+        except OSError:
+          pass
+      if self.config.use_ionice_idle and _linux_set_ionice_idle(0):
+        self.ionice_idle_applied = True
+      self._apply_sched_and_prio_to_tids(self._list_other_thread_tids())
     return ok
 
   def apply_cpu_isolation(self) -> tuple[bool, str]:
-    """Pin process to online non-modeld Kryo 385 CPU cores and lower priority (`os.nice(10)`)."""
+    """Pin all process threads to isolated non-critical Silver core + `SCHED_IDLE` + `nice(19)` + `ionice`."""
     self._isolation_requested = True
     notes: list[str] = []
     pinned = False
     niced = False
+    sched_idle_ok = False
+    ionice_ok = False
+    sibling_tids = self._list_other_thread_tids()
 
     if hasattr(os, "sched_setaffinity") and hasattr(os, "sched_getaffinity"):
       try:
@@ -1843,6 +2405,21 @@ class ComputeWatchdog:
     else:
       notes.append("affinity=unsupported_os")
 
+    if self.config.use_sched_idle and hasattr(os, "sched_setscheduler") and hasattr(os, "SCHED_IDLE"):
+      try:
+        param = os.sched_param(0)
+        os.sched_setscheduler(0, os.SCHED_IDLE, param)
+        for tid in sibling_tids:
+          try:
+            os.sched_setscheduler(tid, os.SCHED_IDLE, param)
+          except OSError:
+            pass
+        sched_idle_ok = True
+        self.sched_idle_applied = True
+        notes.append("sched=SCHED_IDLE")
+      except OSError as exc:
+        notes.append(f"sched_idle_err={exc}")
+
     if hasattr(os, "nice"):
       try:
         current_nice = os.nice(0)
@@ -1851,6 +2428,12 @@ class ComputeWatchdog:
           new_nice = os.nice(delta)
         else:
           new_nice = current_nice
+        if hasattr(os, "setpriority") and hasattr(os, "PRIO_PROCESS"):
+          for tid in sibling_tids:
+            try:
+              os.setpriority(os.PRIO_PROCESS, tid, int(self.config.nice_increment))
+            except OSError:
+              pass
         niced = True
         notes.append(f"nice={new_nice}")
       except OSError as exc:
@@ -1858,20 +2441,43 @@ class ComputeWatchdog:
     else:
       notes.append("nice=unsupported_os")
 
-    self.isolation_applied = pinned or niced
+    if self.config.use_ionice_idle:
+      if _linux_set_ionice_idle(0):
+        ionice_ok = True
+        self.ionice_idle_applied = True
+        for tid in sibling_tids:
+          _linux_set_ionice_idle(tid)
+        notes.append("ionice=IDLE")
+
+    self.isolation_applied = pinned or niced or sched_idle_ok or ionice_ok
     self.isolation_detail = ", ".join(notes)
     return self.isolation_applied, self.isolation_detail
 
-  def should_run_frame(self, timestamp_s: float) -> bool:
-    """Rate-limit inference strictly to the watchdog's active frequency."""
+  def effective_min_interval_s(self, *, requested_hz: float | None = None) -> float:
+    """Compute minimum inter-frame interval enforcing both target Hz and max CPU duty cycle."""
+    if self._mode == WatchdogMode.DISABLED:
+      return math.inf
+    hz = self.target_hz
+    if requested_hz is not None and requested_hz > 0.0:
+      hz = min(hz, float(requested_hz))
+    if hz <= 0.0:
+      return math.inf
+    min_dt = 1.0 / hz
+    eff_infer_ms = max(self._last_infer_ms, self._duty_infer_ms)
+    if self.config.max_duty_cycle > 0.0 and eff_infer_ms > 0.0:
+      duty_dt = (eff_infer_ms / 1000.0) / self.config.max_duty_cycle
+      min_dt = max(min_dt, duty_dt)
+    return min_dt
+
+  def should_run_frame(self, timestamp_s: float, *, requested_hz: float | None = None) -> bool:
+    """Rate-limit inference strictly to active frequency and hard CPU duty-cycle ceiling."""
     if self._mode == WatchdogMode.DISABLED:
       return False
-    hz = self.target_hz
-    if hz <= 0.0:
+    min_dt = self.effective_min_interval_s(requested_hz=requested_hz)
+    if not math.isfinite(min_dt):
       return False
     if self._last_run_ts is None:
       return True
-    min_dt = 1.0 / hz
     return (timestamp_s - self._last_run_ts) >= (min_dt - 1e-4)
 
   def mark_frame_started(self, timestamp_s: float) -> None:
@@ -1883,21 +2489,24 @@ class ComputeWatchdog:
     health: HealthSnapshot | None = None,
     infer_ms: float | None = None,
     timestamp_s: float | None = None,
+    vision_frame_ts_s: float | None = None,
   ) -> WatchdogStatus:
-    """Evaluate thermal, `modeld`, and latency signals to update the throttle state machine."""
+    """Evaluate thermal, `modeld`, critical-core CPU, and latency signals to update the throttle FSM."""
     now_s = timestamp_s if timestamp_s is not None else (
       health.timestamp_s if (health is not None and health.timestamp_s > 0.0) else time.monotonic()
     )
-    if (
-      self._isolation_requested
-      and not self._preferred_cores_pinned
-      and (now_s - self._last_repin_check_ts) >= self.config.repin_interval_s
-    ):
-      self.repin_cpu_cores(now_s)
+    if self._isolation_requested:
+      if not self._preferred_cores_pinned and (now_s - self._last_repin_check_ts) >= self.config.repin_interval_s:
+        self.repin_cpu_cores(now_s)
+      if (now_s - self._last_thread_audit_ts) >= self.config.thread_audit_interval_s:
+        self.audit_thread_isolation(now_s)
     if health is not None:
       self._last_health = health
+    if vision_frame_ts_s is not None and math.isfinite(float(vision_frame_ts_s)):
+      self._last_frame_mono_ts = float(vision_frame_ts_s)
     if infer_ms is not None:
       self._last_infer_ms = float(infer_ms)
+      self._duty_infer_ms = float(infer_ms)
       if self._last_infer_ms > self.config.infer_disable_ms:
         self._high_infer_streak += 1
       else:
@@ -1906,6 +2515,27 @@ class ComputeWatchdog:
     h = self._last_health
     disable_reasons: list[str] = []
     throttle_reasons: list[str] = []
+
+    if h.selfdrived_lagging:
+      self._lag_disable_until_ts = max(self._lag_disable_until_ts, now_s + self.config.lag_disable_hold_s)
+      disable_reasons.append("selfdrived_lagging")
+    elif now_s < self._lag_disable_until_ts:
+      disable_reasons.append(f"selfdrived_lag_cooldown({self._lag_disable_until_ts - now_s:.0f}s)")
+
+    if h.cpu_usage_perc >= self.config.cpu_usage_disable_perc:
+      disable_reasons.append(f"cpu_usage={h.cpu_usage_perc:.0f}%>={self.config.cpu_usage_disable_perc:.0f}%")
+    elif h.core4_usage_perc >= self.config.core4_usage_disable_perc:
+      disable_reasons.append(f"core4_usage={h.core4_usage_perc:.0f}%>={self.config.core4_usage_disable_perc:.0f}%")
+    elif h.critical_core_max_perc >= self.config.critical_core_disable_perc:
+      cid = h.critical_core_max_id if h.critical_core_max_id >= 0 else 4
+      disable_reasons.append(f"core{cid}_usage={h.critical_core_max_perc:.0f}%>={self.config.critical_core_disable_perc:.0f}%")
+    elif h.cpu_usage_perc >= self.config.cpu_usage_warn_perc:
+      throttle_reasons.append(f"cpu_usage={h.cpu_usage_perc:.0f}%>={self.config.cpu_usage_warn_perc:.0f}%")
+    elif h.core4_usage_perc >= self.config.core4_usage_warn_perc:
+      throttle_reasons.append(f"core4_usage={h.core4_usage_perc:.0f}%>={self.config.core4_usage_warn_perc:.0f}%")
+    elif h.critical_core_max_perc >= self.config.critical_core_warn_perc:
+      cid = h.critical_core_max_id if h.critical_core_max_id >= 0 else 4
+      throttle_reasons.append(f"core{cid}_usage={h.critical_core_max_perc:.0f}%>={self.config.critical_core_warn_perc:.0f}%")
 
     if h.cpu_temp_c >= self.config.temp_disable_c:
       disable_reasons.append(f"cpu_temp={h.cpu_temp_c:.1f}C>={self.config.temp_disable_c:.0f}C")
@@ -1916,17 +2546,21 @@ class ComputeWatchdog:
       h.modeld_dropped_frames >= self.config.modeld_drops_disable
       or h.modeld_frame_drop_perc >= self.config.modeld_drop_perc_disable
       or h.modeld_exec_ms >= self.config.modeld_exec_disable_ms
+      or h.modeld_frame_age >= self.config.modeld_frame_age_disable
     ):
       disable_reasons.append(
-        f"modeld_overload(drops={h.modeld_dropped_frames},drop%={h.modeld_frame_drop_perc:.1f},exec={h.modeld_exec_ms:.1f}ms)"
+        f"modeld_overload(drops={h.modeld_dropped_frames},age={h.modeld_frame_age},"
+        f"drop%={h.modeld_frame_drop_perc:.1f},exec={h.modeld_exec_ms:.1f}ms)"
       )
     elif (
       h.modeld_dropped_frames >= self.config.modeld_drops_warn
       or h.modeld_frame_drop_perc >= self.config.modeld_drop_perc_warn
       or h.modeld_exec_ms >= self.config.modeld_exec_warn_ms
+      or h.modeld_frame_age >= self.config.modeld_frame_age_warn
     ):
       throttle_reasons.append(
-        f"modeld_pressure(drops={h.modeld_dropped_frames},drop%={h.modeld_frame_drop_perc:.1f},exec={h.modeld_exec_ms:.1f}ms)"
+        f"modeld_pressure(drops={h.modeld_dropped_frames},age={h.modeld_frame_age},"
+        f"drop%={h.modeld_frame_drop_perc:.1f},exec={h.modeld_exec_ms:.1f}ms)"
       )
 
     if self._high_infer_streak >= self.config.sustained_disable_frames:
@@ -1949,10 +2583,16 @@ class ComputeWatchdog:
       # Hysteresis recovery checks
       if self._mode == WatchdogMode.DISABLED:
         can_recover_from_disable = (
-          h.cpu_temp_c <= self.config.temp_disable_clear_c
+          now_s >= self._lag_disable_until_ts
+          and not h.selfdrived_lagging
+          and h.cpu_usage_perc <= self.config.cpu_usage_disable_clear_perc
+          and h.core4_usage_perc < self.config.core4_usage_warn_perc
+          and h.critical_core_max_perc < self.config.critical_core_warn_perc
+          and h.cpu_temp_c <= self.config.temp_disable_clear_c
           and h.modeld_dropped_frames < self.config.modeld_drops_warn
           and h.modeld_frame_drop_perc < self.config.modeld_drop_perc_warn
           and h.modeld_exec_ms < self.config.modeld_exec_warn_ms
+          and h.modeld_frame_age < self.config.modeld_frame_age_warn
         )
         if can_recover_from_disable:
           if self._healthy_since_ts is None:
@@ -1961,17 +2601,25 @@ class ComputeWatchdog:
             self._mode = WatchdogMode.THROTTLED_4HZ
             self._reason = "recovering_from_disable"
             self._high_infer_streak = 0
+            # Reset infer streak/last_infer_ms so recovery gate can evaluate fresh frames,
+            # while PRESERVING _duty_infer_ms so duty-cycle limiting is never defeated on recovery!
             self._last_infer_ms = 0.0
             self._healthy_since_ts = now_s
         else:
           self._healthy_since_ts = None
       elif self._mode == WatchdogMode.THROTTLED_4HZ:
         can_recover_full = (
-          h.cpu_temp_c <= self.config.temp_warn_clear_c
+          now_s >= self._lag_disable_until_ts
+          and not h.selfdrived_lagging
+          and h.cpu_usage_perc <= self.config.cpu_usage_warn_clear_perc
+          and h.core4_usage_perc < self.config.core4_usage_warn_perc
+          and h.critical_core_max_perc < self.config.critical_core_warn_perc
+          and h.cpu_temp_c <= self.config.temp_warn_clear_c
           and self._last_infer_ms <= self.config.infer_recover_ms
           and h.modeld_dropped_frames < self.config.modeld_drops_warn
           and h.modeld_frame_drop_perc < self.config.modeld_drop_perc_warn
           and h.modeld_exec_ms < self.config.modeld_exec_warn_ms
+          and h.modeld_frame_age < self.config.modeld_frame_age_warn
         )
         if can_recover_full:
           if self._healthy_since_ts is None:
@@ -1996,6 +2644,7 @@ class ComputeWatchdog:
       healthy=self._mode == WatchdogMode.FULL_10HZ,
       reason=self._reason,
       timestamp_s=now_s,
+      vision_frame_ts_s=self._last_frame_mono_ts,
     )
 
 
@@ -2020,6 +2669,7 @@ class SignVisionPipeline:
     self._last_detections: list[VisionDetection] = []
     self._last_status: WatchdogStatus = WatchdogStatus()
     self._last_visibility_flags: dict[str, bool] = {"snow_glare": False, "wet_glare": False}
+    self._nv12_scratch: _Nv12Scratch | None = None
 
     if (
       self.stage1.config.active_classes is None
@@ -2048,6 +2698,12 @@ class SignVisionPipeline:
     self._last_detections = []
     self._last_visibility_flags = {"snow_glare": False, "wet_glare": False}
 
+  def _get_nv12_scratch(self, out_hw: tuple[int, int]) -> _Nv12Scratch:
+    out_h, out_w = max(1, int(out_hw[0])), max(1, int(out_hw[1]))
+    if self._nv12_scratch is None or self._nv12_scratch.out_h != out_h or self._nv12_scratch.out_w != out_w:
+      self._nv12_scratch = _Nv12Scratch(out_h, out_w)
+    return self._nv12_scratch
+
   def process_frame(
     self,
     rgb_frame: np.ndarray,
@@ -2057,22 +2713,25 @@ class SignVisionPipeline:
     health: HealthSnapshot | None = None,
     *,
     force_run: bool = False,
+    requested_hz: float | None = None,
+    watchdog_timestamp_s: float | None = None,
   ) -> tuple[list[VisionDetection], WatchdogStatus]:
     """Process one narrow-camera RGB frame through watchdog, horizon crop, Stage 1/2, and tracker."""
     ts = float(timestamp) if timestamp is not None else time.monotonic()
+    wd_ts = float(watchdog_timestamp_s) if watchdog_timestamp_s is not None else ts
 
     # Pre-check watchdog health/thermals BEFORE consuming CPU inference cycles
-    pre_status = self.watchdog.update(health=health, timestamp_s=ts)
+    pre_status = self.watchdog.update(health=health, timestamp_s=wd_ts)
     if pre_status.mode == WatchdogMode.DISABLED:
       self._last_detections = []
       self._last_status = pre_status
       return [], pre_status
 
-    if not force_run and not self.watchdog.should_run_frame(ts):
+    if not force_run and not self.watchdog.should_run_frame(wd_ts, requested_hz=requested_hz):
       self._last_status = pre_status
       return list(self._last_detections), pre_status
 
-    self.watchdog.mark_frame_started(ts)
+    self.watchdog.mark_frame_started(wd_ts)
     t0 = time.perf_counter()
 
     self._last_visibility_flags = estimate_frame_visibility_flags(rgb_frame)
@@ -2092,7 +2751,116 @@ class SignVisionPipeline:
     )
 
     elapsed_ms = (time.perf_counter() - t0) * 1000.0
-    post_status = self.watchdog.update(health=health, infer_ms=elapsed_ms, timestamp_s=ts)
+    post_status = self.watchdog.update(health=health, infer_ms=elapsed_ms, timestamp_s=wd_ts, vision_frame_ts_s=wd_ts)
+    if post_status.mode == WatchdogMode.DISABLED:
+      self._last_detections = []
+      self._last_status = post_status
+      return [], post_status
+
+    self._last_detections = tracked
+    self._last_status = post_status
+    return tracked, post_status
+
+  def process_nv12_frame(
+    self,
+    nv12_bytes: bytes | bytearray | memoryview | np.ndarray,
+    width: int,
+    height: int,
+    v_ego: float,
+    yaw_rate: float = 0.0,
+    timestamp: float | None = None,
+    health: HealthSnapshot | None = None,
+    *,
+    stride: int | None = None,
+    y_height: int | None = None,
+    force_run: bool = False,
+    requested_hz: float | None = None,
+    watchdog_timestamp_s: float | None = None,
+  ) -> tuple[list[VisionDetection], WatchdogStatus]:
+    """Zero-full-frame-RGB NV12 perception path with ION strip copy + fused NV12->NCHW."""
+    ts = float(timestamp) if timestamp is not None else time.monotonic()
+    wd_ts = float(watchdog_timestamp_s) if watchdog_timestamp_s is not None else ts
+
+    pre_status = self.watchdog.update(health=health, timestamp_s=wd_ts)
+    if pre_status.mode == WatchdogMode.DISABLED:
+      self._last_detections = []
+      self._last_status = pre_status
+      return [], pre_status
+
+    if not force_run and not self.watchdog.should_run_frame(wd_ts, requested_hz=requested_hz):
+      self._last_status = pre_status
+      return list(self._last_detections), pre_status
+
+    self.watchdog.mark_frame_started(wd_ts)
+    t0 = time.perf_counter()
+
+    y_2d, uv_2d, uv_height = _unpack_nv12_planes(nv12_bytes, width, height, stride=stride, y_height=y_height)
+
+    # 1. Raw Y/UV glare check directly on strided NV12 planes (zero RGB decode)
+    self._last_visibility_flags = estimate_nv12_visibility_flags(y_2d, uv_2d, uv_height)
+
+    # 2. Immediately snapshot ONLY the horizon band out of VisionIPC ION mmap (< 0.5 ms)
+    #    before Stage-1 runs so camerad ring-buffer rotation never tears Stage-2 crops.
+    crop_meta = self.cropper.compute_meta(frame_w=width, frame_h=height)
+    self.cropper.frame_width = crop_meta.frame_w
+    self.cropper.frame_height = crop_meta.frame_h
+    self.tracker.sync_camera_intrinsics(crop_meta.frame_w, crop_meta.frame_h)
+    pad_margin = max(16, int(round(crop_meta.roi_h * max(0.15, float(self.stage2.crop_pad_ratio) + 0.05))))
+    strip_y1 = max(0, crop_meta.roi_y1 - pad_margin)
+    strip_y2 = min(height, crop_meta.roi_y2 + pad_margin)
+    y_strip, uv_strip, strip_y_off = copy_nv12_roi_snapshot(y_2d, uv_2d, uv_height, strip_y1, strip_y2)
+    strip_uv_h = int(uv_strip.shape[0])
+    rel_y1 = crop_meta.roi_y1 - strip_y_off
+    rel_y2 = crop_meta.roi_y2 - strip_y_off
+
+    # 3. Fused zero-alloc NV12 -> NCHW for ONNX runners; RGB crop for custom Python test backends
+    stage1_hw = self.stage1.config.input_hw if self.stage1.config is not None else COMMA4_STAGE1_INPUT_HW
+    if self.stage1._backend is None and self.stage1._runner is not None:
+      scratch = self._get_nv12_scratch(stage1_hw)
+      nchw = nv12_subrect_to_nchw_into(
+        y_strip,
+        uv_strip,
+        strip_uv_h,
+        crop_meta.roi_x1,
+        rel_y1,
+        crop_meta.roi_x2,
+        rel_y2,
+        scratch=scratch,
+      )
+      raw_dets = self.stage1.detect_nchw(nchw, crop_meta)
+    else:
+      crop_rgb = _nv12_planes_subrect_to_rgb(
+        y_strip,
+        uv_strip,
+        strip_uv_h,
+        crop_meta.roi_x1,
+        rel_y1,
+        crop_meta.roi_x2,
+        rel_y2,
+        out_hw=stage1_hw,
+      )
+      raw_dets = self.stage1.detect(crop_rgb, crop_meta)
+
+    # 4. Native full-res Stage-2 crops decoded strictly from our copied horizon strip
+    refined_dets = self.stage2.refine_detections_from_nv12_planes(
+      y_strip,
+      uv_strip,
+      strip_y_offset=strip_y_off,
+      width=width,
+      height=height,
+      raw_detections=raw_dets,
+    )
+    tracked = self.tracker.update(
+      refined_dets,
+      v_ego=float(v_ego),
+      yaw_rate=float(yaw_rate),
+      timestamp_s=ts,
+      frame_w=crop_meta.frame_w,
+      frame_h=crop_meta.frame_h,
+    )
+
+    elapsed_ms = (time.perf_counter() - t0) * 1000.0
+    post_status = self.watchdog.update(health=health, infer_ms=elapsed_ms, timestamp_s=wd_ts, vision_frame_ts_s=wd_ts)
     if post_status.mode == WatchdogMode.DISABLED:
       self._last_detections = []
       self._last_status = post_status
@@ -2174,20 +2942,27 @@ class VisionIpcRunner:
     self._connected = False
     return False
 
-  def recv_rgb(self) -> tuple[np.ndarray | None, float]:
-    """Receive one NV12 narrow-road frame from VisionIPC and convert to RGB."""
+  def recv_nv12(self) -> tuple[Any | None, int, int, int, int, float]:
+    """Receive one raw NV12 narrow-road frame from VisionIPC without converting to RGB."""
     if not self._connected or self._client is None:
-      return None, time.monotonic()
+      return None, 0, 0, 0, 0, time.monotonic()
     buf = self._client.recv()
     if buf is None:
-      return None, time.monotonic()
+      return None, 0, 0, 0, 0, time.monotonic()
 
     ts_eof = getattr(self._client, "timestamp_eof", 0)
     ts_s = float(ts_eof) * 1e-9 if ts_eof else time.monotonic()
     stride = int(getattr(buf, "stride", 0)) or _align_up(self.frame_width, 128)
     y_height = int(getattr(buf, "uv_offset", 0)) // max(1, stride) if getattr(buf, "uv_offset", 0) else _align_up(self.frame_height, 32)
     raw = buf.data if hasattr(buf, "data") else buf
-    rgb = nv12_to_rgb(raw, self.frame_width, self.frame_height, stride=stride, y_height=y_height)
+    return raw, self.frame_width, self.frame_height, stride, y_height, ts_s
+
+  def recv_rgb(self) -> tuple[np.ndarray | None, float]:
+    """Receive one NV12 narrow-road frame from VisionIPC and convert to RGB."""
+    raw, w, h, stride, y_height, ts_s = self.recv_nv12()
+    if raw is None:
+      return None, ts_s
+    rgb = nv12_to_rgb(raw, w, h, stride=stride, y_height=y_height)
     return rgb, ts_s
 
   def step(
@@ -2197,14 +2972,322 @@ class VisionIpcRunner:
     yaw_rate: float = 0.0,
     health: HealthSnapshot | None = None,
     return_frame: bool = False,
+    requested_hz: float | None = None,
+    now_s: float | None = None,
   ) -> tuple[list[VisionDetection], WatchdogStatus, np.ndarray | None]:
-    """Poll one frame from VisionIPC and run the CPU-isolated sign pipeline."""
-    rgb, ts_s = self.recv_rgb()
-    if rgb is None:
-      status = self.pipeline.watchdog.update(health=health, timestamp_s=ts_s)
+    """Check watchdog & duty-cycle gate FIRST, then decode only horizon/crop slices from VisionIPC."""
+    ts_now = float(now_s) if now_s is not None else (
+      health.timestamp_s if (health is not None and health.timestamp_s > 0.0) else time.monotonic()
+    )
+    pre_status = self.pipeline.watchdog.update(health=health, timestamp_s=ts_now)
+    if pre_status.mode == WatchdogMode.DISABLED:
+      self.pipeline._last_detections = []
+      self.pipeline._last_status = pre_status
+      return [], pre_status, None
+
+    if not self.pipeline.watchdog.should_run_frame(ts_now, requested_hz=requested_hz):
+      self.pipeline._last_status = pre_status
+      return list(self.pipeline.last_detections), pre_status, None
+
+    raw, w, h, stride, y_height, ts_s = self.recv_nv12()
+    if raw is None:
+      status = self.pipeline.watchdog.update(health=health, timestamp_s=ts_now)
       return self.pipeline.last_detections, status, None
-    dets, status = self.pipeline.process_frame(rgb, v_ego=v_ego, yaw_rate=yaw_rate, timestamp=ts_s, health=health)
-    return dets, status, (rgb if return_frame else None)
+
+    dets, status = self.pipeline.process_nv12_frame(
+      raw,
+      w,
+      h,
+      v_ego=v_ego,
+      yaw_rate=yaw_rate,
+      timestamp=ts_s,
+      health=health,
+      stride=stride,
+      y_height=y_height,
+      force_run=True,
+      watchdog_timestamp_s=ts_now,
+    )
+    hud_rgb = None
+    if return_frame:
+      # Half-res direct NV12 decode for Wi-Fi HUD (4x less RAM/CPU & faster JPEG)
+      hud_rgb = nv12_subrect_to_rgb(
+        raw, w, h, 0, 0, w, h, out_hw=(max(1, h // 2), max(1, w // 2)), stride=stride, y_height=y_height,
+      )
+    return dets, status, hud_rgb
+
+
+def _vision_worker_main(conn: Any, cfg: dict[str, Any]) -> None:
+  """Isolated child process (`spawn`) owning ALL ONNX Runtime + VisionIPC work strictly on Core 2."""
+  try:
+    from setproctitle import setproctitle  # type: ignore[import-not-found]
+    setproctitle("anticipated.vision_worker")
+  except Exception:
+    pass
+
+  # CRITICAL: Apply Core {2} + SCHED_IDLE + nice(19) + IONICE_CLASS_IDLE BEFORE importing onnxruntime!
+  wd_cfg = cfg.get("watchdog_config")
+  watchdog = ComputeWatchdog(wd_cfg if isinstance(wd_cfg, WatchdogConfig) else WatchdogConfig())
+  watchdog.apply_cpu_isolation()
+
+  # Disable Python cyclic GC in the inference worker; collect only between frames when idle
+  gc.disable()
+
+  startup_stagger_s = max(0.0, float(cfg.get("startup_stagger_s", 5.0)))
+  stagger_until = time.monotonic() + startup_stagger_s
+  while time.monotonic() < stagger_until:
+    try:
+      if conn.poll(0.05):
+        msg = conn.recv()
+        if isinstance(msg, dict) and msg.get("cmd") == "stop":
+          return
+    except (EOFError, BrokenPipeError, OSError):
+      return
+
+  stage1_cfg = cfg.get("stage1_config")
+  stage2_cfg = cfg.get("stage2_config")
+  stage1 = Stage1Detector(config=stage1_cfg if isinstance(stage1_cfg, Stage1Config) else Stage1Config())
+  stage2 = Stage2CropClassifier(config=stage2_cfg if isinstance(stage2_cfg, Stage2Config) else Stage2Config(auto_discover=False))
+  pipeline = SignVisionPipeline(stage1=stage1, stage2=stage2, watchdog=watchdog, apply_isolation=True)
+  runner = VisionIpcRunner(pipeline=pipeline, server_name=str(cfg.get("server_name", "camerad")))
+
+  last_gc_ts = time.monotonic()
+  connect_retry_ts = 0.0
+
+  try:
+    while True:
+      if not conn.poll(0.05):
+        now_idle = time.monotonic()
+        if (now_idle - last_gc_ts) >= 15.0:
+          gc.collect(0)
+          last_gc_ts = now_idle
+        continue
+
+      latest_cmd: dict[str, Any] | None = None
+      while conn.poll(0):
+        item = conn.recv()
+        if isinstance(item, dict):
+          if item.get("cmd") == "stop":
+            return
+          latest_cmd = item
+
+      if latest_cmd is None:
+        continue
+
+      now_s = float(latest_cmd.get("now_s", time.monotonic()))
+      new_phase = latest_cmd.get("phase")
+      if new_phase is not None and pipeline.stage1 is not None:
+        pipeline.stage1.config.phase = max(1, min(3, int(new_phase)))
+
+      health = latest_cmd.get("health")
+      v_ego = float(latest_cmd.get("v_ego", 0.0))
+      yaw_rate = float(latest_cmd.get("yaw_rate", 0.0))
+      requested_hz = latest_cmd.get("requested_hz")
+      return_frame = bool(latest_cmd.get("return_frame", False))
+
+      if not runner.connected and now_s >= connect_retry_ts:
+        runner.connect(timeout_s=0.1)
+        connect_retry_ts = now_s + 1.0
+
+      if runner.connected:
+        dets, status, hud_rgb = runner.step(
+          v_ego=v_ego,
+          yaw_rate=yaw_rate,
+          health=health,
+          return_frame=return_frame,
+          requested_hz=requested_hz,
+          now_s=now_s,
+        )
+      else:
+        status = pipeline.watchdog.update(health=health, timestamp_s=now_s)
+        dets = []
+        hud_rgb = None
+
+      conn.send(
+        {
+          "detections": dets,
+          "watchdog": status,
+          "vis_flags": pipeline.last_visibility_flags,
+          "hud_rgb": hud_rgb,
+          "vision_frame_ts_s": status.vision_frame_ts_s,
+          "pid": os.getpid(),
+          "isolation_detail": watchdog.isolation_detail,
+        }
+      )
+  except (EOFError, BrokenPipeError, OSError, KeyboardInterrupt):
+    return
+  finally:
+    try:
+      conn.close()
+    except Exception:
+      pass
+
+
+class VisionWorkerProcess:
+  """Parent-side non-blocking controller for the spawned `anticipated.vision_worker` child process.
+
+  Keeps `onnxruntime`, ONNX model weights, and VisionIPC completely out of the 10 Hz `anticipated`
+  parent process so parent tick latency stays `< 2 ms` and any worker OOM/crash degrades cleanly.
+  """
+
+  def __init__(
+    self,
+    *,
+    stage1_config: Stage1Config | None = None,
+    stage2_config: Stage2Config | None = None,
+    watchdog_config: WatchdogConfig | None = None,
+    startup_stagger_s: float = 5.0,
+    server_name: str = "camerad",
+  ) -> None:
+    self.stage1_config = stage1_config or Stage1Config()
+    self.stage2_config = stage2_config or Stage2Config(auto_discover=False)
+    self.watchdog_config = watchdog_config or WatchdogConfig()
+    self.startup_stagger_s = max(0.0, float(startup_stagger_s))
+    self.server_name = str(server_name)
+    self._proc: Any = None
+    self._parent_conn: Any = None
+    self._started: bool = False
+    self._inflight: bool = False
+    self._last_send_ts: float = -1e9
+    self.last_detections: list[VisionDetection] = []
+    self.last_status: WatchdogStatus = WatchdogStatus()
+    self.last_visibility_flags: dict[str, bool] = {"snow_glare": False, "wet_glare": False}
+    self.worker_pid: int | None = None
+
+  def start(self) -> bool:
+    """Spawn the isolated child vision worker process."""
+    if self._proc is not None and self._proc.is_alive():
+      return True
+    ctx = multiprocessing.get_context("spawn")
+    parent_conn, child_conn = ctx.Pipe(duplex=True)
+    worker_cfg = {
+      "stage1_config": self.stage1_config,
+      "stage2_config": self.stage2_config,
+      "watchdog_config": self.watchdog_config,
+      "startup_stagger_s": self.startup_stagger_s,
+      "server_name": self.server_name,
+    }
+    proc = ctx.Process(
+      target=_vision_worker_main,
+      args=(child_conn, worker_cfg),
+      name="anticipated.vision_worker",
+      daemon=True,
+    )
+    proc.start()
+    child_conn.close()
+    self._proc = proc
+    self._parent_conn = parent_conn
+    self._started = True
+    self._inflight = False
+    self.worker_pid = proc.pid
+    return True
+
+  @property
+  def is_alive(self) -> bool:
+    return self._proc is not None and bool(self._proc.is_alive())
+
+  def step(
+    self,
+    *,
+    v_ego: float,
+    yaw_rate: float = 0.0,
+    health: HealthSnapshot | None = None,
+    requested_hz: float | None = None,
+    return_frame: bool = False,
+    phase: int | None = None,
+    now_s: float | None = None,
+  ) -> tuple[list[VisionDetection], WatchdogStatus, dict[str, bool], np.ndarray | None]:
+    """Non-blocking poll + command dispatch for the 10 Hz parent daemon loop."""
+    ts = float(now_s) if now_s is not None else time.monotonic()
+    hud_rgb: np.ndarray | None = None
+
+    if not self._started:
+      self.start()
+
+    # Drain all available results from worker first (strictly non-blocking)
+    if self._parent_conn is not None:
+      try:
+        while self._parent_conn.poll(0):
+          res = self._parent_conn.recv()
+          if isinstance(res, dict):
+            self._inflight = False
+            self.last_detections = list(res.get("detections") or [])
+            wd = res.get("watchdog")
+            if isinstance(wd, WatchdogStatus):
+              self.last_status = wd
+            vf = res.get("vis_flags")
+            if isinstance(vf, dict):
+              self.last_visibility_flags = {
+                "snow_glare": bool(vf.get("snow_glare", False)),
+                "wet_glare": bool(vf.get("wet_glare", False)),
+              }
+            if res.get("hud_rgb") is not None:
+              hud_rgb = res["hud_rgb"]
+            if res.get("pid") is not None:
+              self.worker_pid = int(res["pid"])
+      except (EOFError, BrokenPipeError, OSError):
+        self._inflight = False
+
+    if not self.is_alive:
+      self.last_detections = []
+      self.last_status = WatchdogStatus(
+        mode=WatchdogMode.DISABLED,
+        target_hz=0.0,
+        cpu_temp_c=health.cpu_temp_c if health is not None else 0.0,
+        healthy=False,
+        reason="vision_worker_exited",
+        timestamp_s=ts,
+        vision_frame_ts_s=-1.0,
+      )
+      return [], self.last_status, dict(self.last_visibility_flags), None
+
+    # Send next command ONLY when worker finished previous tick (or after 0.25 s heartbeat)
+    # so the OS pipe buffer can never fill and block the 10 Hz parent loop.
+    if self._parent_conn is not None and (not self._inflight or (ts - self._last_send_ts) >= 0.25):
+      try:
+        self._parent_conn.send(
+          {
+            "cmd": "tick",
+            "v_ego": float(v_ego),
+            "yaw_rate": float(yaw_rate),
+            "health": health,
+            "requested_hz": requested_hz,
+            "return_frame": bool(return_frame),
+            "phase": phase,
+            "now_s": ts,
+          }
+        )
+        self._inflight = True
+        self._last_send_ts = ts
+      except (BrokenPipeError, OSError):
+        self._inflight = False
+
+    return list(self.last_detections), self.last_status, dict(self.last_visibility_flags), hud_rgb
+
+  def stop(self, timeout_s: float = 2.0) -> None:
+    """Gracefully shut down the isolated vision worker process."""
+    conn = self._parent_conn
+    proc = self._proc
+    self._parent_conn = None
+    self._proc = None
+    self._started = False
+    self._inflight = False
+    if conn is not None:
+      try:
+        conn.send({"cmd": "stop"})
+      except Exception:
+        pass
+      try:
+        conn.close()
+      except Exception:
+        pass
+    if proc is not None:
+      try:
+        proc.join(timeout=max(0.1, float(timeout_s)))
+        if proc.is_alive():
+          proc.terminate()
+          proc.join(timeout=0.5)
+      except Exception:
+        pass
 
 
 def _is_valid_drawable_box(bbox_px: Sequence[float], frame_w: int, frame_h: int) -> bool:
@@ -2255,7 +3338,19 @@ def render_annotated_frame(
     _draw_rect(crop_meta.roi_x1, crop_meta.roi_y1, crop_meta.roi_x2, crop_meta.roi_y2, (70, 130, 180), thickness=2)
 
   for det in detections:
-    if not _is_valid_drawable_box(det.bbox_px, w, h):
+    # Prefer normalized coordinates scaled to the output frame (supports half-res HUD frames cleanly),
+    # falling back to raw pixel coordinates when bbox_norm is unset (0, 0, 0, 0).
+    bn = det.bbox_norm
+    if len(bn) >= 4 and (float(bn[2]) > float(bn[0]) and float(bn[3]) > float(bn[1])):
+      draw_box: tuple[float, float, float, float] = (
+        float(bn[0]) * float(w),
+        float(bn[1]) * float(h),
+        float(bn[2]) * float(w),
+        float(bn[3]) * float(h),
+      )
+    else:
+      draw_box = det.bbox_px
+    if not _is_valid_drawable_box(draw_box, w, h):
       continue
     if det.cls == "stop_sign":
       color = (235, 55, 55)
@@ -2276,7 +3371,7 @@ def render_annotated_frame(
       color = (255, 60, 80)
     else:
       color = (240, 160, 40)
-    _draw_rect(int(det.bbox_px[0]), int(det.bbox_px[1]), int(det.bbox_px[2]), int(det.bbox_px[3]), color, thickness=3)
+    _draw_rect(int(draw_box[0]), int(draw_box[1]), int(draw_box[2]), int(draw_box[3]), color, thickness=3)
 
   # Top-left watchdog status bar indicator (green=FULL, amber=THROTTLED, red=DISABLED)
   bar_color = (45, 210, 95) if status.mode == WatchdogMode.FULL_10HZ else (

@@ -237,7 +237,7 @@ class TestCapnpRlogDecoderAndV2Miner(unittest.TestCase):
       SimpleNamespace(
         which=lambda: "modelV2",
         logMonoTime=100_050_000_000,
-        modelV2=SimpleNamespace(frameDropPerc=0.0, modelExecutionTime=0.016, frameDrops=0),
+        modelV2=SimpleNamespace(frameDropPerc=0.0, frameAge=0, modelExecutionTime=0.016),
       ),
     ]
 
@@ -395,6 +395,98 @@ class TestCapnpRlogDecoderAndV2Miner(unittest.TestCase):
         assert seg_row is not None
         self.assertEqual(seg_row["status"], "archived")
         self.assertEqual(seg_row["archived_path"], str(cfg.cold_routes_root / seg_id))
+
+  def test_truncated_rlog_recovery_and_segment_rt_telemetry_into_graduation(self) -> None:
+    if not CapnpRlogDecoder.is_available():
+      self.skipTest("pycapnp and zstandard required")
+    import zstandard as zstd
+    from flywheel.graduation import evaluate_shadow_graduation
+
+    dec = CapnpRlogDecoder()
+    log_capnp, _ = dec.load_schemas()
+    chunks: list[bytes] = []
+
+    e_init = log_capnp.Event.new_message()
+    e_init.logMonoTime = 1_000_000_000
+    init_msg = e_init.init("initData")
+    init_msg.gitCommit = "abc123456789deadbeef"
+    chunks.append(e_init.to_bytes())
+
+    e_cs = log_capnp.Event.new_message()
+    e_cs.logMonoTime = 1_100_000_000
+    cs = e_cs.init("carState")
+    cs.vEgo = 15.0
+    cs.cruiseState.enabled = True
+    chunks.append(e_cs.to_bytes())
+
+    e_oe = log_capnp.Event.new_message()
+    e_oe.logMonoTime = 1_200_000_000
+    evs = e_oe.init("onroadEvents", 2)
+    evs[0].name = "selfdrivedLagging"
+    evs[1].name = "controlsMismatch"
+    chunks.append(e_oe.to_bytes())
+
+    e_ant = log_capnp.Event.new_message()
+    e_ant.logMonoTime = 1_300_000_000
+    ant = e_ant.init("anticipateState")
+    ant.valid = True
+    ant.enabled = True
+    ant.shadowMode = True
+    ant.watchdogMode = "disabled"
+    ant.state = "clear"
+    ant.inferMs = 95.0
+    chunks.append(e_ant.to_bytes())
+
+    e_mv2 = log_capnp.Event.new_message()
+    e_mv2.logMonoTime = 1_400_000_000
+    mv2 = e_mv2.init("modelV2")
+    mv2.frameDropPerc = 0.0
+    mv2.frameAge = 0
+    mv2.modelExecutionTime = 0.02
+    chunks.append(e_mv2.to_bytes())
+
+    # Add a trailing event and chop 15 bytes so the tail message is truncated
+    e_tail = log_capnp.Event.new_message()
+    e_tail.logMonoTime = 1_500_000_000
+    e_tail.init("modelV2").frameDropPerc = 0.0
+    raw = b"".join(chunks) + e_tail.to_bytes()[:-15]
+
+    with tempfile.TemporaryDirectory() as td:
+      tmp = Path(td)
+      cfg = _make_cfg(tmp)
+      ensure_directories(cfg, include_cold=True)
+      seg_id = "00000999--trunc--0"
+      seg_dir = cfg.inbox_dir / seg_id
+      seg_dir.mkdir(parents=True, exist_ok=True)
+      rlog_path = seg_dir / "rlog.zst"
+      rlog_path.write_bytes(zstd.ZstdCompressor().compress(raw))
+
+      # Direct decoder must recover all 5 leading events cleanly & report truncated=True
+      recs, summary = dec.decode_telemetry_with_summary(rlog_path)
+      self.assertTrue(summary["truncated"])
+      self.assertGreaterEqual(len(recs), 1)
+      self.assertEqual(str(summary["git_commit"])[:12], "abc123456789")
+      self.assertGreaterEqual(int(summary["anticipate_frames"]), 1)
+      self.assertGreaterEqual(int(summary["selfdrived_lag_count"]), 1)
+      self.assertGreaterEqual(int(summary["controls_mismatch_count"]), 1)
+      self.assertGreaterEqual(int(summary["watchdog_disabled_count"]), 1)
+
+      # Mining persists RT telemetry + git_commit + anticipate_frames into FlywheelDB -> graduation blocks!
+      with FlywheelDB(cfg.db_path) as db:
+        miner = HardCaseMiner(db, cfg, pipeline=_EmptyPipeline())  # type: ignore[arg-type]
+        miner.mine_segment(seg_dir, voltage_mv=12550)
+        seg = db.get_segment(seg_id)
+        assert seg is not None
+        self.assertEqual(seg["git_commit"][:12], "abc123456789")
+        self.assertGreaterEqual(seg["anticipate_frames"], 1)
+        self.assertGreaterEqual(seg["selfdrived_lag_count"], 1)
+        self.assertGreaterEqual(seg["controls_mismatch_count"], 1)
+        self.assertGreaterEqual(seg["watchdog_disabled_count"], 1)
+
+        grad = evaluate_shadow_graduation(db)
+        self.assertFalse(grad["active_ready"])
+        self.assertFalse(grad["gates"]["rt_health_clean"])
+        self.assertFalse(grad["gates"]["safety_and_watchdog_clean"])
 
 
 if __name__ == "__main__":

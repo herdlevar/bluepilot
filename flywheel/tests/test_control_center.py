@@ -335,6 +335,39 @@ class TestFlywheelControlCenter(unittest.TestCase):
     st_404, _, _ = _request(self.center.port, "POST", "/api/review/missing/decide", {"status": "rejected"})
     self.assertEqual(st_404, 404)
 
+    # Review Queue Undo reverts rev-3 cleanly back to pending
+    st_undo, _, raw_undo = _request(self.center.port, "POST", "/api/review/rev-3/undo", {})
+    self.assertEqual(st_undo, 200)
+    undo_data = json.loads(raw_undo.decode("utf-8"))
+    self.assertTrue(undo_data["ok"])
+    self.assertEqual(undo_data["item"]["status"], "pending")
+    self.assertEqual(undo_data["counts"]["pending"], 1)
+
+    # Empty proposed_boxes + relabel_class MUST return 400 (no bogus synthetic placeholder box!)
+    self.db.add_review_item("rev-empty", "clip-1", self.img1, "gas_override", [])
+    st_emp, _, raw_emp = _request(
+      self.center.port,
+      "POST",
+      "/api/review/rev-empty/decide",
+      {"status": "approved", "relabel_class": "stop_sign"},
+    )
+    self.assertEqual(st_emp, 400)
+    self.assertFalse(json.loads(raw_emp.decode("utf-8"))["ok"])
+
+  def test_hot_push_refuses_failed_model_version_with_400(self) -> None:
+    self.db.add_model_version(
+      "v_bad",
+      self.cfg.models_dir / "v_bad.onnx",
+      "f" * 64,
+      metrics={"recall": 0.50},
+      gates_passed=False,
+      promoted=False,
+      active_on_device=False,
+    )
+    st, _, raw = _request(self.center.port, "POST", "/api/actions/hot-push", {"version_id": "v_bad"})
+    self.assertEqual(st, 400)
+    self.assertFalse(json.loads(raw.decode("utf-8"))["ok"])
+
   def test_models_sync_and_health_endpoints(self) -> None:
     # /api/models
     st, _, raw = _request(self.center.port, "GET", "/api/models")

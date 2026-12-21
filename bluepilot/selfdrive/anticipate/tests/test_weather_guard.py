@@ -24,6 +24,7 @@ from bluepilot.selfdrive.anticipate.weather_guard import (
   FORD_WIPER_INVALID_STATES,
   FORD_WIPER_OFF_STATES,
   FORD_WIPER_STATUS_ADDR,
+  FORD_WIPER_TRANSIENT_STATES,
   WET_COMFORT_DECEL_SCALE,
   WET_PRE_COAST_SCALE,
   WET_YELLOW_COMMIT_DECEL_MPS2,
@@ -69,7 +70,8 @@ class TestFordWeatherCanDecoder(unittest.TestCase):
     self.assertIsNone(reading.ambient_temp_c)
 
   def test_every_ford_dbc_wiper_enum_value_0_through_15(self) -> None:
-    """Verify exact VAL_ 131 WiprFront_D_Stat mapping (0..3,12=OFF; 4..11=ACTIVE; 13..15=INVALID)."""
+    """Verify exact VAL_ 131 WiprFront_D_Stat mapping (0..3,12=OFF; 7,8,11=TRANSIENT/OFF; 4..6,9..10=ACTIVE; 13..15=INVALID)."""
+    self.assertEqual(FORD_WIPER_TRANSIENT_STATES, frozenset({7, 8, 11}))
     for stat in range(16):
       payload = bytes([stat | 0xA0, 0xE0, 0x00, 0x00, 0x00, 0x92, 0x00, 0x00])  # upper nibble noise ignored
       reading = decode_ford_weather_can_frames([(FORD_WIPER_STATUS_ADDR, payload, 0)])
@@ -77,9 +79,9 @@ class TestFordWeatherCanDecoder(unittest.TestCase):
         self.assertTrue(reading.seen_wiper_frame, f"stat={stat}")
         self.assertTrue(reading.wipers_on, f"stat={stat} should be ACTIVE")
         self.assertEqual(reading.wiper_stat, stat)
-      elif stat in FORD_WIPER_OFF_STATES:
+      elif stat in FORD_WIPER_OFF_STATES or stat in FORD_WIPER_TRANSIENT_STATES:
         self.assertTrue(reading.seen_wiper_frame, f"stat={stat}")
-        self.assertFalse(reading.wipers_on, f"stat={stat} should be OFF/IDLE")
+        self.assertFalse(reading.wipers_on, f"stat={stat} should be OFF/TRANSIENT")
         self.assertEqual(reading.wiper_stat, stat)
       else:
         self.assertIn(stat, FORD_WIPER_INVALID_STATES)
@@ -200,15 +202,29 @@ class TestWeatherGuardTwoTierLogic(unittest.TestCase):
 
     wet_cfg = a_wipers.apply_to_config(base_cfg)
     self.assertAlmostEqual(wet_cfg.comfort_decel_max_mps2, 1.20, places=3)
+    self.assertAlmostEqual(wet_cfg.emergency_decel_max_mps2, 2.50, places=3)
     self.assertAlmostEqual(wet_cfg.map_pre_coast_start_m, 225.0, places=3)
     self.assertAlmostEqual(wet_cfg.yellow_commit_decel_mps2, 1.50, places=3)
 
     a_clear = guard.update(EgoState(v_ego_mps=18.0, wipers_on=False, ambient_temp_c=10.0), dt=0.1)
     self.assertEqual(a_clear.tier, WeatherTier.DRY)
 
-    a_glare = guard.update(EgoState(v_ego_mps=18.0, cam_wet_glare=True), dt=0.1)
+    # Brief (< 3.0s) cam_wet_glare must NOT trigger WET (temporal debounce)
+    for _ in range(15):
+      a_brief = guard.update(EgoState(v_ego_mps=18.0, cam_wet_glare=True), dt=0.1)
+      self.assertEqual(a_brief.tier, WeatherTier.DRY)
+    # Sustained (>= 3.0s total) cam_wet_glare triggers WET cleanly
+    a_glare = a_brief
+    for _ in range(16):
+      a_glare = guard.update(EgoState(v_ego_mps=18.0, cam_wet_glare=True), dt=0.1)
     self.assertEqual(a_glare.tier, WeatherTier.WET)
     self.assertFalse(a_glare.shadow_latched)
+    # Exit hysteresis keeps WET until clear for >= 3.0s
+    a_still_wet = guard.update(EgoState(v_ego_mps=18.0, cam_wet_glare=False), dt=0.1)
+    self.assertEqual(a_still_wet.tier, WeatherTier.WET)
+    for _ in range(30):
+      a_still_wet = guard.update(EgoState(v_ego_mps=18.0, cam_wet_glare=False), dt=0.1)
+    self.assertEqual(a_still_wet.tier, WeatherTier.DRY)
 
     a_manual = guard.update(EgoState(v_ego_mps=18.0, weather_mode=int(WeatherMode.WET)), dt=0.1)
     self.assertEqual(a_manual.tier, WeatherTier.WET)
@@ -275,7 +291,14 @@ class TestWeatherGuardTwoTierLogic(unittest.TestCase):
     self.assertTrue(a1.shadow_latched)
 
     guard2 = WeatherGuard()
-    a2 = guard2.update(EgoState(v_ego_mps=15.0, ambient_temp_c=2.0, cam_snow_glare=True), dt=0.1)
+    # Brief freezing snow glare (< 3.0s) must NOT latch SNOW_SHADOW
+    for _ in range(15):
+      a2_brief = guard2.update(EgoState(v_ego_mps=15.0, ambient_temp_c=2.0, cam_snow_glare=True), dt=0.1)
+      self.assertFalse(a2_brief.shadow_latched)
+    # Sustained (>= 3.0s) freezing snow glare latches SNOW_SHADOW
+    a2 = a2_brief
+    for _ in range(16):
+      a2 = guard2.update(EgoState(v_ego_mps=15.0, ambient_temp_c=2.0, cam_snow_glare=True), dt=0.1)
     self.assertEqual(a2.tier, WeatherTier.SNOW_SHADOW)
     self.assertTrue(a2.shadow_latched)
 

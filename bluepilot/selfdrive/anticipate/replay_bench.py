@@ -148,6 +148,7 @@ class ScenarioMetrics:
   watchdog_disabled_frames: int
   stopped_cleanly: bool
   passed: bool
+  safety_invariant_trips: int = 0
   notes: list[str] = field(default_factory=list)
 
 
@@ -1430,16 +1431,20 @@ def evaluate_graduation_gates(scenarios: Sequence[ScenarioMetrics]) -> dict[str,
   max_p95_infer = max((s.p95_infer_ms for s in scenarios), default=0.0)
   max_drops = max((s.max_modeld_drops for s in scenarios), default=0)
 
-  # Gate 1: Compute Safety (CPU-only, p95 <= 180 ms, 0 modeld drops, thermal watchdog verified if tested)
+  # Gate 1: Compute Safety (CPU-only, p95 <= 180 ms, 0 modeld drops, 0 safety trips, thermal watchdog verified if tested)
   thermal_scenarios = [s for s in scenarios if s.max_cpu_temp_c >= 85.0]
   thermal_ok = all(s.watchdog_disabled_frames > 0 for s in thermal_scenarios)
-  compute_ok = max_p95_infer <= 180.0 and max_drops == 0 and thermal_ok
+  total_safety_trips = sum(int(getattr(s, "safety_invariant_trips", 0)) for s in scenarios)
+  compute_ok = max_p95_infer <= 180.0 and max_drops == 0 and thermal_ok and total_safety_trips == 0
   gate_compute = GraduationGateResult(
     name="compute_safety",
     passed=compute_ok,
     metric_value=round(max_p95_infer, 2),
-    threshold_desc="CPU-only, p95 infer <= 180 ms, 0 modeld drops, thermal disable verified",
-    detail=f"max_p95={max_p95_infer:.2f}ms, max_modeld_drops={max_drops}, thermal_handback_ok={thermal_ok}",
+    threshold_desc="CPU-only, p95 infer <= 180 ms, 0 modeld drops, 0 safety trips, thermal disable verified",
+    detail=(
+      f"max_p95={max_p95_infer:.2f}ms, max_modeld_drops={max_drops}, "
+      f"safety_trips={total_safety_trips}, thermal_handback_ok={thermal_ok}"
+    ),
   )
 
   # Gate 2: False-Positive Rate (< 1.0 false braking event per 100 miles)
@@ -1606,11 +1611,22 @@ class RealRouteLoader:
     if log_path is not None and log_path.is_file():
       try:
         from openpilot.tools.lib.logreader import LogReader  # type: ignore[import-not-found]
-      except ImportError as exc:
+      except ImportError:
+        LogReader = None
+
+      if LogReader is None:
+        # Native Windows/PC fallback via flywheel.hard_case_miner.CapnpRlogDecoder
+        try:
+          from flywheel.hard_case_miner import CapnpRlogDecoder
+          decoder = CapnpRlogDecoder()
+          if decoder.is_available():
+            return decoder.decode_telemetry_records(log_path)
+        except Exception:
+          pass
         raise RuntimeError(
-          f"Cannot decode {log_path.name} without openpilot LogReader / pycapnp + zstandard. "
+          f"Cannot decode {log_path.name} without openpilot LogReader or pycapnp + zstandard. "
           "Export a `telemetry.jsonl` sidecar or run in the openpilot Python environment."
-        ) from exc
+        )
 
       records = []
       latest: dict[str, Any] = {
@@ -1660,8 +1676,12 @@ class RealRouteLoader:
         elif which == "radarState":
           lead = getattr(msg.radarState, "leadOne", None)
           if lead is not None:
-            latest["lead_present"] = bool(getattr(lead, "status", False))
-            latest["lead_d_rel_m"] = float(getattr(lead, "dRel", -1.0))
+            raw_present = getattr(lead, "present", None)
+            if raw_present is None:
+              raw_present = getattr(lead, "status", False)
+            d_rel = float(getattr(lead, "dRel", -1.0))
+            latest["lead_present"] = bool(raw_present) and math.isfinite(d_rel) and d_rel >= 0.0
+            latest["lead_d_rel_m"] = d_rel if math.isfinite(d_rel) else -1.0
             latest["lead_v_lead_mps"] = float(getattr(lead, "vLead", 0.0))
         elif which == "liveLocationKalman":
           llk = msg.liveLocationKalman
@@ -1779,16 +1799,21 @@ def replay_real_route(
   osm_index_path: str | Path | None = None,
   max_frames: int | None = None,
   regen_profile: RegenProfile = RegenProfile.EARLY_GLIDE_HYBRID,
+  shadow_mode: bool = True,
   svg_path: Path | None = None,
   video_path: Path | None = None,
 ) -> tuple[ReplayReport, list[FrameTraceRecord]]:
-  """Replay a real pulled Maverick route directory and produce a Graduation-Gate ReplayReport."""
+  """Replay a real pulled Maverick route directory with SafetyInvariantWatchdog enforcement."""
+  from .safety_watchdog import SafetyInvariantWatchdog
+
   loader = RealRouteLoader(route_dir, osm_index_path=osm_index_path)
   pipeline = SignVisionPipeline(
     stage1=Stage1Detector(Stage1Config(model_path=stage1_model, phase=3)),
     stage2=Stage2CropClassifier(tl_model_path=tl_model, enable_hsv_sanity_check=True),
   )
-  planner, planner_name = create_planner(config=HybridRegenConfig.from_profile(regen_profile), shadow_mode=True)
+  cfg = HybridRegenConfig.from_profile(regen_profile)
+  planner, planner_name = create_planner(config=cfg, shadow_mode=shadow_mode)
+  safety_wd = SafetyInvariantWatchdog()
 
   trace: list[FrameTraceRecord] = []
   annotated: list[np.ndarray] = []
@@ -1796,14 +1821,24 @@ def replay_real_route(
   infer_samples: list[float] = []
   traveled_m = 0.0
   prev_ts: float | None = None
+  prev_a_target: float | None = None
   peak_decel = 0.0
+  peak_jerk = 0.0
   max_temp = 0.0
   max_drops = 0
   wd_disabled = 0
+  safety_trips = 0
+  false_braking_events = 0
+  override_frames = 0
+  override_released_frames = 0
+  relatch_events = 0
+  had_override_latch = False
+  prev_state = AnticipateStateCode.CLEAR
 
   for rf in loader.iter_frames(max_frames=max_frames):
+    dt = max(0.01, min(1.0, rf.timestamp_s - prev_ts)) if prev_ts is not None else 0.05
     if prev_ts is not None:
-      traveled_m += rf.ego.v_ego_mps * max(0.0, min(1.0, rf.timestamp_s - prev_ts))
+      traveled_m += max(0.0, rf.ego.v_ego_mps) * dt
     prev_ts = rf.timestamp_s
 
     dets, wd_status = pipeline.process_frame(
@@ -1813,16 +1848,56 @@ def replay_real_route(
       timestamp=rf.timestamp_s,
       health=rf.health,
     )
-    decision = _invoke_planner(planner, rf.ego, rf.map_anchors, dets, wd_status, enabled=True, shadow_mode=True)
+    decision = _invoke_planner(
+      planner, rf.ego, rf.map_anchors, dets, wd_status, enabled=True, shadow_mode=shadow_mode
+    )
+    audit = safety_wd.enforce_decision(
+      decision,
+      gas_pressed=rf.ego.gas_pressed,
+      brake_pressed=rf.ego.brake_pressed,
+      now_s=rf.timestamp_s,
+    )
+
+    if not audit.ok or "safety_invariant_trip" in str(decision.reason or ""):
+      safety_trips += 1
+
+    if shadow_mode and decision.actuate:
+      false_braking_events += 1
+
+    # Track real gas-override responsiveness & post-override re-latch checks
+    was_active_stop = prev_state in (
+      AnticipateStateCode.MAP_PRE_COAST,
+      AnticipateStateCode.VISION_CONFIRMED_BRAKING,
+      AnticipateStateCode.STOPPED_HOLD,
+    )
+    if rf.ego.gas_pressed and (was_active_stop or decision.latchout_active):
+      override_frames += 1
+      if not decision.actuate and decision.a_target_mps2 >= -0.05:
+        override_released_frames += 1
+        had_override_latch = True
+      else:
+        false_braking_events += 1
+    elif had_override_latch and decision.latchout_active and decision.actuate:
+      relatch_events += 1
+    elif not decision.latchout_active and not rf.ego.gas_pressed:
+      had_override_latch = False
+    prev_state = decision.state
 
     if decision.state.name not in states_seen:
       states_seen.append(decision.state.name)
     infer_samples.append(wd_status.infer_ms)
     max_temp = max(max_temp, wd_status.cpu_temp_c)
-    max_drops = max(max_drops, wd_status.modeld_dropped_frames)
+    drop_count = max(
+      int(wd_status.modeld_dropped_frames),
+      1 if float(rf.health.modeld_frame_drop_perc) > 1.0 else 0,
+    )
+    max_drops = max(max_drops, drop_count)
     if wd_status.mode == WatchdogMode.DISABLED:
       wd_disabled += 1
     peak_decel = max(peak_decel, max(0.0, -decision.a_target_mps2))
+    if prev_a_target is not None:
+      peak_jerk = max(peak_jerk, abs(decision.a_target_mps2 - prev_a_target) / dt)
+    prev_a_target = decision.a_target_mps2
 
     trace.append(FrameTraceRecord(
       frame_idx=rf.frame_idx,
@@ -1851,6 +1926,31 @@ def replay_real_route(
       annotated.append(render_annotated_frame(rf.rgb_frame, dets, wd_status, pipeline.cropper.compute_meta()))
 
   route_name = Path(route_dir).name
+  p95_infer = round(float(np.percentile(infer_samples, 95)) if infer_samples else 0.0, 2)
+  notes: list[str] = []
+  passed = True
+  if not trace:
+    passed = False
+    notes.append("No frames decoded from route directory")
+  if safety_trips > 0:
+    passed = False
+    notes.append(f"SafetyInvariantWatchdog tripped {safety_trips} time(s)")
+  if false_braking_events > 0:
+    passed = False
+    notes.append(f"Observed {false_braking_events} shadow/override braking violation(s)")
+  if override_frames > 0 and override_released_frames < override_frames:
+    passed = False
+    notes.append(f"Gas override release failed ({override_released_frames}/{override_frames})")
+  if relatch_events > 0:
+    passed = False
+    notes.append(f"Post-override relatch count={relatch_events}")
+  if p95_infer > 180.0:
+    passed = False
+    notes.append(f"Stage-1/pipeline p95 {p95_infer:.2f}ms > 180.0ms")
+  if max_drops > 0:
+    passed = False
+    notes.append(f"Observed modeld frame drops ({max_drops})")
+
   metrics = ScenarioMetrics(
     name=route_name,
     description=f"Real Maverick route replay from {route_dir}",
@@ -1858,20 +1958,22 @@ def replay_real_route(
     distance_miles=round(traveled_m / METERS_PER_MILE, 4),
     states_visited=states_seen,
     peak_decel_mps2=round(peak_decel, 3),
-    peak_jerk_mps3=0.0,
+    peak_jerk_mps3=round(peak_jerk, 3),
     first_vision_lock_dist_m=-1.0,
     expected_vision_lock=False,
     locked_by_90m=True,
-    false_braking_events=0,
-    override_frames=0,
-    override_released_frames=0,
-    relatch_events=0,
-    p95_infer_ms=round(float(np.percentile(infer_samples, 95)) if infer_samples else 0.0, 2),
+    false_braking_events=false_braking_events,
+    override_frames=override_frames,
+    override_released_frames=override_released_frames,
+    relatch_events=relatch_events,
+    p95_infer_ms=p95_infer,
     max_cpu_temp_c=round(max_temp, 1),
     max_modeld_drops=max_drops,
     watchdog_disabled_frames=wd_disabled,
     stopped_cleanly=False,
-    passed=True,
+    passed=passed,
+    safety_invariant_trips=safety_trips,
+    notes=notes,
   )
   gates = evaluate_graduation_gates([metrics])
   report = ReplayReport(
@@ -1881,7 +1983,7 @@ def replay_real_route(
     total_miles=metrics.distance_miles,
     scenarios=[metrics],
     gates=gates,
-    all_gates_passed=all(g.passed for g in gates.values()),
+    all_gates_passed=passed and all(g.passed for g in gates.values()),
   )
   if svg_path is not None and trace:
     generate_svg_telemetry_plot(route_name, trace, Path(svg_path))

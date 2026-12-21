@@ -164,8 +164,9 @@ class SelfdriveD:
     self.rk = Ratekeeper(100, print_delay_threshold=None)
 
     self.ignored_processes = {'mapd', }
-    # BluePilot: a dead JetLink owner sends the drive back to the small model; it never blocks engaging
-    self.ignored_processes |= JetlinkEvents.OPTIONAL_PROCESSES
+    # BluePilot: a dead JetLink owner sends the drive back to the small model; it never blocks engaging.
+    # Maverick Anticipatory Pilot (`anticipated`) is optional & fail-open — never trigger processNotRunning.
+    self.ignored_processes |= JetlinkEvents.OPTIONAL_PROCESSES | {'anticipated'}
     # End BluePilot
 
     # Determine startup event

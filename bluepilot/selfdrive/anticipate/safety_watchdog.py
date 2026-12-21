@@ -28,6 +28,8 @@ from .types import AnticipateDecision, AnticipateStateCode, StopKind
 MAX_STALE_AGE_S: float = 0.50
 HARD_DECEL_FLOOR_MPS2: float = -3.00
 HARD_ACCEL_CEIL_MPS2: float = 0.00
+CURVE_DECEL_FLOOR_MPS2: float = -2.60
+DEFAULT_RECENT_WINDOW_S: float = 30.0
 _EPS: float = 1e-4
 
 STATE_DECEL_FLOORS_MPS2: dict[tuple[AnticipateStateCode, StopKind], float] = {
@@ -76,11 +78,23 @@ class SafetyAuditResult:
     }
 
 
-def _expected_state_floor(state: AnticipateStateCode, stop_kind: StopKind, curve_active: bool) -> float | None:
-  if state == AnticipateStateCode.MAP_PRE_COAST and not curve_active:
+def _expected_state_floor(
+  state: AnticipateStateCode,
+  stop_kind: StopKind,
+  curve_active: bool,
+  sl_regen_active: bool = False,
+) -> float | None:
+  if state == AnticipateStateCode.MAP_PRE_COAST:
+    if curve_active:
+      return CURVE_DECEL_FLOOR_MPS2
+    if sl_regen_active:
+      return STATE_DECEL_FLOORS_MPS2[(AnticipateStateCode.MAP_PRE_COAST, StopKind.SPEED_LIMIT)]
     return STATE_DECEL_FLOORS_MPS2.get((state, stop_kind), DEFAULT_MAP_PRE_COAST_FLOOR_MPS2)
-  if state == AnticipateStateCode.CLEAR and not curve_active and stop_kind == StopKind.SPEED_LIMIT:
-    return STATE_DECEL_FLOORS_MPS2[(AnticipateStateCode.CLEAR, StopKind.SPEED_LIMIT)]
+  if state == AnticipateStateCode.CLEAR:
+    if curve_active:
+      return CURVE_DECEL_FLOOR_MPS2
+    if sl_regen_active or stop_kind == StopKind.SPEED_LIMIT:
+      return STATE_DECEL_FLOORS_MPS2[(AnticipateStateCode.CLEAR, StopKind.SPEED_LIMIT)]
   return None
 
 
@@ -93,13 +107,17 @@ class SafetyInvariantWatchdog:
     max_stale_age_s: float = MAX_STALE_AGE_S,
     hard_decel_floor_mps2: float = HARD_DECEL_FLOOR_MPS2,
     history_limit: int = 64,
+    recent_window_s: float = DEFAULT_RECENT_WINDOW_S,
   ) -> None:
     self.max_stale_age_s = max(0.05, float(max_stale_age_s))
     self.hard_decel_floor_mps2 = float(hard_decel_floor_mps2)
+    self.recent_window_s = max(1.0, float(recent_window_s))
     self._trip_count: int = 0
     self._last_trip: SafetyViolation | None = None
     self._history: deque[SafetyViolation] = deque(maxlen=max(4, int(history_limit)))
     self._last_valid_ts_s: float | None = None
+    self._last_check_ts_s: float = 0.0
+    self._consecutive_clean_ticks: int = 0
 
   @property
   def trip_count(self) -> int:
@@ -111,7 +129,19 @@ class SafetyInvariantWatchdog:
 
   @property
   def tripped_recently(self) -> bool:
-    return self._last_trip is not None
+    if self._last_trip is None:
+      return False
+    if self._last_check_ts_s > 0.0 and self._last_trip.timestamp_s > 0.0:
+      return (self._last_check_ts_s - self._last_trip.timestamp_s) <= self.recent_window_s
+    return self._consecutive_clean_ticks < 100
+
+  def is_tripped_recently(self, now_s: float, window_s: float | None = None) -> bool:
+    if self._last_trip is None:
+      return False
+    win = self.recent_window_s if window_s is None else max(0.0, float(window_s))
+    if now_s > 0.0 and self._last_trip.timestamp_s > 0.0:
+      return (float(now_s) - self._last_trip.timestamp_s) <= win
+    return self._consecutive_clean_ticks < 100
 
   def recent_violations(self) -> list[dict[str, Any]]:
     return [v.to_dict() for v in self._history]
@@ -121,23 +151,32 @@ class SafetyInvariantWatchdog:
     self._last_trip = None
     self._history.clear()
     self._last_valid_ts_s = None
+    self._last_check_ts_s = 0.0
+    self._consecutive_clean_ticks = 0
 
   def _record(self, violations: list[SafetyViolation]) -> None:
     if not violations:
       return
     self._trip_count += 1
     self._last_trip = violations[0]
+    self._consecutive_clean_ticks = 0
     for v in violations:
       self._history.append(v)
+
+  def _note_check_time(self, now_s: float) -> None:
+    if math.isfinite(now_s) and now_s > self._last_check_ts_s:
+      self._last_check_ts_s = float(now_s)
 
   def enforce_decision(
     self,
     decision: AnticipateDecision,
     *,
     gas_pressed: bool = False,
+    brake_pressed: bool = False,
     now_s: float = 0.0,
   ) -> SafetyAuditResult:
     """Audit and fail-open sanitize an `AnticipateDecision` inside `anticipated`."""
+    self._note_check_time(now_s)
     violations: list[SafetyViolation] = []
     state_name = decision.state.name if isinstance(decision.state, AnticipateStateCode) else str(decision.state)
     a_val = float(decision.a_target_mps2)
@@ -146,6 +185,10 @@ class SafetyInvariantWatchdog:
       if gas_pressed:
         violations.append(
           SafetyViolation("gas_override_actuate", "actuate=True while gasPressed=True", now_s, state_name, a_val)
+        )
+      if brake_pressed:
+        violations.append(
+          SafetyViolation("brake_override_actuate", "actuate=True while brakePressed=True", now_s, state_name, a_val)
         )
       if decision.shadow_mode or decision.weather_shadow_latched:
         violations.append(
@@ -174,7 +217,10 @@ class SafetyInvariantWatchdog:
           )
         )
       if decision.actuate:
-        state_floor = _expected_state_floor(decision.state, decision.stop_kind, bool(decision.curve_active))
+        sl_active = bool(getattr(decision, "sl_regen_active", False))
+        state_floor = _expected_state_floor(
+          decision.state, decision.stop_kind, bool(decision.curve_active), sl_active
+        )
         if state_floor is not None and a_val < state_floor - _EPS:
           violations.append(
             SafetyViolation(
@@ -198,6 +244,7 @@ class SafetyInvariantWatchdog:
       )
 
     if not violations:
+      self._consecutive_clean_ticks += 1
       return SafetyAuditResult(ok=True, violations=[], fail_open=False)
 
     # Fail-open immediately to stock Chill/ACC
@@ -206,6 +253,7 @@ class SafetyInvariantWatchdog:
     decision.a_target_mps2 = 0.0
     decision.should_stop = False
     decision.curve_active = False
+    decision.sl_regen_active = False
     trip_tag = "safety_invariant_trip:" + ",".join(v.code for v in violations)
     decision.reason = f"{trip_tag} ({decision.reason})" if decision.reason else trip_tag
     return SafetyAuditResult(ok=False, violations=violations, fail_open=True)
@@ -218,8 +266,10 @@ class SafetyInvariantWatchdog:
     final_a: float,
     final_should_stop: bool,
     gas_pressed: bool = False,
+    brake_pressed: bool = False,
     shadow_or_latched: bool = False,
     msg_age_s: float | None = None,
+    require_msg_age: bool = False,
     now_s: float = 0.0,
   ) -> tuple[float, bool, SafetyAuditResult]:
     """Verify final `long_hook` command before returning to `longitudinal_planner.py`.
@@ -227,9 +277,21 @@ class SafetyInvariantWatchdog:
     Returns `(safe_a, safe_should_stop, audit_result)`. If any invariant fails,
     returns stock `(output_a_target, output_should_stop)` unchanged.
     """
+    self._note_check_time(now_s)
     violations: list[SafetyViolation] = []
 
-    if msg_age_s is not None and (not math.isfinite(msg_age_s) or msg_age_s > self.max_stale_age_s):
+    if msg_age_s is None:
+      if require_msg_age:
+        violations.append(
+          SafetyViolation(
+            "missing_anticipate_age",
+            "anticipateState recv_time missing or zero in live mode",
+            now_s,
+            "STALE",
+            0.0,
+          )
+        )
+    elif not math.isfinite(msg_age_s) or msg_age_s < 0.0 or msg_age_s > self.max_stale_age_s:
       violations.append(
         SafetyViolation(
           "stale_anticipate_state",
@@ -257,12 +319,17 @@ class SafetyInvariantWatchdog:
         violations.append(
           SafetyViolation("gas_override_modified", "long_hook modified command while gasPressed", now_s, "LONG_HOOK", final_a)
         )
+      if brake_pressed and (abs(final_a - output_a_target) > _EPS or final_should_stop != output_should_stop):
+        violations.append(
+          SafetyViolation("brake_override_modified", "long_hook modified command while brakePressed", now_s, "LONG_HOOK", final_a)
+        )
       if shadow_or_latched and (abs(final_a - output_a_target) > _EPS or final_should_stop != output_should_stop):
         violations.append(
           SafetyViolation("shadow_modified", "long_hook modified command during shadow/snow-shadow", now_s, "LONG_HOOK", final_a)
         )
 
     if not violations:
+      self._consecutive_clean_ticks += 1
       return final_a, final_should_stop, SafetyAuditResult(ok=True, violations=[], fail_open=False)
 
     self._record(violations)

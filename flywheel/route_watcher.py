@@ -22,6 +22,7 @@ import base64
 from collections.abc import Callable
 from dataclasses import dataclass, field
 import json
+import os
 from pathlib import Path
 import socket
 import subprocess
@@ -33,6 +34,8 @@ from flywheel.hard_case_miner import HardCaseMiner, SegmentMineSummary
 from flywheel.storage import FlywheelDB, ensure_directories
 
 SEGMENT_FILES: tuple[str, ...] = ("fcamera.hevc", "rlog.zst", "qlog.zst")
+SYNC_LEASE_REMOTE_PATH = "/tmp/maverick_sync_lease"
+SYNC_LEASE_TTL_S = 300
 
 # Remote bash script (Base64-encoded over SSH) probing 12V battery & ignition state.
 # Supports both BluePilot 7.x (`openpilot.*`) and 6.x (`cereal.*`) layouts on AGNOS 16.
@@ -72,6 +75,7 @@ PY
 """
 
 # Remote bash script listing completed realdata segments sorted oldest -> newest.
+# Flags any segment containing a `*.lock` file so actively recording / uploading segments are never pulled.
 _LIST_SEGMENTS_SCRIPT_TEMPLATE = r"""set -u
 REALDATA="__REALDATA_DIR__"
 PY="/usr/local/venv/bin/python"
@@ -93,6 +97,7 @@ if root.is_dir():
     files = [name for name in wanted if (entry / name).is_file()]
     if not files:
       continue
+    has_lock = any(True for _ in entry.glob("*.lock"))
     try:
       st = entry.stat()
       latest_mtime = max(
@@ -105,11 +110,98 @@ if root.is_dir():
       "mtime": latest_mtime,
       "age_s": max(0.0, now - latest_mtime),
       "files": files,
+      "locked": has_lock,
     })
 
 rows.sort(key=lambda r: (r["mtime"], r["segment_id"]))
 print("MAVERICK_SEGS:" + json.dumps(rows))
 PY
+"""
+
+# Combined single-SSH telemetry probe + segment listing script (saves one SSH handshake + python startup on SD845).
+_COMBINED_PROBE_AND_LIST_SCRIPT_TEMPLATE = r"""set -u
+REPO="/data/openpilot"
+REALDATA="__REALDATA_DIR__"
+MIN_MV="__MIN_PULL_MV__"
+PY="/usr/local/venv/bin/python"
+[ -x "$PY" ] || PY="python3"
+export PYTHONPATH="$REPO:$REPO/msgq_repo:$REPO/opendbc_repo:${PYTHONPATH:-}"
+"$PY" - "$REALDATA" "$MIN_MV" <<'PY'
+from datetime import datetime, timezone
+import json
+from pathlib import Path
+import sys
+
+root = Path(sys.argv[1])
+min_mv = int(sys.argv[2])
+out = {
+  "voltage_mv": None,
+  "current_ma": None,
+  "ignition": False,
+  "on_home_wifi": True,
+}
+try:
+  try:
+    import openpilot.cereal.messaging as messaging
+  except ImportError:
+    import cereal.messaging as messaging
+  periph = messaging.recv_one(messaging.sub_sock("peripheralState", conflate=True, timeout=700))
+  if periph is not None:
+    out["voltage_mv"] = int(periph.peripheralState.voltage)
+    out["current_ma"] = int(periph.peripheralState.current)
+  ps = messaging.recv_one(messaging.sub_sock("pandaStates", conflate=True, timeout=300))
+  if ps is not None and len(ps.pandaStates) > 0:
+    st = ps.pandaStates[0]
+    out["ignition"] = bool(st.ignitionLine or st.ignitionCan)
+except Exception as exc:
+  out["error"] = str(exc)
+
+print("MAVERICK_TELEM:" + json.dumps(out))
+
+if out["voltage_mv"] is not None and out["voltage_mv"] >= min_mv:
+  wanted = ("fcamera.hevc", "rlog.zst", "qlog.zst")
+  rows = []
+  now = datetime.now(timezone.utc).timestamp()
+  if root.is_dir():
+    for entry in root.iterdir():
+      if not entry.is_dir() or "--" not in entry.name:
+        continue
+      files = [name for name in wanted if (entry / name).is_file()]
+      if not files:
+        continue
+      has_lock = any(True for _ in entry.glob("*.lock"))
+      try:
+        st = entry.stat()
+        latest_mtime = max(
+          [st.st_mtime] + [(entry / f).stat().st_mtime for f in files]
+        )
+      except OSError:
+        continue
+      rows.append({
+        "segment_id": entry.name,
+        "mtime": latest_mtime,
+        "age_s": max(0.0, now - latest_mtime),
+        "files": files,
+        "locked": has_lock,
+      })
+  rows.sort(key=lambda r: (r["mtime"], r["segment_id"]))
+  print("MAVERICK_SEGS:" + json.dumps(rows))
+PY
+"""
+
+_TOUCH_SYNC_LEASE_SCRIPT_TEMPLATE = r"""set -u
+LEASE="__LEASE_PATH__"
+TTL="__TTL_S__"
+NOW=$(date +%s 2>/dev/null || echo 0)
+if [ "$NOW" -gt 0 ] 2>/dev/null; then
+  printf '%s\n' $((NOW + TTL)) > "${LEASE}.tmp" && mv -f "${LEASE}.tmp" "$LEASE"
+else
+  touch "$LEASE"
+fi
+"""
+
+_CLEAR_SYNC_LEASE_SCRIPT_TEMPLATE = r"""set -u
+rm -f "__LEASE_PATH__" "__LEASE_PATH__.tmp"
 """
 
 
@@ -149,6 +241,7 @@ class RemoteSegmentInfo:
   mtime: float
   age_s: float
   files: tuple[str, ...]
+  locked: bool = False
 
 
 @dataclass(slots=True)
@@ -207,6 +300,7 @@ def build_base64_ssh_command(
   *,
   ssh_key: str | Path | None = None,
   connect_timeout_s: int = 5,
+  control_path: str | None = None,
 ) -> list[str]:
   """Build a CRLF-safe OpenSSH invocation using Base64 UTF-8 transport."""
   b64 = encode_remote_bash_b64(script)
@@ -219,6 +313,12 @@ def build_base64_ssh_command(
     "-o",
     "BatchMode=yes",
   ]
+  if control_path and os.name != "nt":
+    cmd.extend([
+      "-o", "ControlMaster=auto",
+      "-o", f"ControlPath={control_path}",
+      "-o", "ControlPersist=60",
+    ])
   if ssh_key is not None and str(ssh_key).strip():
     cmd.extend(["-i", str(ssh_key)])
   cmd.extend([target, f"echo {b64} | base64 -d | bash"])
@@ -231,8 +331,9 @@ def _default_ssh_exec(
   *,
   ssh_key: str | Path | None = None,
   timeout_s: float = 15.0,
+  control_path: str | None = None,
 ) -> tuple[int, str, str]:
-  cmd = build_base64_ssh_command(target, script, ssh_key=ssh_key)
+  cmd = build_base64_ssh_command(target, script, ssh_key=ssh_key, control_path=control_path)
   try:
     proc = subprocess.run(
       cmd,
@@ -253,6 +354,7 @@ def _default_scp_pull(
   *,
   ssh_key: str | Path | None = None,
   timeout_s: float = 120.0,
+  control_path: str | None = None,
 ) -> bool:
   local_path.parent.mkdir(parents=True, exist_ok=True)
   tmp_path = local_path.with_name(f"{local_path.name}.part")
@@ -266,6 +368,12 @@ def _default_scp_pull(
     "-o",
     "BatchMode=yes",
   ]
+  if control_path and os.name != "nt":
+    cmd.extend([
+      "-o", "ControlMaster=auto",
+      "-o", f"ControlPath={control_path}",
+      "-o", "ControlPersist=60",
+    ])
   if ssh_key is not None and str(ssh_key).strip():
     cmd.extend(["-i", str(ssh_key)])
   cmd.extend([f"{target}:{remote_path}", str(tmp_path)])
@@ -305,6 +413,8 @@ class RouteWatcher:
     active_segment_grace_s: float = 90.0,
     max_segments_per_cycle: int = 10,
     skip_mining: bool = False,
+    enable_sync_lease: bool = True,
+    sync_lease_ttl_s: int = SYNC_LEASE_TTL_S,
   ) -> None:
     self.db = db
     self.cfg = cfg
@@ -316,16 +426,50 @@ class RouteWatcher:
     self.active_segment_grace_s = float(active_segment_grace_s)
     self.max_segments_per_cycle = max(1, int(max_segments_per_cycle))
     self.skip_mining = bool(skip_mining)
+    self.enable_sync_lease = bool(enable_sync_lease)
+    self.sync_lease_ttl_s = max(30, int(sync_lease_ttl_s))
+    self._control_path: str | None = (
+      f"/tmp/maverick_watcher_{os.getpid()}.sock" if os.name != "nt" else None
+    )
 
   def _run_ssh(self, script: str) -> tuple[int, str, str]:
     if self._ssh_exec_fn is not None:
       return self._ssh_exec_fn(script)
-    return _default_ssh_exec(self.cfg.comma_target, script, ssh_key=self.ssh_key)
+    return _default_ssh_exec(
+      self.cfg.comma_target, script, ssh_key=self.ssh_key, control_path=self._control_path,
+    )
 
   def _pull_file(self, remote_path: str, local_path: Path) -> bool:
     if self._scp_pull_fn is not None:
       return self._scp_pull_fn(remote_path, local_path)
-    return _default_scp_pull(self.cfg.comma_target, remote_path, local_path, ssh_key=self.ssh_key)
+    return _default_scp_pull(
+      self.cfg.comma_target, remote_path, local_path, ssh_key=self.ssh_key, control_path=self._control_path,
+    )
+
+  def _acquire_sync_lease(self) -> bool:
+    """Touch `/tmp/maverick_sync_lease` on comma four so MaverickSmartPower never sleeps mid-pull."""
+    if not self.enable_sync_lease:
+      return False
+    script = (
+      _TOUCH_SYNC_LEASE_SCRIPT_TEMPLATE
+      .replace("__LEASE_PATH__", SYNC_LEASE_REMOTE_PATH)
+      .replace("__TTL_S__", str(self.sync_lease_ttl_s))
+    )
+    try:
+      rc, _, _ = self._run_ssh(script)
+      return rc == 0
+    except Exception:
+      return False
+
+  def _release_sync_lease(self) -> None:
+    """Remove `/tmp/maverick_sync_lease` once pulls finish so device returns to normal power policy."""
+    if not self.enable_sync_lease:
+      return
+    script = _CLEAR_SYNC_LEASE_SCRIPT_TEMPLATE.replace("__LEASE_PATH__", SYNC_LEASE_REMOTE_PATH)
+    try:
+      self._run_ssh(script)
+    except Exception:
+      pass
 
   def _get_miner(self) -> HardCaseMiner:
     if self._miner is None:
@@ -337,16 +481,7 @@ class RouteWatcher:
     probe_timeout = min(float(self.cfg.ssh_timeout_s), 0.95)
     return bool(self._tcp_probe_fn(self.cfg.comma_ip, 22, probe_timeout))
 
-  def probe_device_telemetry(self) -> DeviceTelemetry:
-    """Query `peripheralState` + `pandaStates` over Base64 SSH and log to `voltage_log`."""
-    rc, stdout, stderr = self._run_ssh(_TELEMETRY_PROBE_SCRIPT)
-    if rc != 0:
-      return DeviceTelemetry(error=stderr.strip() or f"ssh exit {rc}")
-
-    payload = _extract_prefixed_json(stdout, "MAVERICK_TELEM:")
-    if not isinstance(payload, dict):
-      return DeviceTelemetry(error="missing MAVERICK_TELEM JSON payload")
-
+  def _parse_telemetry_payload(self, payload: dict[str, Any]) -> DeviceTelemetry:
     raw_v = payload.get("voltage_mv")
     raw_i = payload.get("current_ma")
     telem = DeviceTelemetry(
@@ -365,24 +500,24 @@ class RouteWatcher:
       )
     return telem
 
-  def list_completed_segments(self, *, ignition: bool) -> tuple[list[RemoteSegmentInfo], list[str]]:
-    """List completed segments on `/data/media/0/realdata`, excluding active recordings."""
-    script = _LIST_SEGMENTS_SCRIPT_TEMPLATE.replace("__REALDATA_DIR__", self.cfg.device_realdata_dir)
-    rc, stdout, stderr = self._run_ssh(script)
-    if rc != 0:
-      raise RuntimeError(f"Failed to list remote segments (rc={rc}): {stderr.strip()}")
-
-    raw_rows = _extract_prefixed_json(stdout, "MAVERICK_SEGS:")
-    if not isinstance(raw_rows, list):
-      return [], []
-
+  def _parse_segment_rows(
+    self,
+    raw_rows: list[Any],
+    *,
+    ignition: bool,
+  ) -> tuple[list[RemoteSegmentInfo], list[str]]:
     parsed: list[RemoteSegmentInfo] = []
+    excluded: list[str] = []
     for row in raw_rows:
       if not isinstance(row, dict) or not row.get("segment_id"):
         continue
       seg_id = str(row["segment_id"])
       files = tuple(str(f) for f in row.get("files", ()) if str(f) in SEGMENT_FILES)
       if not files:
+        continue
+      is_locked = bool(row.get("locked", False))
+      if is_locked:
+        excluded.append(seg_id)
         continue
       parsed.append(
         RemoteSegmentInfo(
@@ -391,11 +526,11 @@ class RouteWatcher:
           mtime=float(row.get("mtime", 0.0)),
           age_s=float(row.get("age_s", 9999.0)),
           files=files,
+          locked=False,
         )
       )
 
     parsed.sort(key=lambda s: (s.mtime, s.segment_id))
-    excluded: list[str] = []
 
     # Never pull the newest segment while ignition is ON (currently recording!)
     if ignition and parsed:
@@ -410,20 +545,57 @@ class RouteWatcher:
         completed.append(seg)
     return completed, excluded
 
+  def probe_device_telemetry(self) -> DeviceTelemetry:
+    """Query `peripheralState` + `pandaStates` over Base64 SSH and log to `voltage_log`."""
+    rc, stdout, stderr = self._run_ssh(_TELEMETRY_PROBE_SCRIPT)
+    if rc != 0:
+      return DeviceTelemetry(error=stderr.strip() or f"ssh exit {rc}")
+
+    payload = _extract_prefixed_json(stdout, "MAVERICK_TELEM:")
+    if not isinstance(payload, dict):
+      return DeviceTelemetry(error="missing MAVERICK_TELEM JSON payload")
+
+    return self._parse_telemetry_payload(payload)
+
+  def list_completed_segments(self, *, ignition: bool) -> tuple[list[RemoteSegmentInfo], list[str]]:
+    """List completed segments on `/data/media/0/realdata`, excluding locked & active recordings."""
+    script = _LIST_SEGMENTS_SCRIPT_TEMPLATE.replace("__REALDATA_DIR__", self.cfg.device_realdata_dir)
+    rc, stdout, stderr = self._run_ssh(script)
+    if rc != 0:
+      raise RuntimeError(f"Failed to list remote segments (rc={rc}): {stderr.strip()}")
+
+    raw_rows = _extract_prefixed_json(stdout, "MAVERICK_SEGS:")
+    if not isinstance(raw_rows, list):
+      return [], []
+    return self._parse_segment_rows(raw_rows, ignition=ignition)
+
   def pull_segment(self, seg: RemoteSegmentInfo, *, voltage_mv: int | None) -> Path | None:
-    """SCP a completed segment's video & log files into `cfg.inbox_dir/<segment_id>`."""
+    """Atomically SCP ALL listed files for a completed segment into `cfg.inbox_dir/<segment_id>`.
+
+    Never marks a partially-downloaded segment as `pulled` in `FlywheelDB`.
+    """
     ensure_directories(self.cfg, include_cold=False)
     local_dir = self.cfg.inbox_dir / seg.segment_id
     local_dir.mkdir(parents=True, exist_ok=True)
 
-    pulled_any = False
+    if not seg.files:
+      return None
+
+    all_ok = True
     for fname in seg.files:
       remote_file = f"{self.cfg.device_realdata_dir.rstrip('/')}/{seg.segment_id}/{fname}"
       local_file = local_dir / fname
-      if self._pull_file(remote_file, local_file):
-        pulled_any = True
+      if not self._pull_file(remote_file, local_file):
+        all_ok = False
+        break
 
-    if not pulled_any:
+    if not all_ok:
+      # Clean up any partial staging artifacts so the next cycle retries cleanly
+      for part_file in local_dir.glob("*.part"):
+        try:
+          part_file.unlink(missing_ok=True)
+        except OSError:
+          pass
       return None
 
     self.db.upsert_segment(
@@ -435,11 +607,38 @@ class RouteWatcher:
     return local_dir
 
   def run_once(self) -> WatchCycleResult:
-    """Execute one complete battery-safe LAN poll -> pull -> CPU hard-case mine cycle."""
+    """Execute one complete battery-safe LAN poll -> lease -> pull -> CPU hard-case mine cycle."""
     if not self.is_device_online():
       return WatchCycleResult(status="offline", device_online=False)
 
-    telemetry = self.probe_device_telemetry()
+    # Combine telemetry probe + segment listing into ONE SSH round-trip on live device,
+    # while falling back seamlessly to `list_completed_segments` when mocked SSH replies telemetry-only.
+    min_pull_mv = int(round(float(self.cfg.min_pull_voltage_v) * 1000.0))
+    combined_script = (
+      _COMBINED_PROBE_AND_LIST_SCRIPT_TEMPLATE
+      .replace("__REALDATA_DIR__", self.cfg.device_realdata_dir)
+      .replace("__MIN_PULL_MV__", str(min_pull_mv))
+    )
+    rc, stdout, stderr = self._run_ssh(combined_script)
+    if rc != 0:
+      telem_err = DeviceTelemetry(error=stderr.strip() or f"ssh exit {rc}")
+      return WatchCycleResult(
+        status="telemetry_unavailable",
+        device_online=True,
+        telemetry=telem_err,
+        errors=[telem_err.error or "voltage unreadable"],
+      )
+
+    telem_payload = _extract_prefixed_json(stdout, "MAVERICK_TELEM:")
+    if not isinstance(telem_payload, dict):
+      telem_err = DeviceTelemetry(error="missing MAVERICK_TELEM JSON payload")
+      return WatchCycleResult(
+        status="telemetry_unavailable",
+        device_online=True,
+        telemetry=telem_err,
+        errors=[telem_err.error],
+      )
+    telemetry = self._parse_telemetry_payload(telem_payload)
     if telemetry.voltage_v is None:
       return WatchCycleResult(
         status="telemetry_unavailable",
@@ -457,15 +656,19 @@ class RouteWatcher:
       )
 
     errors: list[str] = []
-    try:
-      completed, excluded_active = self.list_completed_segments(ignition=telemetry.ignition)
-    except RuntimeError as exc:
-      return WatchCycleResult(
-        status="list_error",
-        device_online=True,
-        telemetry=telemetry,
-        errors=[str(exc)],
-      )
+    inline_segs = _extract_prefixed_json(stdout, "MAVERICK_SEGS:")
+    if isinstance(inline_segs, list):
+      completed, excluded_active = self._parse_segment_rows(inline_segs, ignition=telemetry.ignition)
+    else:
+      try:
+        completed, excluded_active = self.list_completed_segments(ignition=telemetry.ignition)
+      except RuntimeError as exc:
+        return WatchCycleResult(
+          status="list_error",
+          device_online=True,
+          telemetry=telemetry,
+          errors=[str(exc)],
+        )
 
     synced_ids = self.db.get_synced_segment_ids()
     pending: list[RemoteSegmentInfo] = []
@@ -478,26 +681,37 @@ class RouteWatcher:
 
     pulled_ids: list[str] = []
     mined_summaries: list[dict[str, Any]] = []
+    batch = pending[: self.max_segments_per_cycle]
 
-    for seg in pending[: self.max_segments_per_cycle]:
-      local_dir = self.pull_segment(seg, voltage_mv=telemetry.voltage_mv)
-      if local_dir is None:
-        errors.append(f"scp failed for {seg.segment_id}")
-        continue
-      pulled_ids.append(seg.segment_id)
+    lease_acquired = False
+    try:
+      if batch:
+        lease_acquired = self._acquire_sync_lease()
 
-      if not self.skip_mining:
-        try:
-          summary: SegmentMineSummary = self._get_miner().mine_segment(
-            local_dir,
-            segment_id=seg.segment_id,
-            route_id=seg.route_id,
-            voltage_mv=telemetry.voltage_mv,
-          )
-          mined_summaries.append(summary.to_dict())
-        except Exception as exc:
-          self.db.update_segment(seg.segment_id, status="mine_error")
-          errors.append(f"mining failed for {seg.segment_id}: {exc}")
+      for idx, seg in enumerate(batch):
+        if idx > 0 and lease_acquired:
+          self._acquire_sync_lease()
+        local_dir = self.pull_segment(seg, voltage_mv=telemetry.voltage_mv)
+        if local_dir is None:
+          errors.append(f"scp failed for {seg.segment_id}")
+          continue
+        pulled_ids.append(seg.segment_id)
+
+        if not self.skip_mining:
+          try:
+            summary: SegmentMineSummary = self._get_miner().mine_segment(
+              local_dir,
+              segment_id=seg.segment_id,
+              route_id=seg.route_id,
+              voltage_mv=telemetry.voltage_mv,
+            )
+            mined_summaries.append(summary.to_dict())
+          except Exception as exc:
+            self.db.update_segment(seg.segment_id, status="mine_error")
+            errors.append(f"mining failed for {seg.segment_id}: {exc}")
+    finally:
+      if lease_acquired:
+        self._release_sync_lease()
 
     status = "synced" if pulled_ids else "up_to_date"
     return WatchCycleResult(

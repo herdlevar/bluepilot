@@ -383,6 +383,74 @@ class TestAnticipateHudServer(unittest.TestCase):
     self.assertLess(elapsed, 2.0)
     self.assertTrue(done.wait(timeout=2.0))
 
+  def test_lazy_zero_client_serialization_system_health_and_stale_banner(self) -> None:
+    import bluepilot.selfdrive.anticipate.hud_server as hud_mod
+
+    # Calling update_state() repeatedly with 0 clients must NOT call _to_jsonable eagerly
+    with mock.patch.object(hud_mod, "_to_jsonable", wraps=hud_mod._to_jsonable) as spy_jsonable:
+      for i in range(25):
+        self.server.update_state(
+          decision=AnticipateDecision(valid=True, enabled=True, shadow_mode=True, timestamp_s=float(i)),
+          ego=EgoState(v_ego_mps=15.0, timestamp_s=float(i)),
+          system_health={
+            "selfdrived_lagging": False,
+            "openpilot_longitudinal": True,
+            "model_name": "yolo11n_160x320_fp32.onnx",
+            "osm_loaded": True,
+            "worker_alive": True,
+          },
+        )
+      self.assertEqual(spy_jsonable.call_count, 0)
+
+    # Materializes lazily on /api/state request
+    st, _, body = _http_get(self.server.port, "/api/state")
+    self.assertEqual(st, 200)
+    data = json.loads(body.decode("utf-8"))
+    self.assertTrue(data["system_health"]["osm_loaded"])
+    self.assertTrue(data["system_health"]["worker_alive"])
+    self.assertEqual(data["system_health"]["model_name"], "yolo11n_160x320_fp32.onnx")
+
+    # Root HTML contains stale/disconnected banner & US units toggle
+    _, _, html_bytes = _http_get(self.server.port, "/")
+    html = html_bytes.decode("utf-8")
+    self.assertIn("DISCONNECTED", html)
+
+  def test_mjpeg_stream_caps_at_max_two_clients_returning_503(self) -> None:
+    held_conns: list[http.client.HTTPConnection] = []
+    threads: list[threading.Thread] = []
+
+    def _hold_stream() -> None:
+      conn = http.client.HTTPConnection("127.0.0.1", self.server.port, timeout=3.0)
+      held_conns.append(conn)
+      try:
+        conn.request("GET", "/stream.mjpg")
+        resp = conn.getresponse()
+        resp.read(32)
+      except Exception:
+        pass
+
+    for _ in range(2):
+      t = threading.Thread(target=_hold_stream, daemon=True)
+      t.start()
+      threads.append(t)
+
+    deadline = time.monotonic() + 2.5
+    while self.server.active_client_count() < 2 and time.monotonic() < deadline:
+      time.sleep(0.02)
+    self.assertEqual(self.server.active_client_count(), 2)
+
+    st3, _, _ = _http_get(self.server.port, "/stream.mjpg")
+    self.assertEqual(st3, 503)
+
+    self.server.stop(timeout_s=2.0)
+    for c in held_conns:
+      try:
+        c.close()
+      except Exception:
+        pass
+    for t in threads:
+      t.join(timeout=2.0)
+
 
 if __name__ == "__main__":
   unittest.main()

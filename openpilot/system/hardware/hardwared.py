@@ -244,6 +244,10 @@ def hardware_thread(end_event, hw_queue) -> None:
 
   params = Params()
   power_monitor = PowerMonitoring()
+  # BluePilot: throttle MaverickPowerStatus param publishes (every 5s or on state/flag change)
+  last_power_status_pub_ts: float = -1e9
+  last_power_status_key: tuple | None = None
+  # End BluePilot
 
   uptime_offroad: float = params.get("UptimeOffroad", return_default=True)
   uptime_onroad: float = params.get("UptimeOnroad", return_default=True)
@@ -462,6 +466,27 @@ def hardware_thread(end_event, hw_queue) -> None:
     # Check if we need to shut down
     # BluePilot: JetLink's host is asked to power off first, at most JETLINK_SHUTDOWN_CAP_S (DoShutdown only)
     should_shutdown = power_monitor.should_shutdown(onroad_conditions["ignition"], in_car, off_ts, started_seen)
+    # Publish live MaverickPowerStatus JSON (non-blocking) every 5s or on state/flag transition
+    maverick_policy = getattr(power_monitor, "_maverick_policy", None)
+    if maverick_policy is not None and hasattr(maverick_policy, "get_power_status_payload"):
+      try:
+        now_pwr_ts = time.monotonic()
+        pwr_payload = maverick_policy.get_power_status_payload(now_mono_s=now_pwr_ts)
+        pwr_key = (
+          pwr_payload.get("enabled"),
+          pwr_payload.get("state"),
+          pwr_payload.get("home_wifi"),
+          pwr_payload.get("ssh_active"),
+          pwr_payload.get("sync_lease_active"),
+          pwr_payload.get("dev_stay_awake"),
+          pwr_payload.get("shutdown_reason"),
+        )
+        if pwr_key != last_power_status_key or (now_pwr_ts - last_power_status_pub_ts) >= 5.0:
+          params.put("MaverickPowerStatus", pwr_payload)
+          last_power_status_key = pwr_key
+          last_power_status_pub_ts = now_pwr_ts
+      except Exception:
+        pass
     may_power_off = jetlink_shutdown.step(should_shutdown, f"offroad since {off_ts}")
     # End BluePilot
     if may_power_off:  # BluePilot: was power_monitor.should_shutdown(...) directly

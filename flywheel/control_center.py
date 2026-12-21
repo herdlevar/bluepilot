@@ -32,6 +32,7 @@ import uuid
 
 from flywheel.config import FlywheelConfig
 from flywheel.gpu_lock import PoliteGpuGuard
+from flywheel.graduation import evaluate_shadow_graduation
 from flywheel.storage import (
   FlywheelDB,
   VALID_REVIEW_SPLITS,
@@ -105,14 +106,9 @@ def get_disk_usage(path: Path) -> dict[str, Any]:
 
 
 def _relabel_boxes(boxes: list[dict[str, Any]], new_class: str) -> list[dict[str, Any]]:
-  """Relabel proposed boxes to ``new_class`` (or create a centered placeholder box if empty)."""
+  """Relabel existing proposed boxes to ``new_class`` (never fabricates fake placeholder boxes)."""
   if not boxes:
-    return [{
-      "cls": new_class,
-      "confidence": 1.0,
-      "bbox_norm": [0.35, 0.30, 0.65, 0.65],
-      "source": "human_shortcut",
-    }]
+    return []
   updated: list[dict[str, Any]] = []
   for box in boxes:
     if isinstance(box, dict):
@@ -166,7 +162,12 @@ def _default_action_handlers(
   def _hot_push(payload: dict[str, Any]) -> Any:
     fn = _resolve_callable("flywheel.teacher_trainer", ("hot_push_model",))
     version_id = payload.get("version_id")
-    if not version_id:
+    if version_id:
+      versions = db.list_model_versions(limit=200)
+      match = next((v for v in versions if v.get("version_id") == str(version_id)), None)
+      if match is not None and not match.get("gates_passed"):
+        raise RuntimeError(f"Refusing to hot-push {version_id}: failed 4-gate replay")
+    else:
       versions = db.list_model_versions(limit=50)
       green = next((v for v in versions if v.get("gates_passed")), None)
       if green is None:
@@ -544,21 +545,24 @@ th{color:var(--muted);text-transform:uppercase;font-size:11px}
     </div>
   </div>
 
-  <!-- STRICT 100-MILE SHADOW-TO-ACTIVE GRADUATION GATE BANNER -->
+  <!-- STRICT 6-GATE 100-MILE SHADOW-TO-ACTIVE GRADUATION BANNER -->
   <div class="card" id="gradCard" style="padding:10px 14px;gap:8px">
     <div style="display:flex;flex-wrap:wrap;align-items:center;justify-content:space-between;gap:8px">
       <div style="display:flex;align-items:center;gap:8px">
-        <span style="font-size:12px;text-transform:uppercase;letter-spacing:.7px;color:var(--muted);font-weight:700">Shadow-to-Active 100-Mile Graduation Gate</span>
+        <span style="font-size:12px;text-transform:uppercase;letter-spacing:.7px;color:var(--muted);font-weight:700">Shadow-to-Active 6-Gate Release Gate</span>
         <span id="gradStatusPill" class="pill p-warn">SHADOW REQUIRED</span>
       </div>
       <div class="status-row">
         <span id="gateMilesPill" class="pill">Miles: 0 / 100</span>
-        <span id="gatePhantomPill" class="pill">Phantom Stops: 0</span>
+        <span id="gateRtPill" class="pill">RT Lag: --</span>
+        <span id="gateSafetyPill" class="pill">Safety/WD: 0</span>
+        <span id="gatePhantomPill" class="pill">Phantom/Queue: --</span>
         <span id="gateRecallPill" class="pill">WA Recall: --</span>
-        <span id="gateSafetyPill" class="pill">Safety/WD Trips: 0</span>
+        <span id="gateHilPill" class="pill">HIL Soak: --</span>
       </div>
     </div>
     <div class="bar-track" style="height:8px"><div id="gradMilesBar" class="bar-fill" style="width:0%"></div></div>
+    <div id="gradBlockers" class="muted" style="font-size:12px">Checking 6 strict release gates…</div>
   </div>
 
   <div class="tabs" role="tablist">
@@ -585,6 +589,7 @@ th{color:var(--muted);text-transform:uppercase;font-size:11px}
           <button id="btnReject" class="btn btn-bad" type="button">Reject [R]</button>
           <button id="btnHardNeg" class="btn btn-warn" type="button">Hard Negative [N]</button>
           <button id="btnStopAhead" class="btn btn-accent" type="button">Tag STOP AHEAD [S]</button>
+          <button id="btnUndo" class="btn" type="button" disabled>Undo [Z]</button>
           <button id="btnPrev" class="btn" type="button">&larr; Prev</button>
           <button id="btnNext" class="btn" type="button">Next &rarr;</button>
         </div>
@@ -593,6 +598,7 @@ th{color:var(--muted);text-transform:uppercase;font-size:11px}
           <span><kbd>R</kbd> Reject</span>
           <span><kbd>N</kbd> Hard Negative (empty boxes)</span>
           <span><kbd>S</kbd> Relabel <code>stop_ahead_w3_1</code></span>
+          <span><kbd>Z</kbd> Undo last decision</span>
           <span><kbd>&larr;</kbd>/<kbd>&rarr;</kbd> Navigate</span>
         </div>
       </div>
@@ -698,7 +704,7 @@ th{color:var(--muted);text-transform:uppercase;font-size:11px}
           <div class="kv"><div class="k">Test Branch</div><div id="syncBranch" class="v" style="font-size:14px">--</div></div>
         </div>
         <div class="toolbar" id="syncBadges">
-          <span class="pill">123+ Tests: --</span>
+          <span class="pill">Safety &amp; Unit Tests: --</span>
           <span class="pill">Hooks: --</span>
           <span class="pill">4-Gate Replay: --</span>
         </div>
@@ -763,7 +769,7 @@ th{color:var(--muted);text-transform:uppercase;font-size:11px}
 
       <div class="card">
         <div class="card-h">
-          <span>RTX 5080 gpu_work.lock &amp; Doomsday Miner Guard</span>
+          <span>GPU Guard &amp; Night Owl Schedule (gpu_work.lock / Doomsday Miner)</span>
           <span id="gpuWindowPill" class="pill">--</span>
         </div>
         <div class="kv-row">
@@ -795,6 +801,12 @@ th{color:var(--muted);text-transform:uppercase;font-size:11px}
   let currentItem = null;
   let currentTotalPending = 0;
   let toastTimer = null;
+  const undoStack = [];
+
+  function syncUndoButton(){
+    const btn = document.getElementById("btnUndo");
+    if (btn) btn.disabled = undoStack.length === 0;
+  }
 
   function showToast(msg){
     const el = document.getElementById("toast");
@@ -924,19 +936,43 @@ th{color:var(--muted);text-transform:uppercase;font-size:11px}
 
   async function decideCurrent(payload){
     if (!currentItem) return;
+    const itemId = currentItem.item_id;
     try {
-      await api("/api/review/" + encodeURIComponent(currentItem.item_id) + "/decide", {
+      await api("/api/review/" + encodeURIComponent(itemId) + "/decide", {
         method: "POST",
         headers: {"Content-Type": "application/json"},
         body: JSON.stringify(payload)
       });
+      undoStack.push(itemId);
+      if (undoStack.length > 50) undoStack.shift();
+      syncUndoButton();
       if (reviewOffset > 0 && reviewOffset >= currentTotalPending - 1) {
         reviewOffset = Math.max(0, currentTotalPending - 2);
       }
       showToast("Saved " + payload.status + (payload.relabel_class ? " (" + payload.relabel_class + ")" : ""));
       await loadReview();
+      loadHealth();
     } catch (err) {
       showToast("Decision error: " + err.message);
+    }
+  }
+
+  async function undoLastDecision(){
+    if (!undoStack.length) return;
+    const itemId = undoStack.pop();
+    syncUndoButton();
+    try {
+      await api("/api/review/" + encodeURIComponent(itemId) + "/undo", {
+        method: "POST",
+        headers: {"Content-Type": "application/json"},
+        body: JSON.stringify({})
+      });
+      reviewOffset = 0;
+      showToast("Undid review for " + itemId);
+      await loadReview();
+      loadHealth();
+    } catch (err) {
+      showToast("Undo error: " + err.message);
     }
   }
 
@@ -944,6 +980,7 @@ th{color:var(--muted);text-transform:uppercase;font-size:11px}
   document.getElementById("btnReject").onclick = () => decideCurrent({status: "rejected"});
   document.getElementById("btnHardNeg").onclick = () => decideCurrent({status: "hard_negative", approved_boxes: []});
   document.getElementById("btnStopAhead").onclick = () => decideCurrent({status: "approved", relabel_class: "stop_ahead_w3_1"});
+  document.getElementById("btnUndo").onclick = () => undoLastDecision();
   document.getElementById("btnPrev").onclick = () => {
     reviewOffset = Math.max(0, reviewOffset - 1);
     loadReview();
@@ -961,6 +998,7 @@ th{color:var(--muted);text-transform:uppercase;font-size:11px}
     else if (k === "r") { ev.preventDefault(); decideCurrent({status: "rejected"}); }
     else if (k === "n") { ev.preventDefault(); decideCurrent({status: "hard_negative", approved_boxes: []}); }
     else if (k === "s") { ev.preventDefault(); decideCurrent({status: "approved", relabel_class: "stop_ahead_w3_1"}); }
+    else if (k === "z") { ev.preventDefault(); undoLastDecision(); }
     else if (ev.key === "ArrowLeft") { ev.preventDefault(); reviewOffset = Math.max(0, reviewOffset - 1); loadReview(); }
     else if (ev.key === "ArrowRight") {
       ev.preventDefault();
@@ -969,7 +1007,16 @@ th{color:var(--muted);text-transform:uppercase;font-size:11px}
     }
   });
 
+  const CONFIRM_ACTIONS = {
+    "hot-push": "Hot-push this green ONNX model to Jared's comma four now?",
+    "rollback": "Rollback the ONNX model on Jared's comma four to the previous known-good version?"
+  };
+
   async function dispatchAction(action, body){
+    if (CONFIRM_ACTIONS[action]) {
+      const target = body && body.version_id ? (" (" + body.version_id + ")") : "";
+      if (!window.confirm(CONFIRM_ACTIONS[action] + target)) return;
+    }
     try {
       const res = await api("/api/actions/" + action, {
         method: "POST",
@@ -1042,21 +1089,31 @@ th{color:var(--muted);text-transform:uppercase;font-size:11px}
     const p5 = document.getElementById("fleet5080Pill");
     const m5 = document.getElementById("fleet5080Meta");
     const b5 = document.getElementById("fleet5080Bar");
+    const gHdr = document.getElementById("hdrGpu");
     const activeJob = (trainJobs || []).find(j => j.status === "running");
     if (w5080) {
       const on = Boolean(w5080.online);
-      p5.textContent = on ? String(w5080.status || "ONLINE").toUpperCase() : "OFFLINE";
+      const stUpper = String(w5080.status || "ONLINE").toUpperCase();
+      p5.textContent = on ? stUpper : "OFFLINE";
       p5.className = "pill " + (on ? (w5080.status === "error" ? "p-bad" : (w5080.status === "deferred" ? "p-warn" : "p-ok")) : "p-warn");
       const age = w5080.age_s != null ? Math.round(w5080.age_s) + "s ago" : w5080.last_seen_at;
       const pct = activeJob ? Number(activeJob.progress_pct || 0) : Number((w5080.meta || {}).progress_pct || 0);
       const stage = activeJob ? (" · " + activeJob.task + " (" + activeJob.stage_label + " " + Math.round(pct) + "%)") : "";
       m5.textContent = (w5080.gpu_name || "RTX 5080") + " · " + (w5080.hostname || "gaming-pc") + " · seen " + age + stage;
       b5.style.width = Math.max(0, Math.min(100, pct)) + "%";
+      if (gHdr) {
+        gHdr.textContent = "RTX 5080: " + (on ? stUpper : "OFFLINE");
+        gHdr.className = "pill " + (on ? (w5080.status === "error" ? "p-bad" : (w5080.status === "deferred" ? "p-warn" : "p-ok")) : "p-warn");
+      }
     } else {
       p5.textContent = "OFFLINE";
       p5.className = "pill";
       m5.textContent = "No pc-rtx5080-trainer heartbeat yet";
       b5.style.width = "0%";
+      if (gHdr) {
+        gHdr.textContent = "RTX 5080: OFFLINE";
+        gHdr.className = "pill p-warn";
+      }
     }
   }
 
@@ -1129,10 +1186,12 @@ th{color:var(--muted);text-transform:uppercase;font-size:11px}
           const stPill = v.active_on_device
             ? '<span class="pill p-ok">ACTIVE ON DEVICE</span>'
             : (v.promoted ? '<span class="pill p-info">PROMOTED</span>' : '<span class="pill">CANDIDATE</span>');
+          const pushBtn = v.gates_passed
+            ? '<button class="btn btn-warn" onclick="window._pushVer(\'' + esc(v.version_id) + '\')">Push</button>'
+            : '<button class="btn" disabled title="Blocked: failed 4-gate replay">Blocked</button>';
           return "<tr><td><strong>" + esc(v.version_id) + "</strong></td><td>" + esc(v.created_at) + "</td><td><code>" +
             esc(String(v.sha256 || "").slice(0, 12)) + "</code></td><td>" + map50 + "</td><td>" + rec + "</td><td>" +
-            fp + "</td><td>" + gPill + "</td><td>" + stPill + '</td><td><button class="btn" onclick="window._pushVer(\'' +
-            esc(v.version_id) + '\')">Push</button></td></tr>';
+            fp + "</td><td>" + gPill + "</td><td>" + stPill + "</td><td>" + pushBtn + "</td></tr>";
         }).join("");
       }
       renderJobs(data.jobs);
@@ -1150,8 +1209,9 @@ th{color:var(--muted);text-transform:uppercase;font-size:11px}
       document.getElementById("syncBranch").textContent = s ? s.test_branch : "--";
       document.getElementById("deployCmdBox").textContent = data.safe_deploy_command || "--";
       if (s) {
+        const testCnt = s.summary && s.summary.tests ? (s.summary.tests + " Tests: ") : "Safety & Unit Tests: ";
         document.getElementById("syncBadges").innerHTML =
-          '<span class="pill ' + (s.tests_passed ? "p-ok" : "p-bad") + '">123+ Tests: ' + (s.tests_passed ? "PASS" : "FAIL") + "</span>" +
+          '<span class="pill ' + (s.tests_passed ? "p-ok" : "p-bad") + '">' + esc(testCnt) + (s.tests_passed ? "PASS" : "FAIL") + "</span>" +
           '<span class="pill ' + (s.hooks_ok ? "p-ok" : "p-bad") + '">Hooks: ' + (s.hooks_ok ? "OK" : "FAIL") + "</span>" +
           '<span class="pill ' + (s.gates_passed ? "p-ok" : "p-bad") + '">4-Gate Replay: ' + (s.gates_passed ? "PASS" : "FAIL") + "</span>";
       }
@@ -1244,24 +1304,79 @@ th{color:var(--muted);text-transform:uppercase;font-size:11px}
 
       const grad = s.shadow_graduation || {};
       const gGates = grad.gates || {};
+      const rt = grad.rt_telemetry || {};
+      const hil = grad.hil_soak || {};
       const gPill = document.getElementById("gradStatusPill");
       if (gPill) {
         gPill.textContent = grad.status_label || "SHADOW REQUIRED";
         gPill.className = "pill " + (grad.active_ready ? "p-ok" : "p-warn");
+
         const mPill = document.getElementById("gateMilesPill");
-        mPill.textContent = "Miles: " + Number(grad.real_wa_miles || 0).toFixed(1) + " / " + Number(grad.required_miles || 100).toFixed(0);
+        const legMi = Number(grad.legacy_non_anticipate_miles || 0);
+        mPill.textContent = "Miles: " + Number(grad.real_wa_miles || 0).toFixed(1) + " / " + Number(grad.required_miles || 100).toFixed(0) + (legMi > 0 ? (" (+" + legMi.toFixed(1) + " legacy excl.)") : "");
         mPill.className = "pill " + (gGates.real_wa_miles ? "p-ok" : "p-warn");
-        const pPill = document.getElementById("gatePhantomPill");
-        pPill.textContent = "Phantom Stops: " + (grad.phantom_stop_count || 0);
-        pPill.className = "pill " + (gGates.zero_phantom_stops ? "p-ok" : "p-bad");
-        const rPill = document.getElementById("gateRecallPill");
-        rPill.textContent = "WA Recall: " + (typeof grad.stop_and_red_recall === "number" ? (grad.stop_and_red_recall * 100).toFixed(1) + "%" : ("0/" + (grad.golden_clip_count || 0) + " golden"));
-        rPill.className = "pill " + (gGates.stop_and_red_recall ? "p-ok" : "p-warn");
+
+        const rtPill = document.getElementById("gateRtPill");
+        const rtTotal = (rt.selfdrived_lag_count || 0) + (rt.modeld_lag_count || 0) + (rt.controls_mismatch_count || 0) + (rt.process_not_running_count || 0);
+        if ((grad.anticipate_segment_count || 0) === 0) {
+          rtPill.textContent = "RT Lag: No Anticipate Segs";
+          rtPill.className = "pill p-warn";
+        } else {
+          rtPill.textContent = "RT Faults: " + rtTotal;
+          rtPill.className = "pill " + (gGates.rt_health_clean ? "p-ok" : "p-bad");
+        }
+
         const sPill = document.getElementById("gateSafetyPill");
         const totalTrips = (grad.safety_invariant_trips || 0) + (grad.watchdog_drops || 0);
-        sPill.textContent = "Safety/WD Trips: " + totalTrips;
+        sPill.textContent = "Safety/WD: " + totalTrips;
         sPill.className = "pill " + (gGates.safety_and_watchdog_clean ? "p-ok" : "p-bad");
+
+        const pPill = document.getElementById("gatePhantomPill");
+        const phCnt = grad.phantom_stop_count || 0;
+        const pendCnt = grad.pending_review_count || 0;
+        if (phCnt > 0) {
+          pPill.textContent = "Phantom: " + phCnt + (pendCnt > 0 ? (" · Pending: " + pendCnt) : "");
+          pPill.className = "pill p-bad";
+        } else if (pendCnt > 0) {
+          pPill.textContent = "Queue Pending: " + pendCnt;
+          pPill.className = "pill p-warn";
+        } else {
+          pPill.textContent = "Phantom/Queue: 0";
+          pPill.className = "pill " + (gGates.zero_phantom_stops ? "p-ok" : "p-warn");
+        }
+
+        const rPill = document.getElementById("gateRecallPill");
+        const minGold = grad.min_golden_clips_required || 20;
+        const goldCnt = grad.golden_clip_count || 0;
+        rPill.textContent = "WA Recall: " + (typeof grad.stop_and_red_recall === "number"
+          ? ((grad.stop_and_red_recall * 100).toFixed(1) + "% (" + goldCnt + "/" + minGold + ")")
+          : (goldCnt + "/" + minGold + " golden"));
+        rPill.className = "pill " + (gGates.stop_and_red_recall ? "p-ok" : "p-warn");
+
+        const hilPill = document.getElementById("gateHilPill");
+        hilPill.textContent = gGates.hil_soak_passed
+          ? ("HIL Soak: PASS (" + Math.round(hil.duration_s || 0) + "s)")
+          : "HIL Soak: REQUIRED";
+        hilPill.className = "pill " + (gGates.hil_soak_passed ? "p-ok" : "p-bad");
+
         document.getElementById("gradMilesBar").style.width = Math.max(0, Math.min(100, Number(grad.miles_progress_pct || 0))) + "%";
+
+        const blkEl = document.getElementById("gradBlockers");
+        const blockers = grad.blockers || [];
+        if (grad.active_ready) {
+          blkEl.textContent = "All 6 Shadow-to-Active release gates PASSED.";
+          blkEl.style.color = "#86efac";
+        } else if (blockers.length) {
+          blkEl.textContent = "Blockers (" + blockers.length + "): " + blockers.join(" | ");
+          blkEl.style.color = "#fcd34d";
+        } else {
+          blkEl.textContent = "Shadow Mode required until all 6 gates pass.";
+          blkEl.style.color = "";
+        }
+      }
+
+      if (data.workers) {
+        renderFleetBar(data.workers, data.train_jobs || []);
       }
 
       const hot = (data.disks || {}).hot || {};
@@ -1276,9 +1391,6 @@ th{color:var(--muted);text-transform:uppercase;font-size:11px}
       document.getElementById("coldDiskBar").style.width = (cold.used_pct || 0) + "%";
 
       const g = data.gpu || {};
-      const gHdr = document.getElementById("hdrGpu");
-      gHdr.textContent = "RTX 5080: " + (g.available ? "READY" : "BUSY");
-      gHdr.className = "pill " + (g.available ? "p-ok" : "p-warn");
       const gw = document.getElementById("gpuWindowPill");
       gw.textContent = g.in_night_owl_window ? "Night Owl OPEN" : ("Night Owl: " + (g.night_owl_window_pt || "01-06 PT"));
       gw.className = "pill " + (g.in_night_owl_window ? "p-ok" : "p-info");
@@ -1303,6 +1415,15 @@ th{color:var(--muted);text-transform:uppercase;font-size:11px}
   loadReview();
   loadModels();
   loadHealth();
+
+  // 5-second live auto-refresh for fleet, graduation gates, and background jobs
+  setInterval(() => {
+    if (document.hidden) return;
+    loadFleetAndTrainJobs();
+    loadHealth();
+    if (activeTab === "models") loadModels();
+    else if (activeTab === "sync") loadSync();
+  }, 5000);
 })();
 </script>
 </body>
@@ -1427,7 +1548,7 @@ class _ControlCenterHandler(BaseHTTPRequestHandler):
       return
 
     if route == "/api/graduation":
-      self._send_json(HTTPStatus.OK, {"ok": True, "graduation": cc.db.get_shadow_graduation_status()})
+      self._send_json(HTTPStatus.OK, {"ok": True, "graduation": evaluate_shadow_graduation(cc.db)})
       return
 
     if route == "/api/models":
@@ -1551,12 +1672,27 @@ class _ControlCenterHandler(BaseHTTPRequestHandler):
       self._send_json(status_code, payload)
       return
 
+    # POST /api/review/<id>/undo
+    if route.startswith("/api/review/") and route.endswith("/undo"):
+      item_id = unquote(route[len("/api/review/"):-len("/undo")])
+      if not item_id or "/" in item_id:
+        self._send_json(HTTPStatus.BAD_REQUEST, {"ok": False, "error": "invalid item_id"})
+        return
+      status_code, payload = cc.undo_review(item_id)
+      self._send_json(status_code, payload)
+      return
+
     # POST /api/actions/<action>
     if route.startswith("/api/actions/"):
       action = unquote(route[len("/api/actions/"):])
       if action not in ACTION_NAMES:
         self._send_json(HTTPStatus.NOT_FOUND, {"ok": False, "error": f"unknown action: {action}"})
         return
+      if action == "hot-push":
+        err_msg = cc.validate_hot_push(body)
+        if err_msg is not None:
+          self._send_json(HTTPStatus.BAD_REQUEST, {"ok": False, "error": err_msg})
+          return
       job = cc.jobs.submit(action, body)
       self._send_json(
         HTTPStatus.ACCEPTED,
@@ -1595,6 +1731,8 @@ class FlywheelControlCenter:
     self.jobs = BackgroundJobManager(handlers)
 
     self._lifecycle_lock = threading.Lock()
+    self._undo_lock = threading.Lock()
+    self._review_undo_history: dict[str, dict[str, Any]] = {}
     self._httpd: _ControlCenterHTTPServer | None = None
     self._thread: threading.Thread | None = None
 
@@ -1657,10 +1795,25 @@ class FlywheelControlCenter:
       if cls_name not in self.cfg.wa_mutcd_classes:
         return HTTPStatus.BAD_REQUEST, {"ok": False, "error": f"unknown class: {cls_name!r}"}
       base_boxes = approved_boxes if isinstance(approved_boxes, list) else existing.get("proposed_boxes", [])
+      if not base_boxes:
+        return HTTPStatus.BAD_REQUEST, {
+          "ok": False,
+          "error": "cannot relabel item with no proposed boxes (would fabricate fake geometry)",
+        }
       approved_boxes = _relabel_boxes(base_boxes, cls_name)
 
     if status == "hard_negative":
       approved_boxes = []
+
+    with self._undo_lock:
+      self._review_undo_history[item_id] = {
+        "status": str(existing.get("status", "pending")),
+        "approved_boxes": list(existing.get("approved_boxes") or []),
+        "split": str(existing.get("split", "train")),
+      }
+      if len(self._review_undo_history) > 200:
+        oldest_key = next(iter(self._review_undo_history))
+        self._review_undo_history.pop(oldest_key, None)
 
     updated = self.db.decide_review_item(
       item_id,
@@ -1674,6 +1827,43 @@ class FlywheelControlCenter:
       "counts": self.db.count_review_items(),
       "next_item": self.db.get_next_pending_review(offset=0),
     }
+
+  def undo_review(self, item_id: str) -> tuple[HTTPStatus, dict[str, Any]]:
+    """Revert a recently decided review item back to its prior state (or pending)."""
+    existing = self.db.get_review_item(item_id)
+    if existing is None:
+      return HTTPStatus.NOT_FOUND, {"ok": False, "error": f"review item not found: {item_id}"}
+
+    with self._undo_lock:
+      prev = self._review_undo_history.pop(item_id, None)
+
+    prev_status = prev["status"] if prev is not None else "pending"
+    prev_boxes = prev["approved_boxes"] if prev is not None else []
+    prev_split = prev["split"] if prev is not None else str(existing.get("split", "train"))
+    restored = self.db.decide_review_item(
+      item_id,
+      prev_status,
+      approved_boxes=prev_boxes,
+      split=prev_split,
+    )
+    return HTTPStatus.OK, {
+      "ok": True,
+      "undone_item_id": item_id,
+      "item": restored,
+      "counts": self.db.count_review_items(),
+      "next_item": self.db.get_next_pending_review(offset=0),
+    }
+
+  def validate_hot_push(self, body: dict[str, Any]) -> str | None:
+    """Block hot-pushing any registered model version that failed 4-gate replay."""
+    version_id = body.get("version_id")
+    if not version_id:
+      return None
+    versions = self.db.list_model_versions(limit=200)
+    match = next((v for v in versions if v.get("version_id") == str(version_id)), None)
+    if match is not None and not match.get("gates_passed"):
+      return f"Refusing to hot-push {version_id}: failed 4-gate replay"
+    return None
 
   def get_models_payload(self) -> dict[str, Any]:
     counts = self.db.count_review_items()

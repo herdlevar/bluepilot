@@ -31,6 +31,7 @@ PARAM_VBATT_PAUSE_CHARGING = "vbatt_pause_charging"
 PARAM_DISABLE_POWER_DOWN = "DisablePowerDown"
 PARAM_FORCE_POWER_DOWN = "ForcePowerDown"
 PARAM_ATHENAD_UPLOAD_QUEUE = "AthenadUploadQueue"
+PARAM_POWER_STATUS = "MaverickPowerStatus"
 
 # Policy defaults & timing constants
 DEFAULT_HOME_WINDOW_MIN = 12
@@ -46,7 +47,12 @@ HARD_VOLTAGE_MIN_OFFROAD_S = 30.0
 HOME_EARLY_IDLE_MIN_OFFROAD_S = 120.0
 PARKED_WAKE_AWAY_WINDOW_S = 90.0
 DEV_STAY_AWAKE_MAX_S = 60.0 * 60.0
+SSH_ACTIVE_MAX_OFFROAD_S = 15.0 * 60.0
+SYNC_LEASE_PATH = "/tmp/maverick_sync_lease"
+SYNC_LEASE_MAX_AGE_S = 600.0
 DEFAULT_CHECK_INTERVAL_S = 5.0
+DEFAULT_UPLOAD_CHECK_INTERVAL_S = 30.0
+DEFAULT_SSH_CHECK_INTERVAL_S = 5.0
 
 UPLOAD_ATTR_NAME = "user.upload"
 UPLOAD_ATTR_VALUE = b"1"
@@ -70,19 +76,47 @@ def normalize_ssid(ssid: str | bytes | None) -> str:
   return text.replace("\u2019", "'").strip("\x00\r\n")
 
 
-def _get_ssid_from_wpa_supplicant() -> str | None:
+def _has_wifi_default_route(proc_route_path: str = "/proc/net/route") -> bool | None:
+  """Ultra-fast (<0.05 ms) check for an up wlan* route via procfs (returns None if unreadable)."""
+  try:
+    with open(proc_route_path, encoding="utf-8") as fh:
+      lines = fh.readlines()[1:]
+  except OSError:
+    return None
+  for line in lines:
+    parts = line.split()
+    if len(parts) < 4:
+      continue
+    iface, flags_hex = parts[0], parts[3]
+    try:
+      flags = int(flags_hex, 16)
+    except ValueError:
+      continue
+    if iface.startswith("wlan") and (flags & 0x1):
+      return True
+  return False
+
+
+def _probe_wpa_supplicant_ssid() -> tuple[bool, str | None]:
+  """Query wpa_supplicant Unix socket. Returns `(socket_reachable, ssid_or_none)`."""
   try:
     from openpilot.common.hardware.comma.hardware import wpa_supplicant_cmd
     status = wpa_supplicant_cmd("STATUS")
     if not status:
-      return None
+      return False, None
     wpa_state = status.get("wpa_state", "")
     if wpa_state and wpa_state != "COMPLETED":
-      return None
+      # Socket responded authoritatively: Wi-Fi is NOT connected (do not spawn DBus/CLI!).
+      return True, None
     ssid = normalize_ssid(status.get("ssid"))
-    return ssid or None
+    return True, (ssid or None)
   except Exception:
-    return None
+    return False, None
+
+
+def _get_ssid_from_wpa_supplicant() -> str | None:
+  _, ssid = _probe_wpa_supplicant_ssid()
+  return ssid
 
 
 def _get_ssid_from_networkmanager() -> str | None:
@@ -143,14 +177,80 @@ def _get_ssid_from_cli() -> str | None:
 
 
 def get_current_wifi_ssid() -> str | None:
-  """Return the currently connected Wi-Fi SSID, or None on non-Linux / error."""
+  """Return the currently connected Wi-Fi SSID without blocking `hardwared` when disconnected."""
   if sys.platform != "linux":
     return None
-  for probe in (_get_ssid_from_wpa_supplicant, _get_ssid_from_networkmanager, _get_ssid_from_cli):
+
+  # Fast procfs gate: if no wlan* route is up at all, Wi-Fi is disconnected (<0.05 ms, zero forks).
+  has_wifi_route = _has_wifi_default_route()
+  if has_wifi_route is False:
+    return None
+
+  # Authoritative Unix-socket query: if wpa_supplicant responds cleanly (even DISCONNECTED),
+  # stop immediately instead of falling through to blocking DBus + nmcli/iwgetid subprocesses.
+  reachable, wpa_ssid = _probe_wpa_supplicant_ssid()
+  if reachable:
+    return wpa_ssid
+
+  for probe in (_get_ssid_from_networkmanager, _get_ssid_from_cli):
     ssid = probe()
     if ssid:
       return ssid
   return None
+
+
+def is_ssh_session_active(
+  proc_net_paths: tuple[str, ...] = ("/proc/net/tcp", "/proc/net/tcp6"),
+  port: int = 22,
+) -> bool:
+  """Return True if an ESTABLISHED TCP socket exists on local port `port` (<0.1 ms procfs scan)."""
+  if sys.platform != "linux" and proc_net_paths == ("/proc/net/tcp", "/proc/net/tcp6"):
+    return False
+  port_hex = f":{int(port):04X}"
+  for path in proc_net_paths:
+    try:
+      with open(path, encoding="utf-8") as fh:
+        next(fh, None)  # header
+        for line in fh:
+          parts = line.split()
+          if len(parts) < 4:
+            continue
+          # parts[1] = local_address (IP:PORT hex), parts[3] = st ("01" == TCP_ESTABLISHED)
+          if parts[3] == "01" and parts[1].upper().endswith(port_hex):
+            return True
+    except OSError:
+      continue
+  return False
+
+
+def is_sync_lease_active(
+  lease_path: str = SYNC_LEASE_PATH,
+  max_age_s: float = SYNC_LEASE_MAX_AGE_S,
+  now_wall: float | None = None,
+) -> bool:
+  """Return True when an active Flywheel/dev sync lease exists at `lease_path`."""
+  try:
+    st = os.stat(lease_path)
+  except OSError:
+    return False
+
+  now_ts = time.time() if now_wall is None else float(now_wall)
+  # Support explicit unix expiry timestamp written into lease file (capped to max_age_s)
+  try:
+    with open(lease_path, encoding="utf-8") as fh:
+      raw = fh.read(64).strip()
+    if raw:
+      expiry_ts = float(raw)
+      if math.isfinite(expiry_ts):
+        if expiry_ts <= now_ts:
+          return False
+        if (expiry_ts - now_ts) <= max(60.0, float(max_age_s) * 2.0):
+          return True
+  except (OSError, ValueError):
+    pass
+
+  age_s = now_ts - st.st_mtime
+  return -60.0 <= age_s <= float(max_age_s)
 
 
 def _default_log_root() -> str:
@@ -277,6 +377,8 @@ class MaverickPowerPolicy:
     wifi_ssid_getter: Callable[[], str | None] | None = None,
     wifi_checker: Callable[[str], bool] | None = None,
     upload_idle_checker: Callable[[], bool] | None = None,
+    ssh_active_checker: Callable[[], bool] | None = None,
+    sync_lease_checker: Callable[[], bool] | None = None,
     clock: Callable[[], float] = time.monotonic,
     check_interval_s: float | None = None,
     log_root: str | None = None,
@@ -285,6 +387,8 @@ class MaverickPowerPolicy:
     self._wifi_ssid_getter = wifi_ssid_getter
     self._wifi_checker = wifi_checker
     self._upload_idle_checker = upload_idle_checker
+    self._ssh_active_checker = ssh_active_checker
+    self._sync_lease_checker = sync_lease_checker
     self._clock = clock
     self._log_root = log_root
 
@@ -297,7 +401,12 @@ class MaverickPowerPolicy:
     self._upload_cache_s = (
       check_interval_s
       if check_interval_s is not None
-      else (0.0 if upload_idle_checker is not None else DEFAULT_CHECK_INTERVAL_S)
+      else (0.0 if upload_idle_checker is not None else DEFAULT_UPLOAD_CHECK_INTERVAL_S)
+    )
+    self._ssh_cache_s = (
+      check_interval_s
+      if check_interval_s is not None
+      else (0.0 if (ssh_active_checker is not None or sync_lease_checker is not None) else DEFAULT_SSH_CHECK_INTERVAL_S)
     )
 
     self._voltage_filter = VoltageMovingAverage(VOLTAGE_AVG_WINDOW_S)
@@ -305,14 +414,24 @@ class MaverickPowerPolicy:
     self._cached_home_wifi: bool = False
     self._last_upload_check_t: float | None = None
     self._cached_upload_idle: bool = False
+    self._last_ssh_check_t: float | None = None
+    self._cached_ssh_active: bool = False
+    self._cached_sync_lease_active: bool = False
 
     # Diagnostic / HUD status snapshot
     self._state: str = "disabled"
+    self._last_enabled: bool = False
     self._last_voltage_v: float | None = None
     self._last_offroad_s: float = 0.0
     self._last_energy_wh: float = 0.0
     self._last_home_wifi: bool = False
+    self._last_favorite_ssid: str = ""
+    self._last_dev_stay_awake: bool = False
+    self._last_ssh_active: bool = False
+    self._last_sync_lease_active: bool = False
+    self._last_shutdown_in_s: float | None = None
     self._last_shutdown_reason: str | None = None
+    self._last_updated_mono_s: float = 0.0
 
   # --- Safe Params readers ---
 
@@ -418,6 +537,7 @@ class MaverickPowerPolicy:
       return self._cached_home_wifi
 
     favorite_ssid = self._get_str(PARAM_FAVORITE_SSID)
+    self._last_favorite_ssid = favorite_ssid
     if not favorite_ssid:
       is_home = False
     elif self._wifi_checker is not None:
@@ -437,6 +557,37 @@ class MaverickPowerPolicy:
     self._cached_home_wifi = is_home
     self._last_home_wifi = is_home
     return is_home
+
+  def _check_ssh_and_sync_active(self, now: float) -> tuple[bool, bool]:
+    if (
+      self._ssh_cache_s > 0.0
+      and self._last_ssh_check_t is not None
+      and 0.0 <= (now - self._last_ssh_check_t) < self._ssh_cache_s
+    ):
+      return self._cached_ssh_active, self._cached_sync_lease_active
+
+    try:
+      if self._ssh_active_checker is not None:
+        ssh_active = bool(self._ssh_active_checker())
+      else:
+        ssh_active = is_ssh_session_active()
+    except Exception:
+      ssh_active = False
+
+    try:
+      if self._sync_lease_checker is not None:
+        lease_active = bool(self._sync_lease_checker())
+      else:
+        lease_active = is_sync_lease_active() if sys.platform == "linux" else False
+    except Exception:
+      lease_active = False
+
+    self._last_ssh_check_t = now
+    self._cached_ssh_active = ssh_active
+    self._cached_sync_lease_active = lease_active
+    self._last_ssh_active = ssh_active
+    self._last_sync_lease_active = lease_active
+    return ssh_active, lease_active
 
   def _check_upload_idle(self, now: float) -> bool:
     if (
@@ -471,13 +622,27 @@ class MaverickPowerPolicy:
     energy_wh: float,
     home_wifi: bool,
     shutdown_reason: str | None,
+    *,
+    enabled: bool = True,
+    dev_stay_awake: bool = False,
+    ssh_active: bool = False,
+    sync_lease_active: bool = False,
+    shutdown_in_s: float | None = None,
+    updated_mono_s: float | None = None,
   ) -> None:
     self._state = state
+    self._last_enabled = bool(enabled)
     self._last_voltage_v = voltage_v
     self._last_offroad_s = offroad_s
     self._last_energy_wh = energy_wh
     self._last_home_wifi = home_wifi
+    self._last_dev_stay_awake = bool(dev_stay_awake)
+    self._last_ssh_active = bool(ssh_active)
+    self._last_sync_lease_active = bool(sync_lease_active)
+    self._last_shutdown_in_s = None if shutdown_in_s is None else max(0.0, float(shutdown_in_s))
     self._last_shutdown_reason = shutdown_reason
+    if updated_mono_s is not None:
+      self._last_updated_mono_s = float(updated_mono_s)
 
   # --- Public tick & decision API ---
 
@@ -486,9 +651,15 @@ class MaverickPowerPolicy:
     self._voltage_filter.reset()
     self._last_wifi_check_t = None
     self._last_upload_check_t = None
+    self._last_ssh_check_t = None
+    self._cached_ssh_active = False
+    self._cached_sync_lease_active = False
     self._last_voltage_v = None
     self._last_energy_wh = 0.0
     self._last_offroad_s = 0.0
+    self._last_ssh_active = False
+    self._last_sync_lease_active = False
+    self._last_shutdown_in_s = None
     self._last_shutdown_reason = None
 
   def set_power_used(self, power_used_uwh: float) -> None:
@@ -554,35 +725,57 @@ class MaverickPowerPolicy:
       voltage_v = fallback_voltage_mv / 1000.0
 
     if not self.is_enabled():
-      self._set_status("disabled", voltage_v, 0.0, energy_wh, self._last_home_wifi, None)
+      self._set_status(
+        "disabled", voltage_v, 0.0, energy_wh, self._last_home_wifi, None,
+        enabled=False, updated_mono_s=now,
+      )
       return False
 
     if ignition:
       self._reset_dev_stay_awake_if_set()
       if self._get_bool(PARAM_FORCE_POWER_DOWN, False):
-        self._set_status("shutting_down", voltage_v, 0.0, energy_wh, self._last_home_wifi, "force_power_down")
+        self._set_status(
+          "shutting_down", voltage_v, 0.0, energy_wh, self._last_home_wifi, "force_power_down",
+          shutdown_in_s=0.0, updated_mono_s=now,
+        )
         return True
-      self._set_status("onroad", voltage_v, 0.0, energy_wh, self._last_home_wifi, None)
+      self._set_status(
+        "onroad", voltage_v, 0.0, energy_wh, self._last_home_wifi, None,
+        updated_mono_s=now,
+      )
       return False
 
     if offroad_timestamp is None:
-      self._set_status("active", voltage_v, 0.0, energy_wh, self._last_home_wifi, None)
+      self._set_status(
+        "active", voltage_v, 0.0, energy_wh, self._last_home_wifi, None,
+        updated_mono_s=now,
+      )
       return False
 
     t = self._clock() if now is None else now
     offroad_s = max(0.0, t - offroad_timestamp)
     home_wifi = self._check_home_wifi(t)
+    ssh_active, sync_lease_active = self._check_ssh_and_sync_active(t)
 
     if self._get_bool(PARAM_FORCE_POWER_DOWN, False):
-      self._set_status("shutting_down", voltage_v, offroad_s, energy_wh, home_wifi, "force_power_down")
+      self._set_status(
+        "shutting_down", voltage_v, offroad_s, energy_wh, home_wifi, "force_power_down",
+        ssh_active=ssh_active, sync_lease_active=sync_lease_active, shutdown_in_s=0.0, updated_mono_s=t,
+      )
       return True
 
     if not in_car:
-      self._set_status("not_in_car", voltage_v, offroad_s, energy_wh, home_wifi, None)
+      self._set_status(
+        "not_in_car", voltage_v, offroad_s, energy_wh, home_wifi, None,
+        ssh_active=ssh_active, sync_lease_active=sync_lease_active, updated_mono_s=t,
+      )
       return False
 
     if self._get_bool(PARAM_DISABLE_POWER_DOWN, False):
-      self._set_status("power_down_disabled", voltage_v, offroad_s, energy_wh, home_wifi, None)
+      self._set_status(
+        "power_down_disabled", voltage_v, offroad_s, energy_wh, home_wifi, None,
+        ssh_active=ssh_active, sync_lease_active=sync_lease_active, updated_mono_s=t,
+      )
       return False
 
     effective_min_v = self._effective_min_voltage_v()
@@ -592,53 +785,108 @@ class MaverickPowerPolicy:
     max_offroad_wh = self._get_float(PARAM_MAX_OFFROAD_WH, DEFAULT_MAX_OFFROAD_WH, min_value=0.0)
     dev_stay_awake = self._get_bool(PARAM_DEV_STAY_AWAKE, False)
 
-    # 1. Hard voltage floor (bypasses DELAY_SHUTDOWN_TIME_S, MIN_ON_TIME_S, and DevStayAwake)
+    # 1. Hard voltage floor (bypasses DELAY_SHUTDOWN_TIME_S, MIN_ON_TIME_S, SSH/sync, and DevStayAwake)
     if voltage_v is not None and voltage_v < effective_min_v and offroad_s >= HARD_VOLTAGE_MIN_OFFROAD_S:
-      self._set_status("shutting_down", voltage_v, offroad_s, energy_wh, home_wifi, "low_voltage")
+      self._set_status(
+        "shutting_down", voltage_v, offroad_s, energy_wh, home_wifi, "low_voltage",
+        dev_stay_awake=dev_stay_awake, ssh_active=ssh_active, sync_lease_active=sync_lease_active,
+        shutdown_in_s=0.0, updated_mono_s=t,
+      )
       return True
 
     # 2. DevStayAwake override (60 min driveway SSH window, still guarded by hard voltage floor above)
     if dev_stay_awake:
       if offroad_s >= DEV_STAY_AWAKE_MAX_S:
-        self._set_status("shutting_down", voltage_v, offroad_s, energy_wh, home_wifi, "dev_stay_awake_timeout")
+        self._set_status(
+          "shutting_down", voltage_v, offroad_s, energy_wh, home_wifi, "dev_stay_awake_timeout",
+          dev_stay_awake=True, ssh_active=ssh_active, sync_lease_active=sync_lease_active,
+          shutdown_in_s=0.0, updated_mono_s=t,
+        )
         return True
-      self._set_status("dev_stay_awake", voltage_v, offroad_s, energy_wh, home_wifi, None)
+      self._set_status(
+        "dev_stay_awake", voltage_v, offroad_s, energy_wh, home_wifi, None,
+        dev_stay_awake=True, ssh_active=ssh_active, sync_lease_active=sync_lease_active,
+        shutdown_in_s=DEV_STAY_AWAKE_MAX_S - offroad_s, updated_mono_s=t,
+      )
       return False
 
-    # 3. Offroad energy cap (immediate shutdown once reached)
+    # 3. Offroad energy cap (immediate shutdown once reached — protects 12V BMS even during SSH/sync)
     if energy_wh >= max_offroad_wh:
-      self._set_status("shutting_down", voltage_v, offroad_s, energy_wh, home_wifi, "energy_cap")
+      self._set_status(
+        "shutting_down", voltage_v, offroad_s, energy_wh, home_wifi, "energy_cap",
+        ssh_active=ssh_active, sync_lease_active=sync_lease_active, shutdown_in_s=0.0, updated_mono_s=t,
+      )
       return True
 
     home_healthy = home_wifi and (voltage_v is not None) and (voltage_v >= home_healthy_v)
+
+    # 3b. Active SSH (:22) or Flywheel sync lease (/tmp/maverick_sync_lease):
+    # Never kill an active SSH/SCP session at 90s/120s! Strictly capped below hard 12.35V floor & 2.0 Wh cap.
+    if ssh_active or sync_lease_active:
+      ssh_window_s = max(home_window_s, SSH_ACTIVE_MAX_OFFROAD_S) if home_healthy else min(home_window_s, SSH_ACTIVE_MAX_OFFROAD_S)
+      if ssh_window_s < away_window_s:
+        ssh_window_s = away_window_s
+      if offroad_s >= ssh_window_s:
+        self._set_status(
+          "shutting_down", voltage_v, offroad_s, energy_wh, home_wifi, "ssh_sync_timeout",
+          ssh_active=ssh_active, sync_lease_active=sync_lease_active, shutdown_in_s=0.0, updated_mono_s=t,
+        )
+        return True
+      self._set_status(
+        "ssh_sync_active", voltage_v, offroad_s, energy_wh, home_wifi, None,
+        ssh_active=ssh_active, sync_lease_active=sync_lease_active,
+        shutdown_in_s=ssh_window_s - offroad_s, updated_mono_s=t,
+      )
+      return False
 
     # 4. Parked-wakeup protection (started_seen=False): never wait stock MIN_ON_TIME_S (1 hour)
     if not started_seen:
       parked_limit_s = away_window_s if home_healthy else min(away_window_s, PARKED_WAKE_AWAY_WINDOW_S)
       if offroad_s >= parked_limit_s:
-        self._set_status("shutting_down", voltage_v, offroad_s, energy_wh, home_wifi, "parked_wakeup")
+        self._set_status(
+          "shutting_down", voltage_v, offroad_s, energy_wh, home_wifi, "parked_wakeup",
+          shutdown_in_s=0.0, updated_mono_s=t,
+        )
         return True
-      self._set_status("parked_wakeup", voltage_v, offroad_s, energy_wh, home_wifi, None)
+      self._set_status(
+        "parked_wakeup", voltage_v, offroad_s, energy_wh, home_wifi, None,
+        shutdown_in_s=parked_limit_s - offroad_s, updated_mono_s=t,
+      )
       return False
 
     # 5. Smart Wi-Fi window (normal post-drive offroad)
     if home_healthy:
       if offroad_s >= home_window_s:
-        self._set_status("shutting_down", voltage_v, offroad_s, energy_wh, home_wifi, "home_window_timeout")
+        self._set_status(
+          "shutting_down", voltage_v, offroad_s, energy_wh, home_wifi, "home_window_timeout",
+          shutdown_in_s=0.0, updated_mono_s=t,
+        )
         return True
       if offroad_s >= HOME_EARLY_IDLE_MIN_OFFROAD_S and self._check_upload_idle(t):
-        self._set_status("shutting_down", voltage_v, offroad_s, energy_wh, home_wifi, "home_uploads_idle")
+        self._set_status(
+          "shutting_down", voltage_v, offroad_s, energy_wh, home_wifi, "home_uploads_idle",
+          shutdown_in_s=0.0, updated_mono_s=t,
+        )
         return True
-      self._set_status("home_wifi_window", voltage_v, offroad_s, energy_wh, home_wifi, None)
+      self._set_status(
+        "home_wifi_window", voltage_v, offroad_s, energy_wh, home_wifi, None,
+        shutdown_in_s=home_window_s - offroad_s, updated_mono_s=t,
+      )
       return False
 
     # Away from home Wi-Fi (or home Wi-Fi with voltage below home healthy margin)
     if offroad_s >= away_window_s:
       reason = "voltage_margin_timeout" if home_wifi else "away_window"
-      self._set_status("shutting_down", voltage_v, offroad_s, energy_wh, home_wifi, reason)
+      self._set_status(
+        "shutting_down", voltage_v, offroad_s, energy_wh, home_wifi, reason,
+        shutdown_in_s=0.0, updated_mono_s=t,
+      )
       return True
 
-    self._set_status("away_window", voltage_v, offroad_s, energy_wh, home_wifi, None)
+    self._set_status(
+      "away_window", voltage_v, offroad_s, energy_wh, home_wifi, None,
+      shutdown_in_s=away_window_s - offroad_s, updated_mono_s=t,
+    )
     return False
 
   def get_power_status(self) -> dict[str, Any]:
@@ -650,4 +898,27 @@ class MaverickPowerPolicy:
       "energy_wh": round(self._last_energy_wh, 4),
       "home_wifi": self._last_home_wifi,
       "shutdown_reason": self._last_shutdown_reason,
+    }
+
+  def get_power_status_payload(self, now_mono_s: float | None = None) -> dict[str, Any]:
+    """Return full JSON-serializable `MaverickPowerStatus` payload for Params/MICI/HUD."""
+    updated = (
+      float(now_mono_s)
+      if now_mono_s is not None
+      else (self._last_updated_mono_s if self._last_updated_mono_s > 0.0 else float(self._clock()))
+    )
+    return {
+      "enabled": bool(self._last_enabled),
+      "state": self._state,
+      "voltage_lpf_v": round(self._last_voltage_v, 3) if self._last_voltage_v is not None else 0.0,
+      "offroad_s": round(self._last_offroad_s, 1),
+      "energy_wh": round(self._last_energy_wh, 4),
+      "home_wifi": bool(self._last_home_wifi),
+      "favorite_ssid": self._last_favorite_ssid or self._get_str(PARAM_FAVORITE_SSID),
+      "dev_stay_awake": bool(self._last_dev_stay_awake),
+      "ssh_active": bool(self._last_ssh_active),
+      "sync_lease_active": bool(self._last_sync_lease_active),
+      "shutdown_in_s": None if self._last_shutdown_in_s is None else round(self._last_shutdown_in_s, 1),
+      "shutdown_reason": self._last_shutdown_reason or "",
+      "updated_mono_s": round(updated, 1),
     }

@@ -86,6 +86,17 @@ _QUEUE_LOOM_BBOX_GROWTH_MIN: float = 0.08
 _QUEUE_LOOM_CLOSING_BRAKE_MPS: float = 2.5
 _QUEUE_LOOM_HARD_CAP_MPS2: float = 1.00
 
+# Async vision staleness, curve gas-override latchout, and safety floor constants
+_VISION_MAX_STALE_AGE_S: float = 0.80
+_CURVE_GAS_LATCHOUT_S: float = 8.0
+_CURVE_REGEN_HARD_CAP_MPS2: float = 2.60
+_HARD_DECEL_FLOOR_MPS2: float = 3.00
+_STATIC_STOP_COMMIT_MAX_DIST_M: float = 14.0
+_STATIC_STOP_COMMIT_MAX_SPEED_MPS: float = 6.5
+_STATIC_STOP_COMMIT_ABORT_SPEED_MPS: float = 8.5
+_STATIC_STOP_COMMIT_MAX_S: float = 9.0
+_STATIC_STOP_KINDS: frozenset[StopKind] = frozenset({StopKind.STOP_SIGN, StopKind.RAILWAY_CROSSING})
+
 
 def _clamp(value: float, low: float, high: float) -> float:
   return max(low, min(high, value))
@@ -238,10 +249,23 @@ def evaluate_curve_envelope(
   return best_active, best_v_curve, best_a_des
 
 
-def compute_yellow_dilemma_decel(v_ego_mps: float, d_stop_m: float, d_margin_m: float) -> float:
-  """Required uniform deceleration magnitude (m/s^2) to stop before stop margin."""
-  v = max(0.0, float(v_ego_mps))
-  return (v * v) / (2.0 * max(float(d_stop_m) - float(d_margin_m), 0.5))
+def compute_yellow_dilemma_decel(
+  v_ego_mps: float,
+  d_stop_m: float,
+  d_margin_m: float,
+  *,
+  actuator_delay_s: float = 0.20,
+  cur_decel_mps2: float = 0.0,
+) -> float:
+  """Required uniform deceleration magnitude (m/s^2) accounting for actuator lag."""
+  v = max(0.0, _safe_float(v_ego_mps, 0.0))
+  d_stop = _safe_float(d_stop_m, 0.0)
+  d_margin = _safe_float(d_margin_m, 0.0)
+  t_lag = max(0.0, _safe_float(actuator_delay_s, 0.20))
+  cur_d = max(0.0, _safe_float(cur_decel_mps2, 0.0))
+  d_lag = max(0.0, v * t_lag - 0.5 * cur_d * (t_lag * t_lag)) if cur_d < 0.8 else 0.0
+  d_avail = max(d_stop - d_margin - d_lag, 0.5)
+  return (v * v) / (2.0 * d_avail)
 
 
 @dataclass(slots=True)
@@ -294,6 +318,16 @@ class AnticipatePlanner:
     self._active_track_ids: set[int] = set()
     self._yellow_commit_node_id: int | None = None
     self._yellow_commit_until_s: float = 0.0
+    self._yellow_braking_latched_node_id: int | None = None
+    self._curve_latchout_until_s: float = 0.0
+    self._prev_curve_active: bool = False
+    self._prev_sl_regen_active: bool = False
+    # Close-range narrow-FOV blind-spot finish latch (static STOP_SIGN / RAILWAY_CROSSING ONLY)
+    self._static_commit_active: bool = False
+    self._static_commit_kind: StopKind = StopKind.NONE
+    self._static_commit_node_id: int = 0
+    self._static_commit_rem_m: float = 0.0
+    self._static_commit_until_s: float = 0.0
 
     # v2 STOP_AHEAD (W3-1) priming & pre-coast window
     self._stop_ahead_until_s: float = 0.0
@@ -324,10 +358,9 @@ class AnticipatePlanner:
     self.weather_guard.reset_latch()
     self._last_weather = WeatherAssessment()
 
-  def reset(self) -> None:
-    """Reset planner state cleanly (e.g. when disabled or offroad)."""
+  def _clear_active_longitudinal_state(self) -> None:
+    """Clear active longitudinal braking/hold state while keeping ignition latchouts & weather."""
     self._state = AnticipateStateCode.CLEAR
-    self._prev_watchdog_mode = WatchdogMode.FULL_10HZ
     self._a_cmd_prev = 0.0
     self._active_node_id = 0
     self._active_anchor_lat = 0.0
@@ -337,6 +370,22 @@ class AnticipatePlanner:
     self._active_track_ids.clear()
     self._yellow_commit_node_id = None
     self._yellow_commit_until_s = 0.0
+    self._yellow_braking_latched_node_id = None
+    self._hold_saw_red = False
+    self._hold_green_frames = 0
+    self._hold_light_state = TrafficLightState.UNKNOWN
+    self._prev_curve_active = False
+    self._prev_sl_regen_active = False
+    self._static_commit_active = False
+    self._static_commit_kind = StopKind.NONE
+    self._static_commit_node_id = 0
+    self._static_commit_rem_m = 0.0
+    self._static_commit_until_s = 0.0
+
+  def reset(self) -> None:
+    """Reset planner state cleanly (e.g. when disabled or offroad)."""
+    self._clear_active_longitudinal_state()
+    self._prev_watchdog_mode = WatchdogMode.FULL_10HZ
     self._stop_ahead_until_s = 0.0
     self._stop_ahead_remaining_m = 0.0
     self._stop_ahead_conf = 0.0
@@ -345,10 +394,8 @@ class AnticipatePlanner:
     self._sl_candidate_frames = 0
     self._confirmed_speed_limit_mph = 0
     self._sl_suppressed_mph = 0
-    self._hold_saw_red = False
-    self._hold_green_frames = 0
     self._last_green_chime_s = -1e9
-    self._hold_light_state = TrafficLightState.UNKNOWN
+    self._curve_latchout_until_s = 0.0
     self._latchouts.clear()
     self.weather_guard.reset_latch()
     self._last_weather = WeatherAssessment()
@@ -389,9 +436,10 @@ class AnticipatePlanner:
     return step_dt
 
   def _update_latchouts(self, ego: EgoState, dt: float) -> None:
+    v_ego_safe = max(0.0, _safe_float(ego.v_ego_mps, 0.0))
     remaining: list[_LatchoutEntry] = []
     for rec in self._latchouts:
-      rec.dist_traveled_m += max(0.0, ego.v_ego_mps) * dt
+      rec.dist_traveled_m += v_ego_safe * dt
       cooldown_done = self._clock_s >= rec.expires_t
       if ego.gps_valid and rec.gps_valid:
         d_anchor = haversine_m(ego.lat, ego.lon, rec.anchor_lat, rec.anchor_lon)
@@ -454,6 +502,7 @@ class AnticipatePlanner:
     self._a_cmd_prev = 0.0
     self._yellow_commit_node_id = None
     self._yellow_commit_until_s = 0.0
+    self._yellow_braking_latched_node_id = None
     self._stop_ahead_until_s = 0.0
     self._stop_ahead_remaining_m = 0.0
     self._stop_ahead_conf = 0.0
@@ -462,6 +511,13 @@ class AnticipatePlanner:
     self._hold_green_frames = 0
     self._hold_light_state = TrafficLightState.UNKNOWN
     self._active_track_ids.clear()
+    self._prev_curve_active = False
+    self._prev_sl_regen_active = False
+    self._static_commit_active = False
+    self._static_commit_kind = StopKind.NONE
+    self._static_commit_node_id = 0
+    self._static_commit_rem_m = 0.0
+    self._static_commit_until_s = 0.0
 
   def _is_anchor_latched_out(self, anchor: MapAnchor, ego: EgoState) -> bool:
     for rec in self._latchouts:
@@ -524,7 +580,7 @@ class AnticipatePlanner:
         continue
       if det.resolved_stop_kind not in (StopKind.SPEED_LIMIT, StopKind.NONE):
         continue
-      if det.confidence < _SPEED_LIMIT_MIN_CONF:
+      if not math.isfinite(det.confidence) or det.confidence < _SPEED_LIMIT_MIN_CONF:
         continue
       if best_sl is None or det.confidence > best_sl.confidence:
         best_sl = det
@@ -554,14 +610,18 @@ class AnticipatePlanner:
     if mode != SpeedLimitMode.EARLY_REGEN:
       return self._confirmed_speed_limit_mph, target_mps, False, 0.0
 
-    # Yield immediately on cruise RES/+ (suppresses current speed zone until a new sign)
-    if ego.resume_pressed and ego.v_ego_mps > target_mps + _SPEED_LIMIT_HYSTERESIS_MPS:
+    # Yield immediately on cruise RES/+ or gas press during active early-regen
+    # (suppresses current speed zone until a new speed limit sign is confirmed)
+    v_ego_safe = max(0.0, _safe_float(ego.v_ego_mps, 0.0))
+    if ego.resume_pressed and v_ego_safe > target_mps + _SPEED_LIMIT_HYSTERESIS_MPS:
+      self._sl_suppressed_mph = self._confirmed_speed_limit_mph
+    if ego.gas_pressed and self._prev_sl_regen_active:
       self._sl_suppressed_mph = self._confirmed_speed_limit_mph
 
     if ego.gas_pressed or self._sl_suppressed_mph == self._confirmed_speed_limit_mph:
       return self._confirmed_speed_limit_mph, target_mps, False, 0.0
 
-    overspeed = ego.v_ego_mps - target_mps
+    overspeed = v_ego_safe - target_mps
     if overspeed <= _SPEED_LIMIT_HYSTERESIS_MPS:
       return self._confirmed_speed_limit_mph, target_mps, False, 0.0
 
@@ -579,8 +639,9 @@ class AnticipatePlanner:
     dt: float,
   ) -> bool:
     """Update W3-1 STOP AHEAD warning sign priming & early-coast window."""
+    v_ego_safe = max(0.0, _safe_float(ego.v_ego_mps, 0.0))
     if self._stop_ahead_remaining_m > 0.0:
-      self._stop_ahead_remaining_m -= max(0.0, ego.v_ego_mps) * dt
+      self._stop_ahead_remaining_m -= v_ego_safe * dt
       if self._clock_s >= self._stop_ahead_until_s or self._stop_ahead_remaining_m <= 0.0:
         self._stop_ahead_until_s = 0.0
         self._stop_ahead_remaining_m = 0.0
@@ -595,11 +656,11 @@ class AnticipatePlanner:
         continue
       if not det.in_forward_cone:
         continue
-      if det.confidence < _STOP_AHEAD_MIN_CONF or det.hits < _STOP_AHEAD_MIN_FRAMES:
+      if not math.isfinite(det.confidence) or det.confidence < _STOP_AHEAD_MIN_CONF or det.hits < _STOP_AHEAD_MIN_FRAMES:
         continue
-      if det.distance_m > 0.0 and det.distance_m > eff_cfg.map_pre_coast_start_m:
+      if math.isfinite(det.distance_m) and det.distance_m > 0.0 and det.distance_m > eff_cfg.map_pre_coast_start_m:
         continue
-      if det.closing_rate_mps < 0.0:
+      if not math.isfinite(det.closing_rate_mps) or det.closing_rate_mps < 0.0:
         continue
       if best_det is None or det.confidence > best_det.confidence:
         best_det = det
@@ -680,7 +741,7 @@ class AnticipatePlanner:
         continue
       if det.resolved_stop_kind != StopKind.TRAFFIC_SIGNAL:
         continue
-      if det.confidence < min_conf or not det.in_forward_cone:
+      if not math.isfinite(det.confidence) or det.confidence < min_conf or not det.in_forward_cone:
         continue
 
       ls = det.light_state
@@ -734,20 +795,21 @@ class AnticipatePlanner:
       min_conf = max(0.42, min_conf - 0.10)
       min_frames = max(3, min_frames - 2)
 
-    if det.confidence < min_conf:
+    if not math.isfinite(det.confidence) or det.confidence < min_conf:
       return False
     if det.hits < min_frames:
       return False
     if not self._passes_unmapped_geometry(det, require_right_of_path=(kind == StopKind.STOP_SIGN)):
       return False
-    if det.distance_m <= 0.0 or det.distance_m > eff_cfg.map_pre_coast_start_m:
+    if not math.isfinite(det.distance_m) or det.distance_m <= 0.0 or det.distance_m > eff_cfg.map_pre_coast_start_m:
       return False
     # Require positive closing rate (reject stationary/receding/side-road signs)
-    if det.closing_rate_mps <= 0.0:
+    if not math.isfinite(det.closing_rate_mps) or det.closing_rate_mps <= 0.0:
       return False
-    if ego.v_ego_mps >= 2.0 and det.closing_rate_mps < eff_cfg.unmapped_min_closing_mps:
+    v_ego_safe = max(0.0, _safe_float(ego.v_ego_mps, 0.0))
+    if v_ego_safe >= 2.0 and det.closing_rate_mps < eff_cfg.unmapped_min_closing_mps:
       return False
-    if det.bbox_growth_rate < 0.0:
+    if not math.isfinite(det.bbox_growth_rate) or det.bbox_growth_rate < 0.0:
       return False
     return True
 
@@ -777,7 +839,7 @@ class AnticipatePlanner:
     for det in detections:
       if self._is_detection_latched_out(det, ego):
         continue
-      if det.confidence < min_conf:
+      if not math.isfinite(det.confidence) or det.confidence < min_conf:
         continue
       if not det.in_forward_cone:
         continue
@@ -833,11 +895,11 @@ class AnticipatePlanner:
         continue
       if det.resolved_stop_kind != StopKind.STOPPED_VEHICLE:
         continue
-      if not det.in_forward_cone or det.confidence < eff_cfg.vision_confirm_min_conf:
+      if not det.in_forward_cone or not math.isfinite(det.confidence) or det.confidence < eff_cfg.vision_confirm_min_conf:
         continue
-      if det.distance_m < _QUEUE_LOOM_MIN_DIST_M or det.distance_m > _QUEUE_LOOM_MAX_DIST_M:
+      if not math.isfinite(det.distance_m) or det.distance_m < _QUEUE_LOOM_MIN_DIST_M or det.distance_m > _QUEUE_LOOM_MAX_DIST_M:
         continue
-      if abs(det.lateral_offset_m) > _QUEUE_LOOM_MAX_LAT_M:
+      if not math.isfinite(det.lateral_offset_m) or abs(det.lateral_offset_m) > _QUEUE_LOOM_MAX_LAT_M:
         continue
       # Yield smoothly to Ford radar whenever radar already tracks a closer lead
       if ego.lead_present and 0.0 <= ego.lead_d_rel_m and (
@@ -858,15 +920,28 @@ class AnticipatePlanner:
 
   @staticmethod
   def _fuse_distances(d_map: float, d_vis: float) -> float:
-    if d_map >= 0.0 and d_vis > 0.0:
+    map_ok = math.isfinite(d_map) and d_map >= 0.0
+    vis_ok = math.isfinite(d_vis) and d_vis > 0.0
+    if map_ok and vis_ok:
       tol = max(30.0, 0.40 * d_map)
       if abs(d_vis - d_map) > tol:
+        # Guard against OSM intersection-center nodes (10-25 m past stop bar) while
+        # rejecting extreme pinhole outliers (< 35% of map distance).
+        if d_vis < d_map and d_vis >= max(3.0, 0.35 * d_map):
+          return 0.35 * d_map + 0.65 * d_vis
         return d_map
-      w_map = 0.70 if d_map > 45.0 else 0.55
+      # Bias toward shorter validated vision distance near intersections where OSM
+      # traffic_signals nodes commonly sit 10-20 m past the stop bar at center.
+      if d_vis < d_map and (d_map - d_vis) <= 22.0 and d_vis <= 55.0:
+        w_map = _clamp((d_vis - 20.0) / 35.0, 0.0, 0.30)
+      elif d_vis < d_map and d_map <= 75.0:
+        w_map = 0.30
+      else:
+        w_map = 0.70 if d_map > 45.0 else 0.55
       return w_map * d_map + (1.0 - w_map) * d_vis
-    if d_map >= 0.0:
+    if map_ok:
       return d_map
-    if d_vis > 0.0:
+    if vis_ok:
       return d_vis
     return -1.0
 
@@ -879,6 +954,8 @@ class AnticipatePlanner:
     cfg: HybridRegenConfig,
   ) -> float:
     """Compute gentle map-only or looming-vehicle regen coast deceleration."""
+    v_ego = max(0.0, _safe_float(v_ego, 0.0))
+    d_stop = max(0.0, _safe_float(d_stop, 0.0))
     d_eff = max(d_stop - cfg.stop_margin_m, 0.5)
     if v_ego <= 0.2:
       return 0.0
@@ -896,28 +973,40 @@ class AnticipatePlanner:
     cap_nominal_to_comfort: bool = False,
   ) -> float:
     """Compute Maverick Hybrid Early-Glide S-curve deceleration toward stop margin."""
+    v_ego = max(0.0, _safe_float(v_ego, 0.0))
+    d_stop = max(0.0, _safe_float(d_stop, 0.0))
     d_eff = max(d_stop - cfg.stop_margin_m, 0.0)
     v_f = cfg.feather_speed_mps
     a_f = cfg.feather_decel_mps2
     j_max = cfg.max_jerk_mps3
+    t_lag = max(0.0, _safe_float(cfg.long_actuator_delay_s, 0.20))
     d_feather = (v_f * v_f) / (2.0 * max(a_f, 0.05))
+    emg_cap = min(cfg.emergency_decel_max_mps2, _HARD_DECEL_FLOOR_MPS2)
 
     if v_ego < cfg.standstill_speed_mps and d_stop <= cfg.standstill_dist_m:
       return -a_f
 
+    # At or past stop margin: command real kinematic braking to stop before painted bar
+    # (never cap to -0.40 m/s^2 feather or comfort_decel when moving fast near stop bar).
     if d_eff <= 0.15:
-      if v_ego <= v_f:
+      if v_ego <= cfg.standstill_speed_mps:
         return -a_f
-      return -min(cfg.comfort_decel_max_mps2, max(v_ego / 0.8, a_f))
+      d_bar = max(d_stop - 0.40, 0.25)
+      d_bar_eff = max(d_bar - (0.5 * v_ego * t_lag if v_ego > 0.5 else 0.0), 0.20)
+      a_bar = (v_ego * v_ego) / (2.0 * d_bar_eff)
+      return -min(emg_cap, max(a_bar, a_f))
 
-    # Below feather speed (2.5 m/s): zero-lurch final feathering to -0.4 m/s^2
+    # Below feather speed (2.5 m/s): zero-lurch final feathering without under-braking
     if v_ego <= v_f:
-      a_kin = (v_ego * v_ego) / (2.0 * max(d_eff, 0.20))
-      if a_kin <= a_f * 1.45:
+      d_lag_low = 0.5 * v_ego * t_lag
+      a_kin = (v_ego * v_ego) / (2.0 * max(d_eff - d_lag_low, 0.20))
+      if a_kin <= a_f:
         if d_eff <= 0.5:
           return -a_f
-        return -min(a_f, max(a_kin, 0.15))
-      return -min(cfg.emergency_decel_max_mps2, a_kin)
+        return -max(a_kin, 0.15)
+      if a_kin <= a_f * 1.35:
+        return -a_kin
+      return -min(emg_cap, a_kin)
 
     # Check if we should begin the jerk-limited S-curve ease-out into feathering
     # so decel arrives smoothly at -0.4 m/s^2 right as speed reaches 2.5 m/s.
@@ -929,19 +1018,44 @@ class AnticipatePlanner:
         v_end = max(0.0, v_ego - dv_ramp)
         d_ramp = v_ego * t_ramp - 0.5 * cur_decel * (t_ramp * t_ramp) + (j_max / 6.0) * (t_ramp ** 3)
         d_after = (v_end * v_end) / (2.0 * max(a_f, 0.05))
-        if d_eff >= d_ramp + d_after - 0.25:
+        if d_eff >= d_ramp + d_after + 0.5 * v_ego * t_lag:
           return -a_f
+
+    # Account for longitudinal actuator lag & jerk ramp-up shortfall when increasing decel
+    d_to_feather_raw = d_eff - d_feather
+    a_est = (
+      max(0.0, (v_ego * v_ego - v_f * v_f) / (2.0 * max(d_to_feather_raw, 0.5)))
+      if d_to_feather_raw > 0.5
+      else (v_ego * v_ego) / (2.0 * max(d_eff, 0.25))
+    )
+    da_needed = max(0.0, min(emg_cap, a_est) - cur_decel)
+    d_delay = 0.0
+    if da_needed > 0.05 and a_est > 0.15:
+      j_eff = j_max * 2.0 if a_est > cfg.comfort_decel_max_mps2 else j_max
+      t_ramp_up = da_needed / max(j_eff, 0.2)
+      shortfall_ratio = min(1.0, da_needed / max(a_est, 0.2))
+      d_delay = min(0.40 * d_eff, 18.0, v_ego * (t_lag + 0.5 * t_ramp_up) * shortfall_ratio)
 
     # Nominal early-glide regen deceleration targeting (d_feather, v_feather)
     if d_eff > d_feather + 0.5:
-      a_to_feather = max(0.0, (v_ego * v_ego - v_f * v_f) / (2.0 * (d_eff - d_feather)))
-      cap = cfg.comfort_decel_max_mps2 if cap_nominal_to_comfort else cfg.emergency_decel_max_mps2
+      d_avail = max(d_eff - d_feather - d_delay, 0.5)
+      a_to_feather = max(0.0, (v_ego * v_ego - v_f * v_f) / (2.0 * d_avail))
+      if cap_nominal_to_comfort:
+        # Smooth WET transition from comfort_decel_max (-1.2) -> emergency_decel_max (-2.5)
+        # inside 55 m so wet downhill approaches never overshoot while preserving -1.2 at range.
+        blend_start = 55.0
+        blend_end = d_feather + 0.5
+        alpha = _clamp((blend_start - d_eff) / max(blend_start - blend_end, 1.0), 0.0, 1.0)
+        cap = cfg.comfort_decel_max_mps2 + alpha * max(0.0, emg_cap - cfg.comfort_decel_max_mps2)
+      else:
+        cap = emg_cap
       a_mag = min(cap, a_to_feather)
       return -a_mag
 
     # Inside final feather distance while still above v_f: finish safely within caps
-    a_kin = (v_ego * v_ego) / (2.0 * max(d_eff, 0.25))
-    return -min(cfg.emergency_decel_max_mps2, a_kin)
+    d_close = max(d_eff - min(0.35 * d_eff, v_ego * t_lag), 0.25)
+    a_kin = (v_ego * v_ego) / (2.0 * d_close)
+    return -min(emg_cap, a_kin)
 
   def _apply_jerk_limit(
     self,
@@ -951,11 +1065,16 @@ class AnticipatePlanner:
     *,
     allow_emergency_jerk: bool = False,
   ) -> float:
+    a_raw = _clamp(_safe_float(a_raw, 0.0), -_HARD_DECEL_FLOOR_MPS2, 0.0)
     j_lim = cfg.max_jerk_mps3
-    if allow_emergency_jerk and a_raw < -cfg.comfort_decel_max_mps2:
-      j_lim = cfg.max_jerk_mps3 * 2.0
+    if allow_emergency_jerk:
+      if a_raw < -cfg.comfort_decel_max_mps2 - 0.15:
+        j_lim = cfg.max_jerk_mps3 * 3.0
+      elif a_raw < -cfg.comfort_decel_max_mps2 or (a_raw <= -1.90 and (a_raw - self._a_cmd_prev) < -1.80):
+        j_lim = cfg.max_jerk_mps3 * 2.0
     da_max = j_lim * dt
     a_cmd = _clamp(a_raw, self._a_cmd_prev - da_max, self._a_cmd_prev + da_max)
+    a_cmd = _clamp(a_cmd, -_HARD_DECEL_FLOOR_MPS2, 0.0)
     self._a_cmd_prev = a_cmd
     return a_cmd
 
@@ -1010,14 +1129,36 @@ class AnticipatePlanner:
     shadow_mode: bool = True,
     dt: float | None = 0.1,
     upcoming_curves: Sequence[tuple[float, float]] | None = None,
+    vision_frame_ts_s: float | None = None,
   ) -> AnticipateDecision:
     """Run one fusion + kinematics tick and return a complete `AnticipateDecision`."""
     step_dt = self._advance_clock(ego, dt)
     wd_mode = watchdog.mode if watchdog is not None else WatchdogMode.FULL_10HZ
     cpu_temp_c = watchdog.cpu_temp_c if watchdog is not None else 0.0
     infer_ms = watchdog.infer_ms if watchdog is not None else 0.0
-    vision_usable = wd_mode != WatchdogMode.DISABLED
+    v_ego = max(0.0, _safe_float(ego.v_ego_mps, 0.0))
+    v_cruise = max(0.0, _safe_float(ego.v_cruise_mps, 0.0))
     hv_soc_perc = _safe_float(ego.hv_soc_perc, -1.0)
+    op_long = bool(getattr(ego, "openpilot_longitudinal", True))
+
+    # Async vision-worker freshness check: if timestamped vision is > 0.80 s old,
+    # degrade safely to map-only/clear so frozen detections never drive braking.
+    vis_ts = vision_frame_ts_s
+    if vis_ts is None or not math.isfinite(vis_ts) or vis_ts <= 0.0:
+      ego_vts = float(getattr(ego, "vision_frame_ts_s", -1.0))
+      wd_vts = float(getattr(watchdog, "vision_frame_ts_s", -1.0)) if watchdog is not None else -1.0
+      if math.isfinite(ego_vts) and ego_vts > 0.0:
+        vis_ts = ego_vts
+      elif math.isfinite(wd_vts) and wd_vts > 0.0:
+        vis_ts = wd_vts
+      else:
+        vis_ts = -1.0
+
+    vision_stale = False
+    if vis_ts > 0.0 and ego.timestamp_s > 0.0 and math.isfinite(ego.timestamp_s):
+      if (ego.timestamp_s - vis_ts) > _VISION_MAX_STALE_AGE_S:
+        vision_stale = True
+    vision_usable = (wd_mode != WatchdogMode.DISABLED) and (not vision_stale)
 
     if not enabled:
       self.reset()
@@ -1037,6 +1178,8 @@ class AnticipatePlanner:
         weather_shadow_latched=False,
         regen_headroom=1.0,
         hv_soc_perc=hv_soc_perc,
+        vision_stale=vision_stale,
+        openpilot_longitudinal=op_long,
       )
 
     # 0. Weather Auto-Guard & Maverick Hybrid Regen-Ceiling
@@ -1052,6 +1195,64 @@ class AnticipatePlanner:
     prev_state = self._state
     self._update_latchouts(ego, step_dt)
 
+    # 0b. Cruise disengaged: never accumulate braking/STOPPED_HOLD state during manual driving
+    if not ego.cruise_enabled:
+      self._clear_active_longitudinal_state()
+      self._prev_watchdog_mode = wd_mode
+      return AnticipateDecision(
+        valid=True,
+        enabled=True,
+        shadow_mode=effective_shadow_mode,
+        actuate=False,
+        state=AnticipateStateCode.CLEAR,
+        latchout_active=bool(self._latchouts),
+        watchdog_mode=wd_mode,
+        cpu_temp_c=cpu_temp_c,
+        infer_ms=infer_ms,
+        reason="cruise_disabled",
+        timestamp_s=self._clock_s,
+        weather_tier=weather.tier,
+        weather_shadow_latched=weather.shadow_latched,
+        regen_headroom=regen_headroom,
+        hv_soc_perc=hv_soc_perc,
+        vision_stale=vision_stale,
+        openpilot_longitudinal=op_long,
+      )
+
+    # 0c. Manual brake pedal override: yield immediately (never fight driver braking)
+    if ego.brake_pressed:
+      if prev_state in (
+        AnticipateStateCode.MAP_PRE_COAST,
+        AnticipateStateCode.VISION_CONFIRMED_BRAKING,
+        AnticipateStateCode.YELLOW_COMMIT,
+        AnticipateStateCode.STOPPED_HOLD,
+      ):
+        self._record_latchout(ego, map_anchor, detections)
+        self._state = AnticipateStateCode.DRIVER_RELEASED_LATCHOUT
+      else:
+        self._clear_active_longitudinal_state()
+      self._prev_watchdog_mode = wd_mode
+      return AnticipateDecision(
+        valid=True,
+        enabled=True,
+        shadow_mode=effective_shadow_mode,
+        actuate=False,
+        state=self._state,
+        active_node_id=self._active_node_id,
+        latchout_active=bool(self._latchouts),
+        watchdog_mode=wd_mode,
+        cpu_temp_c=cpu_temp_c,
+        infer_ms=infer_ms,
+        reason="driver_brake_override",
+        timestamp_s=self._clock_s,
+        weather_tier=weather.tier,
+        weather_shadow_latched=weather.shadow_latched,
+        regen_headroom=regen_headroom,
+        hv_soc_perc=hv_soc_perc,
+        vision_stale=vision_stale,
+        openpilot_longitudinal=op_long,
+      )
+
     usable_detections: Sequence[VisionDetection] = detections if vision_usable else ()
 
     # Track confirmed speed limit sign & optional early-regen slowdown in parallel
@@ -1060,6 +1261,10 @@ class AnticipatePlanner:
       usable_detections,
       eff_cfg,
     )
+
+    # Gas override during active curve envelope latches out curve braking briefly
+    if ego.gas_pressed and self._prev_curve_active:
+      self._curve_latchout_until_s = self._clock_s + _CURVE_GAS_LATCHOUT_S
 
     # 1. Immediate driver override check -> DRIVER_RELEASED_LATCHOUT
     driver_override = (
@@ -1098,12 +1303,17 @@ class AnticipatePlanner:
         speed_limit_target_mps=sl_target_mps,
         green_light_ready=False,
         queue_looming_active=False,
+        sl_regen_active=False,
+        vision_stale=vision_stale,
+        openpilot_longitudinal=op_long,
       )
 
     # 2. Standstill hold persistence (never auto-proceed until gas or RES/+)
     if prev_state == AnticipateStateCode.STOPPED_HOLD:
       a_cmd = self._apply_jerk_limit(-eff_cfg.feather_decel_mps2, step_dt, eff_cfg)
       self._state = AnticipateStateCode.STOPPED_HOLD
+      self._prev_curve_active = False
+      self._prev_sl_regen_active = False
       green_ready, green_cue = self._evaluate_green_light_chime(ego, usable_detections)
       audio_cue = self._resolve_audio_cue(prev_state, self._state, wd_mode)
       if audio_cue == AudioCue.NONE and green_cue != AudioCue.NONE:
@@ -1117,7 +1327,7 @@ class AnticipatePlanner:
         state=AnticipateStateCode.STOPPED_HOLD,
         stop_kind=self._active_stop_kind,
         light_state=self._hold_light_state,
-        map_dist_m=map_anchor.d_map_m if map_anchor is not None else -1.0,
+        map_dist_m=map_anchor.d_map_m if (map_anchor is not None and math.isfinite(map_anchor.d_map_m)) else -1.0,
         fused_dist_m=0.0,
         confidence=1.0,
         v_target_mps=0.0,
@@ -1140,6 +1350,9 @@ class AnticipatePlanner:
         speed_limit_target_mps=sl_target_mps,
         green_light_ready=green_ready,
         queue_looming_active=False,
+        sl_regen_active=False,
+        vision_stale=vision_stale,
+        openpilot_longitudinal=op_long,
       )
 
     # Update W3-1 STOP AHEAD warning sign priming & early pre-coast window
@@ -1148,19 +1361,20 @@ class AnticipatePlanner:
     # 3. Filter usable OSM anchor against latchouts & effective pre-coast bounds
     active_anchor: MapAnchor | None = None
     anchor_suppressed = False
-    if map_anchor is not None and map_anchor.kind in _ACTIONABLE_MAP_KINDS:
+    if map_anchor is not None and map_anchor.kind in _ACTIONABLE_MAP_KINDS and math.isfinite(map_anchor.d_map_m):
       if self._is_anchor_latched_out(map_anchor, ego):
         anchor_suppressed = True
       elif -eff_cfg.map_clearance_pass_m <= map_anchor.d_map_m <= eff_cfg.map_pre_coast_start_m:
         active_anchor = map_anchor
 
     # Evaluate PSCM-aware early curve speed envelope in parallel (using weather/regen eff_cfg)
+    curve_suppressed = ego.gas_pressed or (self._clock_s < self._curve_latchout_until_s)
     curve_active, curve_v_target, curve_a_des = evaluate_curve_envelope(
-      ego.v_ego_mps,
-      ego.v_cruise_mps,
+      v_ego,
+      v_cruise,
       upcoming_curves,
       eff_cfg,
-      gas_pressed=ego.gas_pressed,
+      gas_pressed=curve_suppressed,
     )
 
     # 4. Yellow Commit hysteresis: never re-slam brakes once committed through intersection
@@ -1170,6 +1384,8 @@ class AnticipatePlanner:
       if same_node or (active_anchor is None and still_within_window and prev_state == AnticipateStateCode.YELLOW_COMMIT):
         self._state = AnticipateStateCode.YELLOW_COMMIT
         self._a_cmd_prev = 0.0
+        self._prev_curve_active = False
+        self._prev_sl_regen_active = False
         audio_cue = self._resolve_audio_cue(prev_state, self._state, wd_mode)
         self._prev_watchdog_mode = wd_mode
         return AnticipateDecision(
@@ -1205,9 +1421,27 @@ class AnticipatePlanner:
           speed_limit_target_mps=sl_target_mps,
           green_light_ready=False,
           queue_looming_active=False,
+          sl_regen_active=False,
+          vision_stale=vision_stale,
+          openpilot_longitudinal=op_long,
         )
       self._yellow_commit_node_id = None
       self._yellow_commit_until_s = 0.0
+
+    # Advance/expire close-range static-stop narrow-FOV finish latch
+    if self._static_commit_active:
+      self._static_commit_rem_m -= v_ego * step_dt
+      if (
+        anchor_suppressed
+        or self._clock_s >= self._static_commit_until_s
+        or self._static_commit_rem_m < -eff_cfg.map_clearance_pass_m
+        or v_ego > _STATIC_STOP_COMMIT_ABORT_SPEED_MPS
+      ):
+        self._static_commit_active = False
+        self._static_commit_kind = StopKind.NONE
+        self._static_commit_node_id = 0
+        self._static_commit_rem_m = 0.0
+        self._static_commit_until_s = 0.0
 
     # 5. Sensor Fusion State Machine
     new_state = AnticipateStateCode.CLEAR
@@ -1261,23 +1495,41 @@ class AnticipatePlanner:
           if is_green_release and light_conf >= eff_cfg.green_release_min_conf:
             # Confirmed green (or green left with left blinker) -> release smoothly to CLEAR!
             new_state = AnticipateStateCode.CLEAR
+            self._yellow_braking_latched_node_id = None
             a_stop_raw = 0.0
             reason = "green_left_release" if matched_vis.light_state == TrafficLightState.GREEN_LEFT else "green_light_release"
           elif is_red_stop:
             new_state = AnticipateStateCode.VISION_CONFIRMED_BRAKING
+            self._yellow_braking_latched_node_id = None
             a_stop_raw = self._compute_early_glide_braking_accel(
-              ego.v_ego_mps,
+              v_ego,
               fused_dist_m,
               cfg=eff_cfg,
               cap_nominal_to_comfort=cap_nominal_to_comfort,
             )
             reason = "osm_vision_red_left_arrow" if matched_vis.light_state == TrafficLightState.RED_LEFT else "osm_vision_red_light"
           elif matched_vis.light_state == TrafficLightState.YELLOW:
-            a_req = compute_yellow_dilemma_decel(ego.v_ego_mps, fused_dist_m, eff_cfg.stop_margin_m)
-            if a_req <= eff_cfg.yellow_commit_decel_mps2:
+            a_req = compute_yellow_dilemma_decel(
+              v_ego,
+              fused_dist_m,
+              eff_cfg.stop_margin_m,
+              actuator_delay_s=eff_cfg.long_actuator_delay_s,
+              cur_decel_mps2=max(0.0, -self._a_cmd_prev),
+            )
+            already_braking_yellow = (
+              prev_state == AnticipateStateCode.VISION_CONFIRMED_BRAKING
+              and self._yellow_braking_latched_node_id == active_anchor.node_id
+            )
+            commit_thresh = (
+              min(eff_cfg.emergency_decel_max_mps2, _HARD_DECEL_FLOOR_MPS2)
+              if already_braking_yellow
+              else eff_cfg.yellow_commit_decel_mps2
+            )
+            if a_req <= commit_thresh:
               new_state = AnticipateStateCode.VISION_CONFIRMED_BRAKING
+              self._yellow_braking_latched_node_id = active_anchor.node_id
               a_stop_raw = self._compute_early_glide_braking_accel(
-                ego.v_ego_mps,
+                v_ego,
                 fused_dist_m,
                 cfg=eff_cfg,
                 cap_nominal_to_comfort=cap_nominal_to_comfort,
@@ -1285,6 +1537,7 @@ class AnticipatePlanner:
               reason = "yellow_dilemma_stop"
             else:
               new_state = AnticipateStateCode.YELLOW_COMMIT
+              self._yellow_braking_latched_node_id = None
               self._yellow_commit_node_id = active_anchor.node_id
               self._yellow_commit_until_s = self._clock_s + 5.0
               a_stop_raw = 0.0
@@ -1292,8 +1545,9 @@ class AnticipatePlanner:
           else:
             # Light state UNKNOWN/OFF -> stay in gentle MAP_PRE_COAST (never hard brake blind)
             new_state = AnticipateStateCode.MAP_PRE_COAST
+            self._yellow_braking_latched_node_id = None
             a_stop_raw = self._compute_map_pre_coast_accel(
-              ego.v_ego_mps,
+              v_ego,
               active_anchor.d_map_m,
               max_decel_cap=map_only_cap,
               cfg=eff_cfg,
@@ -1302,25 +1556,49 @@ class AnticipatePlanner:
         else:
           # OSM + Vision confirmed STOP_SIGN / RAILWAY_CROSSING
           new_state = AnticipateStateCode.VISION_CONFIRMED_BRAKING
+          self._yellow_braking_latched_node_id = None
           a_stop_raw = self._compute_early_glide_braking_accel(
-            ego.v_ego_mps,
+            v_ego,
             fused_dist_m,
             cfg=eff_cfg,
             cap_nominal_to_comfort=cap_nominal_to_comfort,
           )
           reason = "osm_vision_confirmed_stop"
       else:
-        # Map-only pre-coast (<= eff_cfg.map_pre_coast_start_m, strictly capped <= -0.70 m/s^2)
-        fused_dist_m = active_anchor.d_map_m
-        confidence = active_anchor.confidence * 0.65
-        new_state = AnticipateStateCode.MAP_PRE_COAST
-        a_stop_raw = self._compute_map_pre_coast_accel(
-          ego.v_ego_mps,
-          active_anchor.d_map_m,
-          max_decel_cap=map_only_cap,
-          cfg=eff_cfg,
-        )
-        reason = "osm_map_pre_coast"
+        # Close-range static stop sign exited narrow 40-deg telephoto FOV during final feathering
+        if (
+          self._static_commit_active
+          and active_anchor.kind in _STATIC_STOP_KINDS
+          and self._static_commit_node_id == active_anchor.node_id
+        ):
+          d_est = max(0.0, self._static_commit_rem_m)
+          if active_anchor.d_map_m >= 0.0:
+            d_est = min(active_anchor.d_map_m, d_est)
+            self._static_commit_rem_m = d_est
+          fused_dist_m = d_est
+          confidence = max(active_anchor.confidence, 0.85)
+          new_state = AnticipateStateCode.VISION_CONFIRMED_BRAKING
+          self._yellow_braking_latched_node_id = None
+          a_stop_raw = self._compute_early_glide_braking_accel(
+            v_ego,
+            fused_dist_m,
+            cfg=eff_cfg,
+            cap_nominal_to_comfort=cap_nominal_to_comfort,
+          )
+          reason = "static_stop_fov_exit_finish"
+        else:
+          # Map-only pre-coast (<= eff_cfg.map_pre_coast_start_m, strictly capped <= -0.70 m/s^2)
+          fused_dist_m = active_anchor.d_map_m
+          confidence = active_anchor.confidence * 0.65
+          new_state = AnticipateStateCode.MAP_PRE_COAST
+          self._yellow_braking_latched_node_id = None
+          a_stop_raw = self._compute_map_pre_coast_accel(
+            v_ego,
+            active_anchor.d_map_m,
+            max_decel_cap=map_only_cap,
+            cfg=eff_cfg,
+          )
+          reason = "osm_map_pre_coast"
     else:
       # No active OSM anchor -> check vision-only unmapped stop sign/signal
       unmapped = self._select_unmapped_stop(
@@ -1344,17 +1622,34 @@ class AnticipatePlanner:
         self._active_stop_kind = stop_kind
 
         if stop_kind == StopKind.TRAFFIC_SIGNAL and light_state == TrafficLightState.YELLOW:
-          a_req = compute_yellow_dilemma_decel(ego.v_ego_mps, fused_dist_m, eff_cfg.stop_margin_m)
-          if a_req > eff_cfg.yellow_commit_decel_mps2:
+          a_req = compute_yellow_dilemma_decel(
+            v_ego,
+            fused_dist_m,
+            eff_cfg.stop_margin_m,
+            actuator_delay_s=eff_cfg.long_actuator_delay_s,
+            cur_decel_mps2=max(0.0, -self._a_cmd_prev),
+          )
+          already_braking_yellow = (
+            prev_state == AnticipateStateCode.VISION_CONFIRMED_BRAKING
+            and self._yellow_braking_latched_node_id == 0
+          )
+          commit_thresh = (
+            min(eff_cfg.emergency_decel_max_mps2, _HARD_DECEL_FLOOR_MPS2)
+            if already_braking_yellow
+            else eff_cfg.yellow_commit_decel_mps2
+          )
+          if a_req > commit_thresh:
             new_state = AnticipateStateCode.YELLOW_COMMIT
+            self._yellow_braking_latched_node_id = None
             self._yellow_commit_node_id = 0
             self._yellow_commit_until_s = self._clock_s + 5.0
             a_stop_raw = 0.0
             reason = "unmapped_yellow_commit"
           else:
             new_state = AnticipateStateCode.VISION_CONFIRMED_BRAKING
+            self._yellow_braking_latched_node_id = 0
             a_stop_raw = self._compute_early_glide_braking_accel(
-              ego.v_ego_mps,
+              v_ego,
               fused_dist_m,
               cfg=eff_cfg,
               cap_nominal_to_comfort=cap_nominal_to_comfort,
@@ -1362,8 +1657,9 @@ class AnticipatePlanner:
             reason = "unmapped_yellow_stop"
         else:
           new_state = AnticipateStateCode.VISION_CONFIRMED_BRAKING
+          self._yellow_braking_latched_node_id = None
           a_stop_raw = self._compute_early_glide_braking_accel(
-            ego.v_ego_mps,
+            v_ego,
             fused_dist_m,
             cfg=eff_cfg,
             cap_nominal_to_comfort=cap_nominal_to_comfort,
@@ -1373,58 +1669,106 @@ class AnticipatePlanner:
           else:
             reason = "unmapped_vision_confirmed_stop"
       else:
-        # Distant stopped-queue / brake-light looming cue (beyond Ford radar)
-        looming_veh = self._select_distant_stopped_vehicle(usable_detections, ego, eff_cfg)
-        if looming_veh is not None:
-          if looming_veh.track_id != 0:
-            matched_tracks.add(looming_veh.track_id)
-          stop_kind = StopKind.STOPPED_VEHICLE
-          vision_dist_m = looming_veh.distance_m
-          fused_dist_m = looming_veh.distance_m
-          confidence = looming_veh.confidence
-          new_state = AnticipateStateCode.MAP_PRE_COAST
-          queue_looming_active = True
-          looming_cap = min(_QUEUE_LOOM_HARD_CAP_MPS2, eff_cfg.stopped_vehicle_coast_decel_mps2, eff_cfg.comfort_decel_max_mps2)
-          a_stop_raw = self._compute_map_pre_coast_accel(
-            ego.v_ego_mps,
-            looming_veh.distance_m,
-            max_decel_cap=looming_cap,
+        self._yellow_braking_latched_node_id = None
+        if (
+          self._static_commit_active
+          and self._static_commit_kind in _STATIC_STOP_KINDS
+          and self._static_commit_node_id == 0
+          and self._static_commit_rem_m >= 0.0
+        ):
+          # Unmapped static stop sign exited narrow FOV during final 12 m feathering
+          stop_kind = self._static_commit_kind
+          fused_dist_m = max(0.0, self._static_commit_rem_m)
+          confidence = 0.85
+          self._active_node_id = 0
+          self._active_stop_kind = stop_kind
+          new_state = AnticipateStateCode.VISION_CONFIRMED_BRAKING
+          a_stop_raw = self._compute_early_glide_braking_accel(
+            v_ego,
+            fused_dist_m,
             cfg=eff_cfg,
+            cap_nominal_to_comfort=cap_nominal_to_comfort,
           )
-          reason = "distant_stopped_vehicle_coast"
-        elif stop_ahead_primed and not ego.gas_pressed:
-          # W3-1 STOP AHEAD warning sign gentle pre-coast (<= 0.65 m/s^2, NEVER full stop)
-          if self._stop_ahead_track_id != 0:
-            matched_tracks.add(self._stop_ahead_track_id)
-          stop_kind = StopKind.STOP_AHEAD
-          fused_dist_m = max(0.0, self._stop_ahead_remaining_m)
-          confidence = self._stop_ahead_conf
-          new_state = AnticipateStateCode.MAP_PRE_COAST
-          if ego.v_ego_mps > _STOP_AHEAD_MIN_SPEED_MPS:
-            dv2 = max(0.0, ego.v_ego_mps * ego.v_ego_mps - _STOP_AHEAD_MIN_SPEED_MPS * _STOP_AHEAD_MIN_SPEED_MPS)
-            a_req = dv2 / (2.0 * max(self._stop_ahead_remaining_m, 25.0))
-            sa_cap = min(_STOP_AHEAD_MAX_DECEL_MPS2, eff_cfg.comfort_decel_max_mps2)
-            a_stop_raw = -min(sa_cap, max(0.35, a_req))
-          else:
-            a_stop_raw = 0.0
-          reason = "stop_ahead_pre_coast"
-        elif self._latchouts and (anchor_suppressed or prev_state == AnticipateStateCode.DRIVER_RELEASED_LATCHOUT):
-          new_state = AnticipateStateCode.DRIVER_RELEASED_LATCHOUT
-          reason = "latchout_active"
+          reason = "unmapped_static_stop_fov_exit_finish"
         else:
-          new_state = AnticipateStateCode.CLEAR
-          reason = "passed_clearance_unconfirmed" if prev_state == AnticipateStateCode.MAP_PRE_COAST else "clear"
+          # Distant stopped-queue / brake-light looming cue (beyond Ford radar)
+          looming_veh = self._select_distant_stopped_vehicle(usable_detections, ego, eff_cfg)
+          if looming_veh is not None:
+            if looming_veh.track_id != 0:
+              matched_tracks.add(looming_veh.track_id)
+            stop_kind = StopKind.STOPPED_VEHICLE
+            vision_dist_m = looming_veh.distance_m
+            fused_dist_m = looming_veh.distance_m
+            confidence = looming_veh.confidence
+            new_state = AnticipateStateCode.MAP_PRE_COAST
+            queue_looming_active = True
+            looming_cap = min(_QUEUE_LOOM_HARD_CAP_MPS2, eff_cfg.stopped_vehicle_coast_decel_mps2, eff_cfg.comfort_decel_max_mps2)
+            a_stop_raw = self._compute_map_pre_coast_accel(
+              v_ego,
+              looming_veh.distance_m,
+              max_decel_cap=looming_cap,
+              cfg=eff_cfg,
+            )
+            reason = "distant_stopped_vehicle_coast"
+          elif stop_ahead_primed and not ego.gas_pressed:
+            # W3-1 STOP AHEAD warning sign gentle pre-coast (<= 0.65 m/s^2, NEVER full stop)
+            if self._stop_ahead_track_id != 0:
+              matched_tracks.add(self._stop_ahead_track_id)
+            stop_kind = StopKind.STOP_AHEAD
+            fused_dist_m = max(0.0, self._stop_ahead_remaining_m)
+            confidence = self._stop_ahead_conf
+            new_state = AnticipateStateCode.MAP_PRE_COAST
+            if v_ego > _STOP_AHEAD_MIN_SPEED_MPS:
+              dv2 = max(0.0, v_ego * v_ego - _STOP_AHEAD_MIN_SPEED_MPS * _STOP_AHEAD_MIN_SPEED_MPS)
+              a_req = dv2 / (2.0 * max(self._stop_ahead_remaining_m, 25.0))
+              sa_cap = min(_STOP_AHEAD_MAX_DECEL_MPS2, eff_cfg.comfort_decel_max_mps2)
+              a_stop_raw = -min(sa_cap, max(0.35, a_req))
+            else:
+              a_stop_raw = 0.0
+            reason = "stop_ahead_pre_coast"
+          elif self._latchouts and (anchor_suppressed or prev_state == AnticipateStateCode.DRIVER_RELEASED_LATCHOUT):
+            new_state = AnticipateStateCode.DRIVER_RELEASED_LATCHOUT
+            reason = "latchout_active"
+          else:
+            new_state = AnticipateStateCode.CLEAR
+            reason = "passed_clearance_unconfirmed" if prev_state == AnticipateStateCode.MAP_PRE_COAST else "clear"
 
     self._active_track_ids = matched_tracks
+
+    # Arm/refresh close-range static-stop FOV-exit latch ONLY when actively braking on confirmed static stop
+    if (
+      new_state == AnticipateStateCode.VISION_CONFIRMED_BRAKING
+      and stop_kind in _STATIC_STOP_KINDS
+      and 0.0 <= fused_dist_m <= _STATIC_STOP_COMMIT_MAX_DIST_M
+      and v_ego <= _STATIC_STOP_COMMIT_MAX_SPEED_MPS
+      and reason not in ("static_stop_fov_exit_finish", "unmapped_static_stop_fov_exit_finish")
+    ):
+      self._static_commit_active = True
+      self._static_commit_kind = stop_kind
+      self._static_commit_node_id = active_node_id
+      self._static_commit_rem_m = fused_dist_m
+      self._static_commit_until_s = self._clock_s + _STATIC_STOP_COMMIT_MAX_S
+    elif new_state != AnticipateStateCode.VISION_CONFIRMED_BRAKING:
+      self._static_commit_active = False
+      self._static_commit_kind = StopKind.NONE
+      self._static_commit_node_id = 0
+      self._static_commit_rem_m = 0.0
+      self._static_commit_until_s = 0.0
 
     # 6. Standstill hold transition near stop line
     if (
       new_state == AnticipateStateCode.VISION_CONFIRMED_BRAKING
       and fused_dist_m >= 0.0
       and fused_dist_m <= eff_cfg.standstill_dist_m
-      and (ego.v_ego_mps < eff_cfg.standstill_speed_mps or (ego.standstill and ego.v_ego_mps < 0.15))
+      and (v_ego < eff_cfg.standstill_speed_mps or (ego.standstill and v_ego < 0.15))
     ):
       new_state = AnticipateStateCode.STOPPED_HOLD
+      self._yellow_braking_latched_node_id = None
+      self._static_commit_active = False
+      self._static_commit_kind = StopKind.NONE
+      self._static_commit_node_id = 0
+      self._static_commit_rem_m = 0.0
+      self._static_commit_until_s = 0.0
       a_stop_raw = -eff_cfg.feather_decel_mps2
       reason = "entered_standstill_hold"
       if self._active_stop_kind == StopKind.TRAFFIC_SIGNAL:
@@ -1439,6 +1783,7 @@ class AnticipatePlanner:
 
     # 7. Combine virtual stop wall with PSCM curve envelope and Speed Limit early-regen
     # Real leads (in long_hook) and stricter stop walls ALWAYS win via min(...)
+    sl_regen_applied = False
     if new_state in (AnticipateStateCode.YELLOW_COMMIT, AnticipateStateCode.DRIVER_RELEASED_LATCHOUT):
       a_cmd = 0.0
       self._a_cmd_prev = 0.0
@@ -1450,10 +1795,16 @@ class AnticipatePlanner:
       if (curve_active or sl_regen_active) and not ego.gas_pressed:
         raw_clear = 0.0
         if curve_active:
-          raw_clear = min(raw_clear, curve_a_des)
+          raw_clear = min(raw_clear, max(curve_a_des, -_CURVE_REGEN_HARD_CAP_MPS2))
         if sl_regen_active:
-          raw_clear = min(raw_clear, sl_a_des)
+          raw_clear = min(raw_clear, max(sl_a_des, -_SPEED_LIMIT_REGEN_MAX_MPS2))
+          sl_regen_applied = True
         a_cmd = self._apply_jerk_limit(min(0.0, raw_clear), step_dt, eff_cfg)
+        if curve_active:
+          a_cmd = max(a_cmd, -_CURVE_REGEN_HARD_CAP_MPS2)
+        elif sl_regen_active:
+          a_cmd = max(a_cmd, -_SPEED_LIMIT_REGEN_MAX_MPS2)
+        self._a_cmd_prev = a_cmd
         if curve_active and sl_regen_active:
           v_target_mps = min(curve_v_target, sl_target_mps)
           reason = "pscm_curve_speed_limit_regen" if reason == "clear" else f"{reason}_curve_sl"
@@ -1478,13 +1829,18 @@ class AnticipatePlanner:
       # MAP_PRE_COAST, VISION_CONFIRMED_BRAKING, or STOPPED_HOLD
       combined_raw = a_stop_raw
       if curve_active and not ego.gas_pressed:
-        combined_raw = min(combined_raw, curve_a_des)
+        combined_raw = min(combined_raw, max(curve_a_des, -_CURVE_REGEN_HARD_CAP_MPS2))
       if sl_regen_active and not ego.gas_pressed:
-        combined_raw = min(combined_raw, sl_a_des)
+        combined_raw = min(combined_raw, max(sl_a_des, -_SPEED_LIMIT_REGEN_MAX_MPS2))
+        sl_regen_applied = True
 
-      # Enforce strict per-mode deceleration cap when in MAP_PRE_COAST without curve/SL
-      if new_state == AnticipateStateCode.MAP_PRE_COAST and not curve_active and not sl_regen_active:
-        if stop_kind == StopKind.STOP_AHEAD:
+      # Enforce strict per-mode deceleration cap aligned with SafetyInvariantWatchdog & long_hook
+      if new_state == AnticipateStateCode.MAP_PRE_COAST:
+        if curve_active:
+          cap = _CURVE_REGEN_HARD_CAP_MPS2
+        elif sl_regen_applied:
+          cap = _SPEED_LIMIT_REGEN_MAX_MPS2
+        elif stop_kind == StopKind.STOP_AHEAD:
           cap = min(_STOP_AHEAD_MAX_DECEL_MPS2, eff_cfg.comfort_decel_max_mps2)
         elif stop_kind == StopKind.STOPPED_VEHICLE:
           cap = min(_QUEUE_LOOM_HARD_CAP_MPS2, eff_cfg.stopped_vehicle_coast_decel_mps2, eff_cfg.comfort_decel_max_mps2)
@@ -1495,8 +1851,12 @@ class AnticipatePlanner:
       allow_emg = new_state == AnticipateStateCode.VISION_CONFIRMED_BRAKING
       a_cmd = self._apply_jerk_limit(combined_raw, step_dt, eff_cfg, allow_emergency_jerk=allow_emg)
 
-      if new_state == AnticipateStateCode.MAP_PRE_COAST and not curve_active and not sl_regen_active:
-        if stop_kind == StopKind.STOP_AHEAD:
+      if new_state == AnticipateStateCode.MAP_PRE_COAST:
+        if curve_active:
+          a_cmd = max(a_cmd, -_CURVE_REGEN_HARD_CAP_MPS2)
+        elif sl_regen_applied:
+          a_cmd = max(a_cmd, -_SPEED_LIMIT_REGEN_MAX_MPS2)
+        elif stop_kind == StopKind.STOP_AHEAD:
           a_cmd = max(a_cmd, -_STOP_AHEAD_MAX_DECEL_MPS2)
         elif stop_kind == StopKind.STOPPED_VEHICLE:
           a_cmd = max(a_cmd, -min(_QUEUE_LOOM_HARD_CAP_MPS2, eff_cfg.stopped_vehicle_coast_decel_mps2))
@@ -1505,15 +1865,15 @@ class AnticipatePlanner:
         self._a_cmd_prev = a_cmd
 
       if stop_kind == StopKind.STOP_AHEAD and new_state == AnticipateStateCode.MAP_PRE_COAST:
-        v_target_mps = min(ego.v_cruise_mps, max(_STOP_AHEAD_MIN_SPEED_MPS, ego.v_ego_mps + a_cmd))
+        v_target_mps = min(v_cruise, max(_STOP_AHEAD_MIN_SPEED_MPS, v_ego + a_cmd))
         x_virtual_stop_m = -1.0
         should_stop_flag = False
         actuate = (not effective_shadow_mode) and (not ego.gas_pressed) and (a_cmd < -1e-4)
       else:
-        v_target_mps = self._compute_v_target(new_state, ego.v_ego_mps, fused_dist_m, a_cmd, ego.v_cruise_mps, eff_cfg)
+        v_target_mps = self._compute_v_target(new_state, v_ego, fused_dist_m, a_cmd, v_cruise, eff_cfg)
         if curve_active and curve_v_target >= 0.0 and v_target_mps >= 0.0:
           v_target_mps = min(v_target_mps, curve_v_target)
-        if sl_regen_active and sl_target_mps >= 0.0 and v_target_mps >= 0.0:
+        if sl_regen_applied and sl_target_mps >= 0.0 and v_target_mps >= 0.0:
           v_target_mps = min(v_target_mps, sl_target_mps)
 
         x_virtual_stop_m = (
@@ -1525,6 +1885,8 @@ class AnticipatePlanner:
         actuate = (not effective_shadow_mode) and (not ego.gas_pressed)
 
     self._state = new_state
+    self._prev_curve_active = bool(curve_active and actuate)
+    self._prev_sl_regen_active = bool(sl_regen_applied and actuate)
     audio_cue = self._resolve_audio_cue(prev_state, new_state, wd_mode)
     self._prev_watchdog_mode = wd_mode
 
@@ -1562,4 +1924,7 @@ class AnticipatePlanner:
       speed_limit_target_mps=sl_target_mps,
       green_light_ready=False,
       queue_looming_active=queue_looming_active,
+      sl_regen_active=sl_regen_applied,
+      vision_stale=vision_stale,
+      openpilot_longitudinal=op_long,
     )

@@ -17,6 +17,7 @@ openpilot/cereal/messaging/tests/test_messaging.py                              
 openpilot/cereal/services.py                                                           # controllerStateBP, carStateBP, anticipateState services
 openpilot/common/hardware/comma/hardware.py                                            # no core frequency cap (thermal framework throttles)
 openpilot/common/params_keys.h                                                         # BluePilot params
+openpilot/selfdrive/car/car_events.py                                                  # Ford combo CNCL/RES button cancel exemption (allow_button_cancel)
 openpilot/selfdrive/car/card.py                                                        # publishes controllerStateBP / carStateBP; crash reporting
 openpilot/selfdrive/car/cruise.py                                                      # ICBM target follows the Ford cluster set speed (#232)
 openpilot/selfdrive/controls/lib/desire_helper.py                                      # blinker lane change pause
@@ -24,7 +25,7 @@ openpilot/selfdrive/controls/lib/longitudinal_planner.py                        
 openpilot/selfdrive/controls/plannerd.py                                               # subscribes to optional anticipateState service
 openpilot/selfdrive/modeld/modeld.py                                                   # JetLink: the big model on a USB host
 openpilot/selfdrive/selfdrived/alerts_offroad.json                                     # JetLink's offroad alert
-openpilot/selfdrive/selfdrived/selfdrived.py                                           # commIssue debounce
+openpilot/selfdrive/selfdrived/selfdrived.py                                           # commIssue debounce; anticipated in ignored_processes
 openpilot/selfdrive/ui/layouts/main.py                                                 # BluePilot sidebar (debug, network, BluePilot settings buttons), home, onroad view, debug panel; Driving Models card opens Models
 openpilot/selfdrive/ui/mici/layouts/main.py                                            # BluePilot home and onroad view; Driving Models page right of home while a big model is in play (comma four)
 openpilot/selfdrive/ui/mici/layouts/settings/device/prime.py                           # pairing on the selected connect backend
@@ -54,7 +55,7 @@ openpilot/sunnypilot/system/params_migration.py                                 
 openpilot/sunnypilot/system/statsd.py                                                  # closes the stat socket before the zmq context ends (exit hang)
 openpilot/system/athena/registration.py                                                # dongle ID per connect backend
 openpilot/system/hardware/fan_controller.py                                            # fan setpoint 77C
-openpilot/system/hardware/hardwared.py                                                 # JetLink's host powers off before the comma does
+openpilot/system/hardware/hardwared.py                                                 # JetLink's host powers off before the comma does; publishes MaverickPowerStatus
 openpilot/system/hardware/power_monitoring.py                                          # Maverick Hybrid smart OBD power manager (opt-in via MaverickSmartPower)
 openpilot/system/manager/build.py                                                      # re-syncs the venv when uv.lock changes
 openpilot/system/manager/manager.py                                                    # crash reporting

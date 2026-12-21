@@ -85,7 +85,12 @@ class MiciHudRendererBP(HudRendererSP):
 
   def _render(self, rect: rl.Rectangle) -> None:
     super()._render(rect)
-    self._anticipate_indicator.render(rect)
+    # BluePilot: Gate Anticipate indicator on _can_draw_top_icons so critical alerts always win Z-order
+    if self._can_draw_top_icons:
+      self._anticipate_indicator.render(rect)
+    else:
+      self._anticipate_indicator.clear_hit_rect()
+    # End BluePilot
 
   def _draw_steering_wheel(self, rect: rl.Rectangle) -> None:
     """Override to add brake status coloring to wheel icon, powerflow gauge, and lateral control overlay."""
@@ -215,7 +220,13 @@ class MiciHudRendererBP(HudRendererSP):
     rl.draw_text_ex(self._font_bold, letter, rl.Vector2(text_x, text_y), text_size, 0, color)
 
   def _handle_mouse_press(self, mouse_pos):
-    """Toggle FordPrefLateralControl between PrimaryLateralControl.curvature and .angle on overlay click."""
+    """Handle Anticipate 1-tap kill/pause and lateral control overlay toggle on MICI onroad HUD."""
+    # BluePilot: 1-tap kill/pause on Anticipate OLED indicator (Active -> Shadow, Shadow -> Pause)
+    if self._can_draw_top_icons and self._anticipate_indicator.check_tap(mouse_pos):
+      gui_app._mouse_events.clear()
+      self._anticipate_indicator.handle_tap()
+      return
+    # End BluePilot
     if self._overlay_size <= 0 or self.lateral_mode not in (LateralMode.curvature, LateralMode.angle):
       return
 

@@ -410,6 +410,7 @@ inline static std::unordered_map<std::string, ParamKeyAttributes> keys = {
     {"MaverickPowerMinVoltage", {PERSISTENT | BACKUP, FLOAT, "12.35"}},
     {"MaverickPowerMaxOffroadWh", {PERSISTENT | BACKUP, FLOAT, "2.0"}},
     {"MaverickDevStayAwake", {CLEAR_ON_IGNITION_ON, BOOL, "0"}},
+    {"MaverickPowerStatus", {CLEAR_ON_MANAGER_START, JSON}},
     {"AnticipateEnabled", {PERSISTENT | BACKUP, BOOL, "0"}},
     {"AnticipateShadowMode", {PERSISTENT | BACKUP, BOOL, "1"}},
     {"AnticipateHudEnabled", {PERSISTENT | BACKUP, BOOL, "0"}},

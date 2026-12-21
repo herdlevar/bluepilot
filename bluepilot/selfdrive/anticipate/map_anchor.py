@@ -77,23 +77,14 @@ def enu_to_ego_frame(east_m: float, north_m: float, bearing_deg: float) -> tuple
   return along_x, lateral_y
 
 
-def project_point_onto_path(
-  qx: float,
-  qy: float,
+def _prepare_path_polyline(
   path_x: Sequence[float],
   path_y: Sequence[float],
-) -> tuple[float, float, float]:
-  """Project ego-frame point (qx, qy) onto a predicted path polyline.
-
-  Returns `(arc_length_m, signed_lateral_y_m, tangent_offset_deg)` where:
-  - `arc_length_m` is true along-path distance from ego origin (0, 0).
-  - `signed_lateral_y_m` is signed perpendicular distance (+right, -left).
-  - `tangent_offset_deg` is clockwise heading offset of the matched path segment
-    relative to ego heading (+right, -left).
-  """
+) -> tuple[list[float], list[float], list[float]] | None:
+  """Deduplicate a predicted path polyline and precompute cumulative arc lengths once per tick."""
   n = min(len(path_x), len(path_y))
   if n < 2:
-    return qx, qy, 0.0
+    return None
 
   pts_x: list[float] = []
   pts_y: list[float] = []
@@ -108,12 +99,21 @@ def project_point_onto_path(
       pts_y.append(py)
 
   if len(pts_x) < 2:
-    return qx, qy, 0.0
+    return None
 
   cum_s = [0.0]
   for i in range(1, len(pts_x)):
     cum_s.append(cum_s[-1] + math.hypot(pts_x[i] - pts_x[i - 1], pts_y[i] - pts_y[i - 1]))
+  return pts_x, pts_y, cum_s
 
+
+def _project_point_onto_prepared_path(
+  qx: float,
+  qy: float,
+  prepared: tuple[list[float], list[float], list[float]],
+) -> tuple[float, float, float]:
+  """Project ego-frame point (qx, qy) onto a precomputed path polyline."""
+  pts_x, pts_y, cum_s = prepared
   best_dist_sq = math.inf
   best_s = qx
   best_lat = qy
@@ -151,6 +151,26 @@ def project_point_onto_path(
       best_tan_deg = math.degrees(math.atan2(dy, dx))
 
   return best_s, best_lat, best_tan_deg
+
+
+def project_point_onto_path(
+  qx: float,
+  qy: float,
+  path_x: Sequence[float],
+  path_y: Sequence[float],
+) -> tuple[float, float, float]:
+  """Project ego-frame point (qx, qy) onto a predicted path polyline.
+
+  Returns `(arc_length_m, signed_lateral_y_m, tangent_offset_deg)` where:
+  - `arc_length_m` is true along-path distance from ego origin (0, 0).
+  - `signed_lateral_y_m` is signed perpendicular distance (+right, -left).
+  - `tangent_offset_deg` is clockwise heading offset of the matched path segment
+    relative to ego heading (+right, -left).
+  """
+  prepared = _prepare_path_polyline(path_x, path_y)
+  if prepared is None:
+    return qx, qy, 0.0
+  return _project_point_onto_prepared_path(qx, qy, prepared)
 
 
 def _parse_stop_kind(raw_kind: object) -> StopKind:
@@ -211,12 +231,28 @@ class OsmSpatialIndex:
       if self._read_only:
         uri = f"{path.resolve().as_uri()}?mode=ro"
         self._conn = sqlite3.connect(uri, uri=True, check_same_thread=False)
+        self._configure_read_only_pragmas()
       else:
         path.parent.mkdir(parents=True, exist_ok=True)
         self._conn = sqlite3.connect(str(path), check_same_thread=False)
       self._detect_rtree()
     except sqlite3.Error:
       self._conn = None
+
+  def _configure_read_only_pragmas(self) -> None:
+    """Tune read-only SQLite connection for zero-jitter memory-mapped R-Tree lookups."""
+    if self._conn is None:
+      return
+    for pragma in (
+      "PRAGMA query_only = ON",
+      "PRAGMA temp_store = MEMORY",
+      "PRAGMA cache_size = -8192",
+      "PRAGMA mmap_size = 33554432",
+    ):
+      try:
+        self._conn.execute(pragma)
+      except sqlite3.Error:
+        pass
 
   def _detect_rtree(self) -> None:
     if self._conn is None:
@@ -413,17 +449,62 @@ class MapAnchorTracker:
     self,
     index: OsmSpatialIndex | None = None,
     *,
-    query_radius_m: float = 220.0,
-    max_lateral_offset_m: float = 4.5,
+    query_radius_m: float = 250.0,
+    max_lateral_offset_m: float = 3.5,
+    max_unoriented_lateral_offset_m: float = 2.8,
     max_heading_delta_deg: float = 35.0,
     min_ahead_m: float = -1.0,
+    cache_bubble_m: float = 20.0,
   ) -> None:
     self.index = index
     self.query_radius_m = float(query_radius_m)
     self.max_lateral_offset_m = float(max_lateral_offset_m)
+    self.max_unoriented_lateral_offset_m = float(max_unoriented_lateral_offset_m)
     self.max_heading_delta_deg = float(max_heading_delta_deg)
     self.min_ahead_m = float(min_ahead_m)
+    self.cache_bubble_m = max(0.0, float(cache_bubble_m))
     self.last_candidates: list[MapAnchor] = []
+    self._cache_index_id: int | None = None
+    self._cache_lat: float = math.nan
+    self._cache_lon: float = math.nan
+    self._cache_fetch_radius_m: float = 0.0
+    self._cache_nodes: list[OsmNodeRecord] = []
+    self.sqlite_query_count: int = 0
+
+  def invalidate_cache(self) -> None:
+    """Clear the cached spatial bubble so the next lookup refreshes from SQLite."""
+    self._cache_index_id = None
+    self._cache_lat = math.nan
+    self._cache_lon = math.nan
+    self._cache_fetch_radius_m = 0.0
+    self._cache_nodes = []
+
+  def _fetch_raw_nodes(self, lat: float, lon: float) -> list[OsmNodeRecord]:
+    """Return OSM nodes around `(lat, lon)` using a 20 m spatial hysteresis bubble."""
+    assert self.index is not None
+    idx_id = id(self.index)
+    needed_radius = self.query_radius_m + self.cache_bubble_m + 10.0
+
+    if (
+      self.cache_bubble_m > 0.0
+      and self._cache_index_id == idx_id
+      and math.isfinite(self._cache_lat)
+      and math.isfinite(self._cache_lon)
+      and self._cache_fetch_radius_m >= self.query_radius_m + self.cache_bubble_m
+    ):
+      east_m, north_m = latlon_to_local_enu(lat, lon, self._cache_lat, self._cache_lon)
+      if (east_m * east_m + north_m * north_m) <= (self.cache_bubble_m * self.cache_bubble_m):
+        return self._cache_nodes
+
+    fetch_radius = needed_radius if self.cache_bubble_m > 0.0 else self.query_radius_m
+    raw_nodes = self.index.query_radius(lat, lon, fetch_radius)
+    self.sqlite_query_count += 1
+    self._cache_index_id = idx_id
+    self._cache_lat = lat
+    self._cache_lon = lon
+    self._cache_fetch_radius_m = fetch_radius
+    self._cache_nodes = raw_nodes
+    return raw_nodes
 
   def query_candidates(
     self,
@@ -442,9 +523,14 @@ class MapAnchorTracker:
       self.last_candidates = []
       return []
 
-    raw_nodes = self.index.query_radius(lat, lon, self.query_radius_m)
-    use_path = path_x is not None and path_y is not None and min(len(path_x), len(path_y)) >= 2
+    raw_nodes = self._fetch_raw_nodes(lat, lon)
+    prepared_path = (
+      _prepare_path_polyline(path_x, path_y)
+      if (path_x is not None and path_y is not None)
+      else None
+    )
     anchors: list[MapAnchor] = []
+    unoriented_lat_limit = min(self.max_lateral_offset_m, self.max_unoriented_lateral_offset_m)
 
     for node in raw_nodes:
       if allowed_kinds is not None and node.kind not in allowed_kinds:
@@ -453,9 +539,10 @@ class MapAnchorTracker:
       east_m, north_m = latlon_to_local_enu(node.lat, node.lon, lat, lon)
       along_x_m, ego_lat_y_m = enu_to_ego_frame(east_m, north_m, bearing_deg)
 
-      if use_path:
-        assert path_x is not None and path_y is not None
-        d_map_m, lateral_y_m, tangent_offset_deg = project_point_onto_path(along_x_m, ego_lat_y_m, path_x, path_y)
+      if prepared_path is not None:
+        d_map_m, lateral_y_m, tangent_offset_deg = _project_point_onto_prepared_path(
+          along_x_m, ego_lat_y_m, prepared_path,
+        )
         local_heading_deg = (bearing_deg + tangent_offset_deg) % 360.0
       else:
         d_map_m = along_x_m
@@ -466,8 +553,11 @@ class MapAnchorTracker:
       if d_map_m < self.min_ahead_m or d_map_m > self.query_radius_m:
         continue
 
-      # Reject side-street / adjacent-roadway nodes outside ego lane corridor
-      if abs(lateral_y_m) > self.max_lateral_offset_m:
+      # Reject side-street / adjacent-roadway / overpass nodes outside ego lane corridor.
+      # When OSM node lacks directional bearing metadata, enforce a tighter lane corridor
+      # so adjacent frontage/cross-street nodes cannot leak into ego's path.
+      eff_lat_limit = self.max_lateral_offset_m if node.bearing_deg is not None else unoriented_lat_limit
+      if abs(lateral_y_m) > eff_lat_limit:
         continue
 
       # Reject opposing-lane or cross-street directional nodes
@@ -478,8 +568,12 @@ class MapAnchorTracker:
           continue
 
       # Spatial match confidence drops gracefully with lateral and heading error
-      lat_score = max(0.0, 1.0 - abs(lateral_y_m) / max(self.max_lateral_offset_m, 0.1))
-      hdg_score = 1.0 if node.bearing_deg is None else max(0.0, 1.0 - heading_delta / max(self.max_heading_delta_deg, 1.0))
+      lat_score = max(0.0, 1.0 - abs(lateral_y_m) / max(eff_lat_limit, 0.1))
+      hdg_score = (
+        0.75
+        if node.bearing_deg is None
+        else max(0.0, 1.0 - heading_delta / max(self.max_heading_delta_deg, 1.0))
+      )
       confidence = round(0.5 + 0.35 * lat_score + 0.15 * hdg_score, 4)
 
       anchors.append(

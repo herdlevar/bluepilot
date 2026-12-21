@@ -14,9 +14,11 @@ are unavailable so Windows/Linux PC unit tests and offline replay work without h
 from __future__ import annotations
 
 from collections.abc import Mapping, Sequence
+import gc
 import json
 import logging
 import math
+import os
 from pathlib import Path
 import time
 from typing import Any
@@ -49,6 +51,7 @@ from bluepilot.selfdrive.anticipate.weather_guard import decode_ford_weather_can
 
 try:
   from bluepilot.selfdrive.anticipate.vision_daemon import (
+    ComputeWatchdog,
     DEFAULT_STAGE2_MODELS_DIR,
     HealthSnapshot,
     SignVisionPipeline,
@@ -57,10 +60,13 @@ try:
     Stage2Config,
     Stage2CropClassifier,
     VisionIpcRunner,
+    VisionWorkerProcess,
+    WatchdogConfig,
     discover_stage2_models,
     render_annotated_frame,
   )
 except Exception:  # pragma: no cover - optional when numpy/vision deps absent
+  ComputeWatchdog = None  # type: ignore[assignment,misc]
   DEFAULT_STAGE2_MODELS_DIR = "/data/media/0/models"
   HealthSnapshot = None  # type: ignore[assignment,misc]
   SignVisionPipeline = None  # type: ignore[assignment,misc]
@@ -69,6 +75,8 @@ except Exception:  # pragma: no cover - optional when numpy/vision deps absent
   Stage2Config = None  # type: ignore[assignment,misc]
   Stage2CropClassifier = None  # type: ignore[assignment,misc]
   VisionIpcRunner = None  # type: ignore[assignment,misc]
+  VisionWorkerProcess = None  # type: ignore[assignment,misc]
+  WatchdogConfig = None  # type: ignore[assignment,misc]
   discover_stage2_models = None  # type: ignore[assignment]
   render_annotated_frame = None  # type: ignore[assignment]
 
@@ -79,8 +87,10 @@ ANTICIPATE_DT_S = 1.0 / ANTICIPATE_HZ
 PARAM_REFRESH_INTERVAL_S = 1.0
 DEFAULT_OSM_INDEX_PATH = "/data/media/0/osm/maverick_stops.sqlite"
 DEFAULT_STAGE1_MODEL_CANDIDATES: tuple[tuple[str, tuple[int, int]], ...] = (
-  ("/data/media/0/models/yolo11n_192x384_fp32.onnx", (192, 384)),
+  ("/data/media/0/models/yolo11n_160x320_int8.onnx", (160, 320)),
   ("/data/media/0/models/yolo11n_160x320_fp32.onnx", (160, 320)),
+  ("/data/media/0/models/yolo11n_192x384_int8.onnx", (192, 384)),
+  ("/data/media/0/models/yolo11n_192x384_fp32.onnx", (192, 384)),
   ("/data/media/0/models/yolo11n_384x640_fp32.onnx", (384, 640)),
 )
 V_CRUISE_UNSET_KPH = 250.0
@@ -148,10 +158,16 @@ _OPTIONAL_SUB_SERVICES: tuple[str, ...] = (
   "gpsLocation",
   "liveMapDataSP",
   "carStateBP",
+  "selfdriveStateSP",
+  "onroadEvents",
   "can",
 )
 
-CAN_WEATHER_STALE_S = 15.0
+# Cap'n Proto CarState.ButtonEvent.Type bit positions in selfdriveStateSP.buttonsPressed / buttonsReleaseToggle
+_RESUME_BUTTON_BITS: tuple[int, ...] = (3, 10)  # accelCruise @3, resumeCruise @10
+_CRITICAL_CPU_CORES: tuple[int, ...] = (3, 4, 5, 6, 7)
+
+CAN_WEATHER_STALE_S = 30.0
 
 
 class _DictParamsFallback:
@@ -315,14 +331,18 @@ def _read_param_str(params: Any, key: str, default: str) -> str:
     return default
 
 
-def _is_resume_button_pressed(car_state: Any) -> bool:
-  events = getattr(car_state, "buttonEvents", None) or ()
+def _is_resume_button_pressed(car_state: Any, selfdrive_sp: Any = None) -> bool:
+  events = getattr(car_state, "buttonEvents", None) or () if car_state is not None else ()
   for ev in events:
     if not getattr(ev, "pressed", False):
       continue
     btype = getattr(ev, "type", "")
     bname = str(btype).lower()
     if "resume" in bname:
+      return True
+  if selfdrive_sp is not None:
+    pressed_mask = _safe_int(getattr(selfdrive_sp, "buttonsPressed", 0), 0)
+    if pressed_mask and any((pressed_mask >> bit) & 1 for bit in _RESUME_BUTTON_BITS):
       return True
   return False
 
@@ -339,21 +359,26 @@ def extract_ego_state(
   green_chime_enabled: bool = True,
   cached_ambient_temp_c: float | None = None,
   cached_wipers_on: bool = False,
+  decode_can: bool = True,
+  extra_resume_pressed: bool = False,
+  openpilot_longitudinal: bool = True,
+  vision_frame_ts_s: float = -1.0,
 ) -> EgoState:
   """Extract normalized `EgoState` from a cereal `SubMaster` or test mock."""
   cs = _sm_get(sm, "carState")
   ss = _sm_get(sm, "selfdriveState")
+  ss_sp = _sm_get(sm, "selfdriveStateSP") if _sm_alive(sm, "selfdriveStateSP") else None
   mv2 = _sm_get(sm, "modelV2")
   rs = _sm_get(sm, "radarState")
   cs_bp = _sm_get(sm, "carStateBP") if _sm_alive(sm, "carStateBP") else None
-  can_frames = _sm_get(sm, "can")
+  can_frames = _sm_get(sm, "can") if decode_can else None
 
   v_ego = _safe_float(getattr(cs, "vEgo", 0.0), 0.0) if cs is not None else 0.0
   a_ego = _safe_float(getattr(cs, "aEgo", 0.0), 0.0) if cs is not None else 0.0
   gas_pressed = bool(getattr(cs, "gasPressed", False)) if cs is not None else False
   brake_pressed = bool(getattr(cs, "brakePressed", False)) if cs is not None else False
   standstill = bool(getattr(cs, "standstill", v_ego < 0.1)) if cs is not None else (v_ego < 0.1)
-  resume_pressed = _is_resume_button_pressed(cs) if cs is not None else False
+  resume_pressed = bool(extra_resume_pressed) or _is_resume_button_pressed(cs, ss_sp)
   left_blinker = bool(getattr(cs, "leftBlinker", False)) if cs is not None else False
   right_blinker = bool(getattr(cs, "rightBlinker", False)) if cs is not None else False
   esp_active = bool(getattr(cs, "espActive", False)) if cs is not None else False
@@ -398,16 +423,20 @@ def extract_ego_state(
       hv_power_flow_mode = str(pf_raw) if pf_raw is not None else ""
 
   # Lead vehicle telemetry from radarState.leadOne (Smart Green Chime + Queue Looming handoff)
+  # Cap'n Proto `RadarState.LeadData` uses `present` (`Custom.LeadData` / legacy mocks use `status`).
   lead_present = False
   lead_d_rel_m = -1.0
   lead_v_lead_mps = 0.0
   if rs is not None:
     lead = getattr(rs, "leadOne", None)
     if lead is not None:
-      lead_present = bool(getattr(lead, "status", False))
-      if lead_present:
-        lead_d_rel_m = _safe_float(getattr(lead, "dRel", -1.0), -1.0)
-        lead_v_lead_mps = _safe_float(getattr(lead, "vLead", 0.0), 0.0)
+      raw_present = bool(getattr(lead, "present", getattr(lead, "status", False)))
+      if raw_present:
+        d_rel = _safe_float(getattr(lead, "dRel", -1.0), -1.0)
+        if d_rel >= 0.0:
+          lead_present = True
+          lead_d_rel_m = d_rel
+          lead_v_lead_mps = _safe_float(getattr(lead, "vLead", 0.0), 0.0)
 
   # Passive bus-0 Ford CAN weather signals (BodyInfo_3_FD1 wipers + Exterior_Environment temp)
   wipers_on = bool(cached_wipers_on)
@@ -514,6 +543,8 @@ def extract_ego_state(
     speed_limit_mode=int(speed_limit_mode),
     speed_limit_offset_mph=max(0, min(10, int(speed_limit_offset_mph))),
     green_chime_enabled=bool(green_chime_enabled),
+    openpilot_longitudinal=bool(openpilot_longitudinal),
+    vision_frame_ts_s=float(vision_frame_ts_s),
   )
 
 
@@ -547,18 +578,93 @@ def _menger_curvature(x0: float, y0: float, x1: float, y1: float, x2: float, y2:
   return (2.0 * twice_area) / denom
 
 
+def _smooth_curvature_samples(samples: list[tuple[float, float]]) -> list[tuple[float, float]]:
+  """3-point median filter over full trajectory curvature samples, dropping near-zero points after smoothing."""
+  if not samples:
+    return []
+  if len(samples) < 3:
+    return [(d, k) for d, k in samples if k >= 1e-4]
+  smoothed: list[tuple[float, float]] = []
+  # Include endpoints only when corroborated by adjacent sample (prevents isolated boundary spikes)
+  if samples[0][1] >= 1e-4 and samples[1][1] >= 1e-4:
+    smoothed.append((samples[0][0], min(samples[0][1], samples[1][1])))
+  for i in range(1, len(samples) - 1):
+    k0 = samples[i - 1][1]
+    k1 = samples[i][1]
+    k2 = samples[i + 1][1]
+    med = (k0 if k0 >= k2 else (k2 if k1 >= k2 else k1)) if k0 <= k1 else (k1 if k1 >= k2 else (k2 if k0 >= k2 else k0))
+    if med >= 1e-4:
+      smoothed.append((samples[i][0], med))
+  if samples[-1][1] >= 1e-4 and samples[-2][1] >= 1e-4:
+    smoothed.append((samples[-1][0], min(samples[-1][1], samples[-2][1])))
+  return smoothed
+
+
+def _extract_map_target_curves(
+  ego: EgoState,
+  map_target_velocities: Sequence[Mapping[str, Any]] | None,
+  max_lookahead_m: float = 220.0,
+) -> list[tuple[float, float]]:
+  """Project `mapd` `MapTargetVelocities` points to ENU curvature samples."""
+  if not ego.gps_valid or not map_target_velocities:
+    return []
+  enu_pts: list[tuple[float, float, float, float]] = []
+  min_dist = math.inf
+  min_idx = 0
+  for pt in map_target_velocities:
+    if not isinstance(pt, Mapping):
+      continue
+    tlat = _safe_float(pt.get("latitude"), math.nan)
+    tlon = _safe_float(pt.get("longitude"), math.nan)
+    tv = _safe_float(pt.get("velocity"), 0.0)
+    if not (math.isfinite(tlat) and math.isfinite(tlon)):
+      continue
+    east, north = latlon_to_local_enu(tlat, tlon, ego.lat, ego.lon)
+    d = math.hypot(east, north)
+    enu_pts.append((east, north, d, tv))
+    if d < min_dist:
+      min_dist = d
+      min_idx = len(enu_pts) - 1
+
+  samples: list[tuple[float, float]] = []
+  fwd = enu_pts[min_idx:]
+  if len(fwd) >= 3:
+    cum_s = 0.0
+    for i in range(1, len(fwd) - 1):
+      cum_s += math.hypot(fwd[i][0] - fwd[i - 1][0], fwd[i][1] - fwd[i - 1][1])
+      if cum_s > max_lookahead_m:
+        break
+      kappa = _menger_curvature(
+        fwd[i - 1][0], fwd[i - 1][1],
+        fwd[i][0], fwd[i][1],
+        fwd[i + 1][0], fwd[i + 1][1],
+      )
+      if math.isfinite(kappa):
+        samples.append((cum_s, kappa))
+  elif fwd:
+    for _, _, dist, tv in fwd:
+      if 1.0 <= dist <= max_lookahead_m and tv > 1.0:
+        kappa = 1.8 / (tv * tv)
+        samples.append((dist, kappa))
+  return _smooth_curvature_samples(samples)
+
+
 def extract_upcoming_curves(
   sm: Any,
   ego: EgoState,
   *,
   map_target_velocities: Sequence[Mapping[str, Any]] | None = None,
+  precomputed_map_curves: Sequence[tuple[float, float]] | None = None,
   max_lookahead_m: float = 220.0,
 ) -> list[tuple[float, float]]:
-  """Build `(distance_m, abs_curvature_inv_m)` curve lookahead from `modelV2` and `mapd`.
+  """Build smoothed `(distance_m, abs_curvature_inv_m)` curve lookahead from `modelV2` and `mapd`.
 
-  Used by `AnticipatePlanner` to enforce the Maverick PSCM-aware early curve speed envelope.
+  Gated off during active blinker lane changes/turns to prevent false PSCM curve braking.
   """
-  samples: list[tuple[float, float]] = []
+  if ego.left_blinker or ego.right_blinker:
+    return []
+
+  model_samples: list[tuple[float, float]] = []
 
   # 1. modelV2 predicted curvature lookahead (yaw-rate / velocity, with geometric fallback)
   mv2 = _sm_get(sm, "modelV2")
@@ -580,8 +686,8 @@ def extract_upcoming_curves(
         v_i = _safe_float(vx[i], ego.v_ego_mps) if (vx and i < len(vx)) else ego.v_ego_mps
         v_denom = max(abs(v_i), ego.v_ego_mps, 1.5)
         kappa = abs(_safe_float(oz[i], 0.0)) / v_denom
-        if math.isfinite(kappa) and kappa >= 1e-4:
-          samples.append((dist, kappa))
+        if math.isfinite(kappa):
+          model_samples.append((dist, kappa))
     elif px and py and min(len(px), len(py)) >= 3:
       n = min(len(px), len(py))
       for i in range(1, n - 1):
@@ -596,63 +702,64 @@ def extract_upcoming_curves(
           _safe_float(px[i + 1], 0.0),
           _safe_float(py[i + 1], 0.0),
         )
-        if math.isfinite(kappa) and kappa >= 1e-4:
-          samples.append((dist, kappa))
+        if math.isfinite(kappa):
+          model_samples.append((dist, kappa))
 
-  # 2. Optional mapd MapTargetVelocities lookahead (JSON points with latitude, longitude, velocity)
-  if ego.gps_valid and map_target_velocities:
-    enu_pts: list[tuple[float, float, float, float]] = []
-    min_dist = math.inf
-    min_idx = 0
-    for idx, pt in enumerate(map_target_velocities):
-      if not isinstance(pt, Mapping):
-        continue
-      tlat = _safe_float(pt.get("latitude"), math.nan)
-      tlon = _safe_float(pt.get("longitude"), math.nan)
-      tv = _safe_float(pt.get("velocity"), 0.0)
-      if not (math.isfinite(tlat) and math.isfinite(tlon)):
-        continue
-      east, north = latlon_to_local_enu(tlat, tlon, ego.lat, ego.lon)
-      d = math.hypot(east, north)
-      enu_pts.append((east, north, d, tv))
-      if d < min_dist:
-        min_dist = d
-        min_idx = len(enu_pts) - 1
+  samples = _smooth_curvature_samples(model_samples)
 
-    fwd = enu_pts[min_idx:]
-    if len(fwd) >= 3:
-      cum_s = 0.0
-      for i in range(1, len(fwd) - 1):
-        cum_s += math.hypot(fwd[i][0] - fwd[i - 1][0], fwd[i][1] - fwd[i - 1][1])
-        if cum_s > max_lookahead_m:
-          break
-        kappa = _menger_curvature(
-          fwd[i - 1][0], fwd[i - 1][1],
-          fwd[i][0], fwd[i][1],
-          fwd[i + 1][0], fwd[i + 1][1],
-        )
-        if math.isfinite(kappa) and kappa >= 1e-4:
-          samples.append((cum_s, kappa))
-    elif fwd:
-      for _, _, dist, tv in fwd:
-        if 1.0 <= dist <= max_lookahead_m and tv > 1.0:
-          # Infer curvature from mapd target velocity using standard 1.8 m/s^2 lateral reference
-          kappa = 1.8 / (tv * tv)
-          if kappa >= 1e-4:
-            samples.append((dist, kappa))
+  # 2. Optional mapd MapTargetVelocities lookahead (preferring spatial-cached curves from daemon)
+  if precomputed_map_curves is not None:
+    if precomputed_map_curves:
+      samples.extend(precomputed_map_curves)
+  elif ego.gps_valid and map_target_velocities:
+    samples.extend(_extract_map_target_curves(ego, map_target_velocities, max_lookahead_m=max_lookahead_m))
 
   return samples
 
 
+def compute_adaptive_vision_hz(
+  ego: EgoState,
+  *,
+  map_anchor: MapAnchor | None = None,
+  last_detections: Sequence[VisionDetection] = (),
+  last_decision: AnticipateDecision | None = None,
+) -> float:
+  """Context-aware vision cadence so open highway / idle cruising uses near-zero CPU.
+
+  - Approaching an OSM stop/signal (<=260 m), tracking a sign/light, or urban speeds (<45 mph): 3.0 Hz
+  - Held at a red light / stop: 2.0 Hz (keeps Green-Light Chime snappy within ~0.5 s)
+  - Open highway (>=45 mph) with no nearby intersection or active track: 1.0 Hz (spots stopped queues 150-220 m out)
+  - Parked / standstill without active signal: 0.5 Hz
+  """
+  has_tl_track = any(d.cls == "traffic_light" for d in last_detections)
+  in_stopped_hold = last_decision is not None and last_decision.state == AnticipateStateCode.STOPPED_HOLD
+
+  if ego.v_ego_mps < 0.5:
+    return 2.0 if (in_stopped_hold or has_tl_track) else 0.5
+
+  near_osm = map_anchor is not None and 0.0 <= map_anchor.d_map_m <= 260.0
+  has_active_track = len(last_detections) > 0
+  if near_osm or has_active_track or ego.v_ego_mps < 20.0:
+    return 3.0
+
+  return 1.0
+
+
 def extract_health_snapshot(sm: Any, now_s: float) -> Any:
-  """Extract thermal and `modeld` health telemetry for `ComputeWatchdog`."""
+  """Extract thermal, CPU utilization (all critical Cores 3-7), `selfdrived` lag, and `modeld` health."""
   if HealthSnapshot is None:
     return None
 
   ds = _sm_get(sm, "deviceState")
   mv2 = _sm_get(sm, "modelV2")
+  sd = _sm_get(sm, "selfdriveState")
+  onroad_events = _sm_get(sm, "onroadEvents") if _sm_alive(sm, "onroadEvents") else None
 
   cpu_temp_c = 55.0
+  cpu_usage_perc = 0.0
+  core4_usage_perc = 0.0
+  critical_core_max_perc = 0.0
+  critical_core_max_id = -1
   if ds is not None:
     temps = getattr(ds, "cpuTempC", None)
     if isinstance(temps, (int, float)):
@@ -663,15 +770,49 @@ def extract_health_snapshot(sm: Any, now_s: float) -> Any:
       if finite:
         cpu_temp_c = max(finite)
 
+    usages = getattr(ds, "cpuUsagePercent", None)
+    if isinstance(usages, (int, float)):
+      cpu_usage_perc = max(0.0, min(100.0, _safe_float(usages, 0.0)))
+    elif usages:
+      uvals = [max(0.0, min(100.0, _safe_float(u, math.nan))) for u in usages]
+      uvals_clean = [u for u in uvals if math.isfinite(u)]
+      if uvals_clean:
+        cpu_usage_perc = sum(uvals_clean) / len(uvals_clean)
+      if len(uvals) > 4 and math.isfinite(uvals[4]):
+        core4_usage_perc = uvals[4]
+      for cid in _CRITICAL_CPU_CORES:
+        if cid < len(uvals) and math.isfinite(uvals[cid]) and uvals[cid] > critical_core_max_perc:
+          critical_core_max_perc = uvals[cid]
+          critical_core_max_id = cid
+
   frame_drop_perc = 0.0
   exec_ms = 18.0
   dropped_frames = 0
+  frame_age = 0
   if mv2 is not None:
     frame_drop_perc = _safe_float(getattr(mv2, "frameDropPerc", 0.0), 0.0)
     exec_s = _safe_float(getattr(mv2, "modelExecutionTime", 0.0), 0.0)
     if exec_s > 0.0:
       exec_ms = exec_s * 1000.0 if exec_s < 2.0 else exec_s
+    # Real ModelDataV2 exposes `frameAge` & `frameDropPerc` (not `frameDrops`; keep fallback for legacy mocks)
+    frame_age = _safe_int(getattr(mv2, "frameAge", 0), 0)
     dropped_frames = _safe_int(getattr(mv2, "frameDrops", 0), 0)
+
+  selfdrived_lagging = False
+  if onroad_events:
+    try:
+      for ev in onroad_events:
+        ename = str(getattr(ev, "name", "") or "").lower()
+        if "selfdrivedlagging" in ename or "modeldlagging" in ename or "controlsmismatch" in ename:
+          selfdrived_lagging = True
+          break
+    except Exception:
+      pass
+  if not selfdrived_lagging and sd is not None:
+    alert_text1 = str(getattr(sd, "alertText1", "") or "").lower()
+    alert_type = str(getattr(sd, "alertType", "") or "").lower()
+    if "lagging" in alert_text1 or "lagging" in alert_type:
+      selfdrived_lagging = True
 
   return HealthSnapshot(
     cpu_temp_c=cpu_temp_c,
@@ -679,6 +820,12 @@ def extract_health_snapshot(sm: Any, now_s: float) -> Any:
     modeld_frame_drop_perc=frame_drop_perc,
     modeld_exec_ms=exec_ms,
     timestamp_s=now_s,
+    selfdrived_lagging=selfdrived_lagging,
+    cpu_usage_perc=cpu_usage_perc,
+    core4_usage_perc=core4_usage_perc,
+    critical_core_max_perc=critical_core_max_perc,
+    critical_core_max_id=critical_core_max_id,
+    modeld_frame_age=frame_age,
   )
 
 
@@ -785,8 +932,50 @@ def discover_stage1_config(
   return Stage1Config(model_path=None, phase=clamped_phase)
 
 
+def _apply_parent_isolation() -> None:
+  """Lightweight isolation for the lean 10 Hz parent process: Silver {0, 2}, nice(10), SCHED_OTHER."""
+  if hasattr(os, "sched_setaffinity") and hasattr(os, "sched_getaffinity"):
+    try:
+      avail = set(os.sched_getaffinity(0))
+      preferred = avail & {0, 2}
+      if preferred:
+        os.sched_setaffinity(0, preferred)
+    except OSError:
+      pass
+  if hasattr(os, "nice"):
+    try:
+      cur = os.nice(0)
+      if cur < 10:
+        os.nice(10 - cur)
+    except OSError:
+      pass
+
+
+def _read_openpilot_longitudinal_from_params(params: Any, messaging_mod: Any) -> bool | None:
+  """Read `CarParams.openpilotLongitudinalControl` once from Params without blocking."""
+  if params is None:
+    return None
+  if messaging_mod is not None:
+    try:
+      from opendbc.car.structs import car  # type: ignore[import-not-found]
+      for key in ("CarParams", "CarParamsPersistent"):
+        raw_cp = params.get(key)
+        if raw_cp:
+          cp = messaging_mod.log_from_bytes(raw_cp, car.CarParams)
+          return bool(getattr(cp, "openpilotLongitudinalControl", True))
+    except Exception:
+      pass
+  try:
+    alpha = params.get("AlphaLongitudinalEnabled")
+    if alpha is not None:
+      return _read_param_bool(params, "AlphaLongitudinalEnabled", True)
+  except Exception:
+    pass
+  return None
+
+
 class AnticipateDaemon:
-  """Main 10 Hz coordinator wiring OSM map anchor, CPU vision, planner, cereal, and optional HUD."""
+  """Main 10 Hz coordinator wiring OSM map anchor, decoupled CPU vision worker, planner, cereal, and HUD."""
 
   def __init__(
     self,
@@ -797,12 +986,15 @@ class AnticipateDaemon:
     map_tracker: MapAnchorTracker | None = None,
     vision_pipeline: Any | None = None,
     vision_runner: Any | None = None,
+    vision_worker: Any | None = None,
     planner: AnticipatePlanner | None = None,
     hud_server: AnticipateHudServer | None = None,
     hud_port: int = DEFAULT_HUD_PORT,
     enable_cereal: bool = True,
     enable_visionipc: bool = True,
     apply_cpu_isolation: bool = False,
+    use_vision_worker: bool = True,
+    worker_startup_stagger_s: float = 5.0,
   ) -> None:
     self.params = _try_create_params(params)
     self._messaging = _try_load_messaging() if enable_cereal else None
@@ -826,10 +1018,33 @@ class AnticipateDaemon:
     self._last_param_refresh_s: float = -1e9
     self._last_tick_s: float | None = None
     self._cached_map_velocities: list[dict[str, Any]] = []
+    self._cached_map_vel_raw: str = ""
+    self._map_vel_version: int = 0
+    self._cached_map_curves: list[tuple[float, float]] = []
+    self._cached_map_curves_ver: int = -1
+    self._cached_map_curves_lat: float = math.nan
+    self._cached_map_curves_lon: float = math.nan
+    self._cached_power_status_raw: str = ""
+    self._cached_power_status: dict[str, Any] = {
+      "enabled": _read_param_bool(self.params, "MaverickSmartPower", False),
+      "state": "ONROAD",
+      "dev_stay_awake": _read_param_bool(self.params, "MaverickDevStayAwake", False),
+      "voltage_lpf_v": 0.0,
+      "offroad_s": 0.0,
+      "energy_wh": 0.0,
+      "home_wifi": False,
+      "shutdown_reason": "",
+    }
     self._cached_ambient_temp_c: float | None = None
     self._cached_ambient_temp_ts: float = -1e9
     self._cached_wipers_on: bool = False
     self._cached_wipers_ts: float = -1e9
+    self._prev_buttons_release_toggle: int | None = None
+    self._last_vis_flags: dict[str, bool] = {"snow_glare": False, "wet_glare": False}
+    op_long = _read_openpilot_longitudinal_from_params(self.params, self._messaging)
+    self._openpilot_longitudinal_resolved: bool = op_long is not None
+    self._openpilot_longitudinal: bool = True if op_long is None else bool(op_long)
+    self._stage1_model_name: str = ""
     self.safety_watchdog = SafetyInvariantWatchdog()
 
     # Map anchor tracker
@@ -843,11 +1058,54 @@ class AnticipateDaemon:
     # Planner
     self.planner = planner or AnticipatePlanner(HybridRegenConfig.from_profile(self.regen_profile))
 
-    # Vision pipeline + optional VisionIPC runner
-    if vision_pipeline is not None:
-      self.vision_pipeline = vision_pipeline
-    elif SignVisionPipeline is not None:
+    # Vision architecture:
+    # - On live hardware (VisionIPC available & no inline pipeline/runner injected): spawn decoupled
+    #   `VisionWorkerProcess` (`spawn`) strictly on Core 2 + SCHED_IDLE + IONICE_CLASS_IDLE so the
+    #   10 Hz parent NEVER imports `onnxruntime` or loads ONNX weights into parent memory.
+    # - In unit tests / offline replay (`enable_visionipc=False` or injected pipeline/runner): keep
+    #   inline `SignVisionPipeline` while preserving pre-Stage1 isolation ordering.
+    self.vision_worker: Any = vision_worker
+    self.vision_pipeline: Any = None
+    self.vision_runner: Any = vision_runner
+    can_spawn_worker = (
+      self.vision_worker is None
+      and vision_pipeline is None
+      and vision_runner is None
+      and enable_visionipc
+      and use_vision_worker
+      and VisionWorkerProcess is not None
+      and VisionIpcRunner is not None
+      and VisionIpcRunner.is_visionipc_available()
+    )
+
+    if self.vision_worker is not None:
+      if apply_cpu_isolation:
+        _apply_parent_isolation()
+    elif can_spawn_worker:
+      if apply_cpu_isolation:
+        _apply_parent_isolation()
       stage1_cfg = discover_stage1_config(phase=max(1, min(3, self.vision_phase_idx + 1)))
+      stage2_cfg = discover_stage2_config()
+      if stage1_cfg is not None and stage1_cfg.model_path:
+        self._stage1_model_name = Path(str(stage1_cfg.model_path)).name
+      self.vision_worker = VisionWorkerProcess(
+        stage1_config=stage1_cfg,
+        stage2_config=stage2_cfg,
+        watchdog_config=WatchdogConfig() if WatchdogConfig is not None else None,
+        startup_stagger_s=worker_startup_stagger_s,
+      )
+      self.vision_worker.start()
+    elif vision_pipeline is not None:
+      self.vision_pipeline = vision_pipeline
+      if apply_cpu_isolation and getattr(self.vision_pipeline, "watchdog", None) is not None:
+        self.vision_pipeline.watchdog.apply_cpu_isolation()
+    elif SignVisionPipeline is not None:
+      watchdog = ComputeWatchdog() if ComputeWatchdog is not None else None
+      if apply_cpu_isolation and watchdog is not None:
+        watchdog.apply_cpu_isolation()
+      stage1_cfg = discover_stage1_config(phase=max(1, min(3, self.vision_phase_idx + 1)))
+      if stage1_cfg is not None and stage1_cfg.model_path:
+        self._stage1_model_name = Path(str(stage1_cfg.model_path)).name
       stage1 = Stage1Detector(config=stage1_cfg) if (Stage1Detector is not None and stage1_cfg is not None) else None
       stage2_cfg = discover_stage2_config()
       stage2 = (
@@ -855,14 +1113,15 @@ class AnticipateDaemon:
         if (Stage2CropClassifier is not None and stage2_cfg is not None)
         else None
       )
-      self.vision_pipeline = SignVisionPipeline(stage1=stage1, stage2=stage2, apply_isolation=apply_cpu_isolation)
-    else:
-      self.vision_pipeline = None
-
-    self.vision_runner = vision_runner
-    if self.vision_runner is None and enable_visionipc and VisionIpcRunner is not None and self.vision_pipeline is not None:
-      if VisionIpcRunner.is_visionipc_available():
-        self.vision_runner = VisionIpcRunner(pipeline=self.vision_pipeline)
+      self.vision_pipeline = SignVisionPipeline(
+        stage1=stage1,
+        stage2=stage2,
+        watchdog=watchdog,
+        apply_isolation=apply_cpu_isolation,
+      )
+      if self.vision_runner is None and enable_visionipc and VisionIpcRunner is not None:
+        if VisionIpcRunner.is_visionipc_available():
+          self.vision_runner = VisionIpcRunner(pipeline=self.vision_pipeline)
 
     # Cereal SubMaster / PubMaster if available and not injected
     if self.sm is None and self._messaging is not None:
@@ -881,6 +1140,7 @@ class AnticipateDaemon:
     self.last_anchor: MapAnchor | None = None
     self.last_ego: EgoState = EgoState()
     self._published_count: int = 0
+    self._apply_cpu_isolation: bool = bool(apply_cpu_isolation)
 
     if self.hud_enabled:
       self._ensure_hud_running()
@@ -908,6 +1168,7 @@ class AnticipateDaemon:
       all_services = services + optional
       return self._messaging.SubMaster(
         all_services,
+        frequency=int(ANTICIPATE_HZ),
         ignore_alive=optional,
         ignore_avg_freq=optional,
         ignore_valid=optional,
@@ -980,7 +1241,7 @@ class AnticipateDaemon:
       else:
         self._stop_hud_if_owned()
 
-    # Opportunistically read mapd MapTargetVelocities JSON if present
+    # Opportunistically read mapd MapTargetVelocities JSON ONLY when raw payload changes
     raw_map_vel = None
     try:
       raw_map_vel = self.params.get("MapTargetVelocities")
@@ -988,15 +1249,70 @@ class AnticipateDaemon:
       raw_map_vel = None
     if isinstance(raw_map_vel, (bytes, bytearray)):
       raw_map_vel = raw_map_vel.decode("utf-8", errors="ignore")
-    if isinstance(raw_map_vel, str) and raw_map_vel.strip():
-      try:
-        parsed = json.loads(raw_map_vel)
-        if isinstance(parsed, list):
-          self._cached_map_velocities = parsed
-      except (ValueError, TypeError):
-        pass
+    if isinstance(raw_map_vel, str):
+      stripped = raw_map_vel.strip()
+      if stripped != self._cached_map_vel_raw:
+        self._cached_map_vel_raw = stripped
+        if stripped:
+          try:
+            parsed = json.loads(stripped)
+            if isinstance(parsed, list):
+              self._cached_map_velocities = parsed
+              self._map_vel_version += 1
+          except (ValueError, TypeError):
+            pass
+        else:
+          self._cached_map_velocities = []
+          self._map_vel_version += 1
     elif isinstance(raw_map_vel, list):
       self._cached_map_velocities = raw_map_vel
+      self._map_vel_version += 1
+
+    # Lazily resolve CarParams.openpilotLongitudinalControl once available
+    if not self._openpilot_longitudinal_resolved:
+      op_long = _read_openpilot_longitudinal_from_params(self.params, self._messaging)
+      if op_long is not None:
+        self._openpilot_longitudinal = bool(op_long)
+        self._openpilot_longitudinal_resolved = True
+
+    # Refresh live MaverickPowerStatus JSON at 1 Hz (never 10 Hz disk reads in hot loop!)
+    self._refresh_cached_power_status()
+
+  def _refresh_cached_power_status(self) -> None:
+    raw_pwr = None
+    try:
+      raw_pwr = self.params.get("MaverickPowerStatus")
+    except Exception:
+      raw_pwr = None
+    if isinstance(raw_pwr, (bytes, bytearray)):
+      raw_pwr = raw_pwr.decode("utf-8", errors="ignore")
+    if isinstance(raw_pwr, str) and raw_pwr.strip():
+      stripped = raw_pwr.strip()
+      if stripped != self._cached_power_status_raw:
+        self._cached_power_status_raw = stripped
+        try:
+          parsed = json.loads(stripped)
+          if isinstance(parsed, dict):
+            self._cached_power_status = parsed
+            return
+        except (ValueError, TypeError):
+          pass
+      else:
+        return
+    elif isinstance(raw_pwr, Mapping):
+      self._cached_power_status = dict(raw_pwr)
+      return
+
+    self._cached_power_status = {
+      "enabled": _read_param_bool(self.params, "MaverickSmartPower", False),
+      "state": "ONROAD",
+      "dev_stay_awake": _read_param_bool(self.params, "MaverickDevStayAwake", False),
+      "voltage_lpf_v": 0.0,
+      "offroad_s": 0.0,
+      "energy_wh": 0.0,
+      "home_wifi": False,
+      "shutdown_reason": "",
+    }
 
   def _publish_decision(self, decision: AnticipateDecision) -> bool:
     if self.pm is None:
@@ -1017,16 +1333,42 @@ class AnticipateDaemon:
       return False
 
   def _build_power_status_snapshot(self) -> dict[str, Any]:
-    return {
-      "enabled": _read_param_bool(self.params, "MaverickSmartPower", False),
-      "state": "ONROAD",
-      "dev_stay_awake": _read_param_bool(self.params, "MaverickDevStayAwake", False),
-      "voltage_lpf_v": 0.0,
-      "offroad_s": 0.0,
-      "energy_wh": 0.0,
-      "home_wifi": False,
-      "shutdown_reason": "",
-    }
+    return dict(self._cached_power_status)
+
+  def _poll_selfdrive_sp_resume_edge(self) -> bool:
+    """Catch 100 Hz RES/+ button releases without 10 Hz aliasing via `selfdriveStateSP.buttonsReleaseToggle`."""
+    ss_sp = _sm_get(self.sm, "selfdriveStateSP") if _sm_alive(self.sm, "selfdriveStateSP") else None
+    if ss_sp is None:
+      return False
+    toggle = _safe_int(getattr(ss_sp, "buttonsReleaseToggle", 0), 0)
+    if self._prev_buttons_release_toggle is None:
+      self._prev_buttons_release_toggle = toggle
+      return False
+    changed = self._prev_buttons_release_toggle ^ toggle
+    self._prev_buttons_release_toggle = toggle
+    if not changed:
+      return False
+    return any((changed >> bit) & 1 for bit in _RESUME_BUTTON_BITS)
+
+  def _get_cached_map_curves(self, ego: EgoState) -> list[tuple[float, float]]:
+    """Reuse ENU-projected `MapTargetVelocities` curves until GPS moves >= 5 m or list changes."""
+    if not ego.gps_valid or not self._cached_map_velocities:
+      return []
+    moved_far = True
+    if (
+      self._cached_map_curves_ver == self._map_vel_version
+      and math.isfinite(self._cached_map_curves_lat)
+      and math.isfinite(self._cached_map_curves_lon)
+    ):
+      de, dn = latlon_to_local_enu(ego.lat, ego.lon, self._cached_map_curves_lat, self._cached_map_curves_lon)
+      if math.hypot(de, dn) < 5.0:
+        moved_far = False
+    if moved_far:
+      self._cached_map_curves = _extract_map_target_curves(ego, self._cached_map_velocities)
+      self._cached_map_curves_ver = self._map_vel_version
+      self._cached_map_curves_lat = ego.lat
+      self._cached_map_curves_lon = ego.lon
+    return self._cached_map_curves
 
   def tick(
     self,
@@ -1052,8 +1394,10 @@ class AnticipateDaemon:
 
     self.refresh_params(ts, force=force_param_refresh)
 
-    # Refresh cached passive Ford CAN weather state (1-2 Hz frames, expire after CAN_WEATHER_STALE_S)
-    can_frames = _sm_get(self.sm, "can")
+    # Refresh cached passive Ford CAN weather state (only when a fresh CAN packet arrived)
+    can_updated = getattr(self.sm, "updated", None)
+    should_read_can = True if not isinstance(can_updated, Mapping) else bool(can_updated.get("can", True))
+    can_frames = _sm_get(self.sm, "can") if should_read_can else None
     if can_frames is not None:
       can_reading = decode_ford_weather_can_frames(can_frames)
       if can_reading.seen_temp_frame and can_reading.ambient_temp_c is not None:
@@ -1065,8 +1409,13 @@ class AnticipateDaemon:
 
     cached_temp = self._cached_ambient_temp_c if (ts - self._cached_ambient_temp_ts) <= CAN_WEATHER_STALE_S else None
     cached_wipers = self._cached_wipers_on if (ts - self._cached_wipers_ts) <= CAN_WEATHER_STALE_S else False
+    sp_resume_edge = self._poll_selfdrive_sp_resume_edge()
 
-    prev_vis_flags = getattr(self.vision_pipeline, "last_visibility_flags", None) or {}
+    prev_vis_flags = (
+      getattr(self.vision_pipeline, "last_visibility_flags", None)
+      if self.vision_pipeline is not None
+      else self._last_vis_flags
+    ) or {}
     ego = extract_ego_state(
       self.sm,
       ts,
@@ -1078,6 +1427,10 @@ class AnticipateDaemon:
       green_chime_enabled=self.green_chime_enabled,
       cached_ambient_temp_c=cached_temp,
       cached_wipers_on=cached_wipers,
+      decode_can=False,
+      extra_resume_pressed=sp_resume_edge,
+      openpilot_longitudinal=self._openpilot_longitudinal,
+      vision_frame_ts_s=float(getattr(self.last_watchdog, "vision_frame_ts_s", -1.0)),
     )
     path_x, path_y = extract_model_path(self.sm)
     health = extract_health_snapshot(self.sm, ts)
@@ -1096,7 +1449,7 @@ class AnticipateDaemon:
       )
     self.last_anchor = map_anchor
 
-    # 2. Vision perception (override -> injected frame -> live VisionIPC -> last/empty)
+    # 2. Vision perception (override -> injected frame -> decoupled worker -> live VisionIPC -> last/empty)
     detections: list[VisionDetection]
     watchdog_status: WatchdogStatus
     frame_for_hud = rgb_frame
@@ -1114,15 +1467,43 @@ class AnticipateDaemon:
       )
       if watchdog_override is not None:
         watchdog_status = watchdog_override
+    elif self.vision_worker is not None:
+      want_frame = self.hud_server is not None and self.hud_server.has_clients()
+      adaptive_hz = compute_adaptive_vision_hz(
+        ego,
+        map_anchor=map_anchor,
+        last_detections=self.last_detections,
+        last_decision=self.last_decision,
+      )
+      detections, watchdog_status, worker_vis_flags, frame_for_hud = self.vision_worker.step(
+        v_ego=ego.v_ego_mps,
+        yaw_rate=ego.yaw_rate_rad_s,
+        health=health,
+        requested_hz=adaptive_hz,
+        return_frame=want_frame,
+        phase=max(1, min(3, self.vision_phase_idx + 1)),
+        now_s=ts,
+      )
+      self._last_vis_flags = worker_vis_flags
+      if watchdog_override is not None:
+        watchdog_status = watchdog_override
     elif self.vision_runner is not None:
       if not self.vision_runner.connected:
         self.vision_runner.connect(timeout_s=0.1)
       want_frame = self.hud_server is not None and self.hud_server.has_clients()
+      adaptive_hz = compute_adaptive_vision_hz(
+        ego,
+        map_anchor=map_anchor,
+        last_detections=self.last_detections,
+        last_decision=self.last_decision,
+      )
       detections, watchdog_status, frame_for_hud = self.vision_runner.step(
         v_ego=ego.v_ego_mps,
         yaw_rate=ego.yaw_rate_rad_s,
         health=health,
         return_frame=want_frame,
+        requested_hz=adaptive_hz,
+        now_s=ts,
       )
       if watchdog_override is not None:
         watchdog_status = watchdog_override
@@ -1138,12 +1519,18 @@ class AnticipateDaemon:
     self.last_detections = detections
     self.last_watchdog = watchdog_status
 
-    # Propagate freshly-computed narrow-cam visibility flags from this frame into EgoState
-    cur_vis_flags = getattr(self.vision_pipeline, "last_visibility_flags", None)
+    # Propagate freshly-computed narrow-cam visibility flags & monotonic vision frame ts into EgoState
+    cur_vis_flags = (
+      getattr(self.vision_pipeline, "last_visibility_flags", None)
+      if self.vision_pipeline is not None
+      else self._last_vis_flags
+    )
     if isinstance(cur_vis_flags, Mapping):
       ego.cam_snow_glare = bool(cur_vis_flags.get("snow_glare", False))
       ego.cam_wet_glare = bool(cur_vis_flags.get("wet_glare", False))
-      self.last_ego = ego
+    vis_frame_ts = float(getattr(watchdog_status, "vision_frame_ts_s", -1.0))
+    ego.vision_frame_ts_s = vis_frame_ts
+    self.last_ego = ego
 
     # 3. Upcoming road curvature lookahead for Maverick PSCM envelope
     if upcoming_curves_override is not None:
@@ -1152,7 +1539,7 @@ class AnticipateDaemon:
       upcoming_curves = extract_upcoming_curves(
         self.sm,
         ego,
-        map_target_velocities=self._cached_map_velocities,
+        precomputed_map_curves=self._get_cached_map_curves(ego),
       )
 
     # 4. Anticipatory fusion & Early-Glide Hybrid Regen decision
@@ -1165,6 +1552,7 @@ class AnticipateDaemon:
       shadow_mode=self.shadow_mode,
       dt=dt,
       upcoming_curves=upcoming_curves,
+      vision_frame_ts_s=vis_frame_ts if vis_frame_ts > 0.0 else None,
     )
     # Belt-and-suspenders runtime safety-invariant self-check (auto fails open to Chill/ACC)
     safety_audit = self.safety_watchdog.enforce_decision(
@@ -1179,17 +1567,44 @@ class AnticipateDaemon:
     # 5. Publish `anticipateState` over cereal
     self._publish_decision(decision)
 
-    # 6. Update optional Wi-Fi Debug HUD (zero-overhead JPEG skip when 0 stream clients)
+    # 6. Update optional Wi-Fi Debug HUD (O(1) lazy store + zero JPEG skip when 0 stream clients)
     if self.hud_server is not None:
       pwr = dict(power_status) if power_status is not None else self._build_power_status_snapshot()
-      self.hud_server.update_state(
-        decision=decision,
-        watchdog=watchdog_status,
-        power=pwr,
-        detections=detections,
-        map_anchor=map_anchor,
-        ego=ego,
-      )
+      sys_health = {
+        "selfdrived_lagging": bool(getattr(health, "selfdrived_lagging", False)) if health is not None else False,
+        "model_name": self._stage1_model_name or (
+          Path(str(self.vision_pipeline.stage1.config.model_path)).name
+          if (
+            self.vision_pipeline is not None
+            and getattr(self.vision_pipeline, "stage1", None) is not None
+            and getattr(self.vision_pipeline.stage1.config, "model_path", None)
+          )
+          else ""
+        ),
+        "osm_loaded": bool(self._osm_index is not None and getattr(self._osm_index, "is_available", False)),
+        "openpilot_longitudinal": bool(self._openpilot_longitudinal),
+        "critical_cpu_max_perc": float(getattr(health, "critical_core_max_perc", 0.0)) if health is not None else 0.0,
+        "worker_alive": bool(self.vision_worker.is_alive) if self.vision_worker is not None else (self.vision_pipeline is not None),
+      }
+      try:
+        self.hud_server.update_state(
+          decision=decision,
+          watchdog=watchdog_status,
+          power=pwr,
+          detections=detections,
+          map_anchor=map_anchor,
+          ego=ego,
+          system_health=sys_health,
+        )
+      except TypeError:
+        self.hud_server.update_state(
+          decision=decision,
+          watchdog=watchdog_status,
+          power=pwr,
+          detections=detections,
+          map_anchor=map_anchor,
+          ego=ego,
+        )
       if frame_for_hud is not None and self.hud_server.has_clients():
         annotated = frame_for_hud
         if render_annotated_frame is not None:
@@ -1202,6 +1617,11 @@ class AnticipateDaemon:
     return decision
 
   def close(self) -> None:
+    if self.vision_worker is not None:
+      try:
+        self.vision_worker.stop()
+      except Exception:
+        pass
     self._stop_hud_if_owned()
     if self._osm_index is not None:
       try:
@@ -1212,6 +1632,11 @@ class AnticipateDaemon:
   def run(self, *, max_ticks: int | None = None) -> None:
     """Run the 10 Hz daemon loop until interrupted or `max_ticks` reached."""
     ticks = 0
+    managed_gc = False
+    if self._apply_cpu_isolation and gc.isenabled():
+      gc.disable()
+      managed_gc = True
+    last_gc_s = time.monotonic()
     try:
       while max_ticks is None or ticks < max_ticks:
         t_start = time.monotonic()
@@ -1221,11 +1646,17 @@ class AnticipateDaemon:
           break
         elapsed = time.monotonic() - t_start
         sleep_s = ANTICIPATE_DT_S - elapsed
+        if managed_gc and sleep_s > 0.03 and (t_start - last_gc_s) >= 15.0:
+          gc.collect(0)
+          last_gc_s = t_start
+          sleep_s = ANTICIPATE_DT_S - (time.monotonic() - t_start)
         if sleep_s > 0.0:
           time.sleep(sleep_s)
     except KeyboardInterrupt:
       pass
     finally:
+      if managed_gc:
+        gc.enable()
       self.close()
 
 

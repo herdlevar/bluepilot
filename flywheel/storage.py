@@ -27,7 +27,16 @@ CREATE TABLE IF NOT EXISTS segments (
   miles REAL NOT NULL DEFAULT 0.0,
   archived_path TEXT,
   pruned INTEGER NOT NULL DEFAULT 0,
-  voltage_mv INTEGER
+  voltage_mv INTEGER,
+  git_commit TEXT NOT NULL DEFAULT '',
+  anticipate_frames INTEGER NOT NULL DEFAULT 0,
+  selfdrived_lag_count INTEGER NOT NULL DEFAULT 0,
+  modeld_lag_count INTEGER NOT NULL DEFAULT 0,
+  controls_mismatch_count INTEGER NOT NULL DEFAULT 0,
+  process_not_running_count INTEGER NOT NULL DEFAULT 0,
+  watchdog_disabled_count INTEGER NOT NULL DEFAULT 0,
+  safety_trip_count INTEGER NOT NULL DEFAULT 0,
+  telemetry_json TEXT NOT NULL DEFAULT '{}'
 );
 
 CREATE TABLE IF NOT EXISTS voltage_log (
@@ -122,6 +131,23 @@ CREATE TABLE IF NOT EXISTS workers (
   meta_json TEXT NOT NULL DEFAULT '{}'
 );
 
+CREATE TABLE IF NOT EXISTS hil_soak_runs (
+  run_id TEXT PRIMARY KEY,
+  created_at TEXT NOT NULL,
+  git_commit TEXT NOT NULL DEFAULT '',
+  model_sha256 TEXT NOT NULL DEFAULT '',
+  mode TEXT NOT NULL DEFAULT 'onroad_soak',
+  duration_s REAL NOT NULL DEFAULT 0.0,
+  passed INTEGER NOT NULL DEFAULT 0,
+  selfdrived_lag_count INTEGER NOT NULL DEFAULT 0,
+  modeld_lag_count INTEGER NOT NULL DEFAULT 0,
+  controls_mismatch_count INTEGER NOT NULL DEFAULT 0,
+  process_not_running_count INTEGER NOT NULL DEFAULT 0,
+  max_stage1_ms REAL NOT NULL DEFAULT 0.0,
+  thread_isolation_ok INTEGER NOT NULL DEFAULT 0,
+  summary_json TEXT NOT NULL DEFAULT '{}'
+);
+
 CREATE INDEX IF NOT EXISTS idx_segments_status ON segments(status);
 CREATE INDEX IF NOT EXISTS idx_voltage_log_ts ON voltage_log(ts);
 CREATE INDEX IF NOT EXISTS idx_mined_clips_segment ON mined_clips(segment_id);
@@ -131,7 +157,21 @@ CREATE INDEX IF NOT EXISTS idx_sync_runs_created ON sync_runs(created_at);
 CREATE INDEX IF NOT EXISTS idx_osm_runs_created ON osm_runs(created_at);
 CREATE INDEX IF NOT EXISTS idx_train_jobs_status_created ON train_jobs(status, created_at);
 CREATE INDEX IF NOT EXISTS idx_workers_last_seen ON workers(last_seen_at);
+CREATE INDEX IF NOT EXISTS idx_hil_soak_runs_created ON hil_soak_runs(created_at);
+CREATE INDEX IF NOT EXISTS idx_hil_soak_runs_commit ON hil_soak_runs(git_commit, created_at);
 """
+
+_SEGMENT_MIGRATION_COLUMNS: tuple[tuple[str, str], ...] = (
+  ("git_commit", "TEXT NOT NULL DEFAULT ''"),
+  ("anticipate_frames", "INTEGER NOT NULL DEFAULT 0"),
+  ("selfdrived_lag_count", "INTEGER NOT NULL DEFAULT 0"),
+  ("modeld_lag_count", "INTEGER NOT NULL DEFAULT 0"),
+  ("controls_mismatch_count", "INTEGER NOT NULL DEFAULT 0"),
+  ("process_not_running_count", "INTEGER NOT NULL DEFAULT 0"),
+  ("watchdog_disabled_count", "INTEGER NOT NULL DEFAULT 0"),
+  ("safety_trip_count", "INTEGER NOT NULL DEFAULT 0"),
+  ("telemetry_json", "TEXT NOT NULL DEFAULT '{}'"),
+)
 
 
 def utc_now_iso() -> str:
@@ -197,7 +237,18 @@ class FlywheelDB:
       self._conn.execute("PRAGMA foreign_keys=ON;")
       self._conn.execute("PRAGMA busy_timeout=5000;")
       self._conn.executescript(SCHEMA_SQL)
+      self._migrate_schema_locked()
       self._conn.commit()
+
+  def _migrate_schema_locked(self) -> None:
+    """Idempotently add new telemetry columns on existing Flywheel SQLite databases."""
+    cols = {
+      str(r["name"])
+      for r in self._conn.execute("PRAGMA table_info(segments)").fetchall()
+    }
+    for col_name, col_def in _SEGMENT_MIGRATION_COLUMNS:
+      if col_name not in cols:
+        self._conn.execute(f"ALTER TABLE segments ADD COLUMN {col_name} {col_def}")
 
   @property
   def closed(self) -> bool:
@@ -240,6 +291,18 @@ class FlywheelDB:
       return None
     d = dict(row)
     d["pruned"] = bool(d["pruned"])
+    d["git_commit"] = str(d.get("git_commit") or "")
+    for int_col in (
+      "anticipate_frames",
+      "selfdrived_lag_count",
+      "modeld_lag_count",
+      "controls_mismatch_count",
+      "process_not_running_count",
+      "watchdog_disabled_count",
+      "safety_trip_count",
+    ):
+      d[int_col] = int(d.get(int_col) or 0)
+    d["telemetry"] = _parse_json(d.get("telemetry_json"), {})
     return d
 
   @staticmethod
@@ -317,6 +380,25 @@ class FlywheelDB:
     d["meta"] = _parse_json(d.get("meta_json"), {})
     return d
 
+  @staticmethod
+  def _hydrate_hil_soak(row: sqlite3.Row | None) -> dict[str, Any] | None:
+    if row is None:
+      return None
+    d = dict(row)
+    d["duration_s"] = float(d.get("duration_s") or 0.0)
+    d["max_stage1_ms"] = float(d.get("max_stage1_ms") or 0.0)
+    d["passed"] = bool(d.get("passed", 0))
+    d["thread_isolation_ok"] = bool(d.get("thread_isolation_ok", 0))
+    for int_col in (
+      "selfdrived_lag_count",
+      "modeld_lag_count",
+      "controls_mismatch_count",
+      "process_not_running_count",
+    ):
+      d[int_col] = int(d.get(int_col) or 0)
+    d["summary"] = _parse_json(d.get("summary_json"), {})
+    return d
+
   # --- segments ---
 
   def upsert_segment(
@@ -331,15 +413,48 @@ class FlywheelDB:
     archived_path: str | None = None,
     pruned: bool = False,
     voltage_mv: int | None = None,
+    git_commit: str | None = None,
+    anticipate_frames: int | None = None,
+    selfdrived_lag_count: int | None = None,
+    modeld_lag_count: int | None = None,
+    controls_mismatch_count: int | None = None,
+    process_not_running_count: int | None = None,
+    watchdog_disabled_count: int | None = None,
+    safety_trip_count: int | None = None,
+    telemetry: dict[str, Any] | str | None = None,
   ) -> dict[str, Any]:
     ts = pulled_at or utc_now_iso()
     with self._lock:
+      existing = self._conn.execute("SELECT * FROM segments WHERE segment_id = ?", (segment_id,)).fetchone()
+      cur_commit = str(existing["git_commit"] or "") if existing is not None else ""
+      cur_ant = int(existing["anticipate_frames"] or 0) if existing is not None else 0
+      cur_sd_lag = int(existing["selfdrived_lag_count"] or 0) if existing is not None else 0
+      cur_md_lag = int(existing["modeld_lag_count"] or 0) if existing is not None else 0
+      cur_cm = int(existing["controls_mismatch_count"] or 0) if existing is not None else 0
+      cur_pnr = int(existing["process_not_running_count"] or 0) if existing is not None else 0
+      cur_wd = int(existing["watchdog_disabled_count"] or 0) if existing is not None else 0
+      cur_safety = int(existing["safety_trip_count"] or 0) if existing is not None else 0
+      cur_telem_json = str(existing["telemetry_json"] or "{}") if existing is not None else "{}"
+
+      commit_val = str(git_commit).strip() if git_commit is not None else cur_commit
+      ant_val = int(anticipate_frames) if anticipate_frames is not None else cur_ant
+      sd_lag_val = int(selfdrived_lag_count) if selfdrived_lag_count is not None else cur_sd_lag
+      md_lag_val = int(modeld_lag_count) if modeld_lag_count is not None else cur_md_lag
+      cm_val = int(controls_mismatch_count) if controls_mismatch_count is not None else cur_cm
+      pnr_val = int(process_not_running_count) if process_not_running_count is not None else cur_pnr
+      wd_val = int(watchdog_disabled_count) if watchdog_disabled_count is not None else cur_wd
+      safety_val = int(safety_trip_count) if safety_trip_count is not None else cur_safety
+      telem_val = _to_json_str(telemetry, "{}") if telemetry is not None else cur_telem_json
+
       self._conn.execute(
         """
         INSERT INTO segments (
           segment_id, route_id, pulled_at, status, hard_case_count,
-          miles, archived_path, pruned, voltage_mv
-        ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?)
+          miles, archived_path, pruned, voltage_mv,
+          git_commit, anticipate_frames, selfdrived_lag_count, modeld_lag_count,
+          controls_mismatch_count, process_not_running_count,
+          watchdog_disabled_count, safety_trip_count, telemetry_json
+        ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
         ON CONFLICT(segment_id) DO UPDATE SET
           route_id = excluded.route_id,
           pulled_at = excluded.pulled_at,
@@ -348,7 +463,16 @@ class FlywheelDB:
           miles = excluded.miles,
           archived_path = excluded.archived_path,
           pruned = excluded.pruned,
-          voltage_mv = excluded.voltage_mv
+          voltage_mv = excluded.voltage_mv,
+          git_commit = excluded.git_commit,
+          anticipate_frames = excluded.anticipate_frames,
+          selfdrived_lag_count = excluded.selfdrived_lag_count,
+          modeld_lag_count = excluded.modeld_lag_count,
+          controls_mismatch_count = excluded.controls_mismatch_count,
+          process_not_running_count = excluded.process_not_running_count,
+          watchdog_disabled_count = excluded.watchdog_disabled_count,
+          safety_trip_count = excluded.safety_trip_count,
+          telemetry_json = excluded.telemetry_json
         """,
         (
           segment_id,
@@ -360,6 +484,15 @@ class FlywheelDB:
           archived_path,
           int(bool(pruned)),
           int(voltage_mv) if voltage_mv is not None else None,
+          commit_val,
+          ant_val,
+          sd_lag_val,
+          md_lag_val,
+          cm_val,
+          pnr_val,
+          wd_val,
+          safety_val,
+          telem_val,
         ),
       )
       self._conn.commit()
@@ -367,8 +500,29 @@ class FlywheelDB:
       return self._hydrate_segment(row) or {}
 
   def update_segment(self, segment_id: str, **fields: Any) -> bool:
-    allowed = {"route_id", "pulled_at", "status", "hard_case_count", "miles", "archived_path", "pruned", "voltage_mv"}
-    updates = {k: v for k, v in fields.items() if k in allowed}
+    allowed = {
+      "route_id",
+      "pulled_at",
+      "status",
+      "hard_case_count",
+      "miles",
+      "archived_path",
+      "pruned",
+      "voltage_mv",
+      "git_commit",
+      "anticipate_frames",
+      "selfdrived_lag_count",
+      "modeld_lag_count",
+      "controls_mismatch_count",
+      "process_not_running_count",
+      "watchdog_disabled_count",
+      "safety_trip_count",
+      "telemetry_json",
+    }
+    normalized = dict(fields)
+    if "telemetry" in normalized and "telemetry_json" not in normalized:
+      normalized["telemetry_json"] = _to_json_str(normalized.pop("telemetry"), "{}")
+    updates = {k: v for k, v in normalized.items() if k in allowed}
     if not updates:
       return False
     if "pruned" in updates:
@@ -1096,87 +1250,133 @@ class FlywheelDB:
       ).fetchall()
       return [self._hydrate_worker(r) for r in rows if r is not None]
 
-  # --- Strict 100-Mile Shadow-to-Active Graduation Gate ---
+  # --- hil_soak_runs (Loaded onroad HIL soak verification records) ---
+
+  def add_hil_soak_run(
+    self,
+    run_id: str,
+    git_commit: str,
+    *,
+    model_sha256: str = "",
+    mode: str = "onroad_soak",
+    duration_s: float = 0.0,
+    passed: bool = False,
+    selfdrived_lag_count: int = 0,
+    modeld_lag_count: int = 0,
+    controls_mismatch_count: int = 0,
+    process_not_running_count: int = 0,
+    max_stage1_ms: float = 0.0,
+    thread_isolation_ok: bool = False,
+    summary: dict[str, Any] | str | None = None,
+    created_at: str | None = None,
+  ) -> dict[str, Any]:
+    rid = str(run_id or "").strip()
+    if not rid:
+      raise ValueError("run_id must be non-empty")
+    ts = created_at or utc_now_iso()
+    summary_json = _to_json_str(summary, "{}")
+    with self._lock:
+      self._conn.execute(
+        """
+        INSERT INTO hil_soak_runs (
+          run_id, created_at, git_commit, model_sha256, mode, duration_s,
+          passed, selfdrived_lag_count, modeld_lag_count, controls_mismatch_count,
+          process_not_running_count, max_stage1_ms, thread_isolation_ok, summary_json
+        ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+        ON CONFLICT(run_id) DO UPDATE SET
+          created_at = excluded.created_at,
+          git_commit = excluded.git_commit,
+          model_sha256 = excluded.model_sha256,
+          mode = excluded.mode,
+          duration_s = excluded.duration_s,
+          passed = excluded.passed,
+          selfdrived_lag_count = excluded.selfdrived_lag_count,
+          modeld_lag_count = excluded.modeld_lag_count,
+          controls_mismatch_count = excluded.controls_mismatch_count,
+          process_not_running_count = excluded.process_not_running_count,
+          max_stage1_ms = excluded.max_stage1_ms,
+          thread_isolation_ok = excluded.thread_isolation_ok,
+          summary_json = excluded.summary_json
+        """,
+        (
+          rid,
+          ts,
+          str(git_commit or "").strip(),
+          str(model_sha256 or "").strip(),
+          str(mode or "onroad_soak").strip(),
+          float(duration_s),
+          int(bool(passed)),
+          int(selfdrived_lag_count),
+          int(modeld_lag_count),
+          int(controls_mismatch_count),
+          int(process_not_running_count),
+          float(max_stage1_ms),
+          int(bool(thread_isolation_ok)),
+          summary_json,
+        ),
+      )
+      self._conn.commit()
+      row = self._conn.execute("SELECT * FROM hil_soak_runs WHERE run_id = ?", (rid,)).fetchone()
+      return self._hydrate_hil_soak(row) or {}
+
+  def list_hil_soak_runs(
+    self,
+    *,
+    mode: str | None = None,
+    git_commit: str | None = None,
+    limit: int = 50,
+  ) -> list[dict[str, Any]]:
+    clauses: list[str] = []
+    params: list[Any] = []
+    if mode is not None:
+      clauses.append("mode = ?")
+      params.append(str(mode))
+    if git_commit is not None and str(git_commit).strip():
+      prefix = str(git_commit).strip()
+      clauses.append("(git_commit = ? OR git_commit LIKE ?)")
+      params.extend([prefix, f"{prefix[:12]}%"])
+    where = f"WHERE {' AND '.join(clauses)}" if clauses else ""
+    params.append(int(limit))
+    with self._lock:
+      rows = self._conn.execute(
+        f"SELECT * FROM hil_soak_runs {where} ORDER BY created_at DESC, rowid DESC LIMIT ?",
+        tuple(params),
+      ).fetchall()
+      return [self._hydrate_hil_soak(r) for r in rows if r is not None]
+
+  def get_latest_hil_soak_run(
+    self,
+    *,
+    mode: str | None = None,
+    git_commit: str | None = None,
+  ) -> dict[str, Any] | None:
+    runs = self.list_hil_soak_runs(mode=mode, git_commit=git_commit, limit=1)
+    return runs[0] if runs else None
+
+  # --- Strict 6-Gate Shadow-to-Active Graduation Gate ---
 
   def get_shadow_graduation_status(
     self,
     *,
     required_miles: float = 100.0,
     min_recall: float = 0.98,
+    min_golden_clips: int = 20,
+    expected_git_commit: str | None = None,
+    min_soak_duration_s: float = 120.0,
+    max_stage1_ms: float = 180.0,
   ) -> dict[str, Any]:
-    """Evaluate strict 4-gate Shadow-to-Active graduation readiness from real WA data."""
-    with self._lock:
-      seg_row = self._conn.execute(
-        "SELECT COALESCE(SUM(miles), 0.0) AS total_miles, COUNT(*) AS seg_count FROM segments"
-      ).fetchone()
-      total_miles = round(float(seg_row["total_miles"]), 2) if seg_row else 0.0
-      seg_count = int(seg_row["seg_count"]) if seg_row else 0
+    """Evaluate strict 6-gate Shadow-to-Active graduation readiness from real WA data."""
+    from flywheel.graduation import evaluate_shadow_graduation
 
-      phantom_row = self._conn.execute(
-        """
-        SELECT COUNT(*) AS cnt FROM review_items
-        WHERE status = 'hard_negative'
-          AND reason IN ('gas_override', 'phantom_stop', 'unmapped_vision_hit')
-        """
-      ).fetchone()
-      phantom_stops = int(phantom_row["cnt"]) if phantom_row else 0
-
-      golden_row = self._conn.execute(
-        "SELECT COUNT(*) AS cnt FROM review_items WHERE split = 'golden' AND status IN ('approved', 'hard_negative')"
-      ).fetchone()
-      golden_count = int(golden_row["cnt"]) if golden_row else 0
-
-      safety_row = self._conn.execute(
-        "SELECT COUNT(*) AS cnt FROM mined_clips WHERE reason = 'safety_invariant_trip'"
-      ).fetchone()
-      safety_trips = int(safety_row["cnt"]) if safety_row else 0
-
-      wd_row = self._conn.execute(
-        """
-        SELECT COUNT(*) AS cnt FROM mined_clips
-        WHERE clip_meta_json LIKE '%"watchdog_mode": "DISABLED"%'
-           OR clip_meta_json LIKE '%"watchdog_mode":"DISABLED"%'
-        """
-      ).fetchone()
-      watchdog_drops = int(wd_row["cnt"]) if wd_row else 0
-
-    active_model = self.get_active_model_version()
-    recall_val: float | None = None
-    if active_model is not None and golden_count > 0:
-      m = active_model.get("metrics") or {}
-      for key in ("stop_and_red_recall", "stop_red_recall", "golden_recall", "recall"):
-        raw = m.get(key)
-        if isinstance(raw, (int, float)):
-          recall_val = round(float(raw), 4)
-          break
-
-    miles_ok = total_miles >= float(required_miles)
-    phantom_ok = phantom_stops == 0
-    recall_ok = (golden_count > 0) and (recall_val is not None) and (recall_val >= float(min_recall))
-    safety_ok = (safety_trips == 0) and (watchdog_drops == 0)
-    active_ready = bool(miles_ok and phantom_ok and recall_ok and safety_ok)
-    miles_pct = round(min(100.0, (total_miles / max(1.0, float(required_miles))) * 100.0), 1)
-
-    return {
-      "active_ready": active_ready,
-      "status_label": "ACTIVE-READY" if active_ready else "SHADOW REQUIRED",
-      "real_wa_miles": total_miles,
-      "required_miles": float(required_miles),
-      "miles_progress_pct": miles_pct,
-      "segment_count": seg_count,
-      "phantom_stop_count": phantom_stops,
-      "golden_clip_count": golden_count,
-      "stop_and_red_recall": recall_val,
-      "min_recall_required": float(min_recall),
-      "safety_invariant_trips": safety_trips,
-      "watchdog_drops": watchdog_drops,
-      "gates": {
-        "real_wa_miles": miles_ok,
-        "zero_phantom_stops": phantom_ok,
-        "stop_and_red_recall": recall_ok,
-        "safety_and_watchdog_clean": safety_ok,
-      },
-    }
+    return evaluate_shadow_graduation(
+      self,
+      required_miles=required_miles,
+      min_recall=min_recall,
+      min_golden_clips=min_golden_clips,
+      expected_git_commit=expected_git_commit,
+      min_soak_duration_s=min_soak_duration_s,
+      max_stage1_ms=max_stage1_ms,
+    )
 
   # --- Dashboard summary ---
 

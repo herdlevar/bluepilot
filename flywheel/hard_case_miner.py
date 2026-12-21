@@ -59,6 +59,7 @@ from bluepilot.selfdrive.anticipate.types import (
   StopKind,
   TrafficLightState,
   VisionDetection,
+  WatchdogMode,
 )
 from bluepilot.selfdrive.anticipate.vision_daemon import (
   COMMA4_STAGE1_INPUT_HW,
@@ -376,6 +377,127 @@ struct CarOutput {
 struct CarParams {
   brand @0 :Text;
   carFingerprint @1 :Text;
+  fuzzyFingerprint @55 :Bool;
+  notCar @66 :Bool;
+  pcmCruise @3 :Bool;
+  flags @64 :UInt32;
+  alphaLongitudinalAvailable @71 :Bool;
+  minEnableSpeed @7 :Float32;
+  minSteerSpeed @8 :Float32;
+  steerAtStandstill @77 :Bool;
+  safetyConfigs @62 :List(SafetyConfig);
+  alternativeExperience @65 :Int16;
+  maxLateralAccel @68 :Float32;
+  autoResumeSng @69 :Bool;
+  wheelbase @18 :Float32;
+  centerToFront @19 :Float32;
+  steerRatio @20 :Float32;
+  rotationalInertiaPerMass @22 :Float32;
+  tireStiffnessFactor @72 :Float32;
+  tireStiffnessFrontPerMass @23 :Float32;
+  tireStiffnessRearPerMass @24 :Float32;
+  longitudinalTuning @25 :LongitudinalPIDTuning;
+  lateralTuning :union {
+    pid @26 :LateralPIDTuning;
+    indiDEPRECATED @27 :LateralINDITuningDEPRECATED;
+    lqrDEPRECATED @40 :LateralLQRTuningDEPRECATED;
+    torque @67 :LateralTorqueTuning;
+  }
+  steerLimitTimer @47 :Float32;
+  steerControlType @34 :SteerControlType;
+  radarUnavailable @35 :Bool;
+  stopAccel @60 :Float32;
+  steerActuatorDelay @36 :Float32;
+  longitudinalActuatorDelay @58 :Float32;
+  openpilotLongitudinalControl @37 :Bool;
+  carVin @38 :Text;
+  dashcamOnly @41 :Bool;
+  passive @73 :Bool;
+  transmissionType @43 :TransmissionType;
+  carFw @44 :List(CarFw);
+  radarDelay @74 :Float32;
+  fingerprintSource @49 :FingerprintSource;
+  networkLocation @50 :NetworkLocation;
+  wheelSpeedFactor @63 :Float32;
+  secOcRequired @75 :Bool;
+  secOcKeyAvailable @76 :Bool;
+
+  struct SafetyConfig {
+    safetyModel @0 :SafetyModel;
+    safetyParam @3 :UInt16;
+    deprecated :group {
+      safetyParam @1 :Int16;
+      safetyParam2 @2 :UInt32;
+    }
+  }
+
+  struct LateralParams {
+    torqueBP @0 :List(Int32);
+    torqueV @1 :List(Int32);
+  }
+
+  struct LateralPIDTuning {
+    kpBP @0 :List(Float32);
+    kpV @1 :List(Float32);
+    kiBP @2 :List(Float32);
+    kiV @3 :List(Float32);
+    kf @4 :Float32;
+  }
+
+  struct LateralTorqueTuning {
+    friction @3 :Float32;
+    steeringAngleDeadzoneDeg @5 :Float32;
+    latAccelFactor @6 :Float32;
+    latAccelOffset @7 :Float32;
+    deprecated :group {
+      useSteeringAngle @0 :Bool;
+      kp @1 :Float32;
+      ki @2 :Float32;
+      kf @4 :Float32;
+      kd @8 :Float32;
+    }
+  }
+
+  struct LongitudinalPIDTuning {
+    kiBP @2 :List(Float32);
+    kiV @3 :List(Float32);
+    deprecated :group {
+      kf @6 :Float32;
+      deadzoneBP @4 :List(Float32);
+      deadzoneV @5 :List(Float32);
+      kpBP @0 :List(Float32);
+      kpV @1 :List(Float32);
+    }
+  }
+
+  struct LateralINDITuningDEPRECATED {
+    outerLoopGainBP @4 :List(Float32);
+    outerLoopGainV @5 :List(Float32);
+    innerLoopGainBP @6 :List(Float32);
+    innerLoopGainV @7 :List(Float32);
+    timeConstantBP @8 :List(Float32);
+    timeConstantV @9 :List(Float32);
+    actuatorEffectivenessBP @10 :List(Float32);
+    actuatorEffectivenessV @11 :List(Float32);
+    deprecated :group {
+      outerLoopGain @0 :Float32;
+      innerLoopGain @1 :Float32;
+      timeConstant @2 :Float32;
+      actuatorEffectiveness @3 :Float32;
+    }
+  }
+
+  struct LateralLQRTuningDEPRECATED {
+    scale @0 :Float32;
+    ki @1 :Float32;
+    dcGain @2 :Float32;
+    a @3 :List(Float32);
+    b @4 :List(Float32);
+    c @5 :List(Float32);
+    k @6 :List(Float32);
+    l @7 :List(Float32);
+  }
+
   enum SafetyModel {
     silent @0;
     hondaNidec @1;
@@ -384,6 +506,141 @@ struct CarParams {
     gm @4;
     hondaBoschGiraffe @5;
     ford @6;
+    cadillac @7;
+    hyundai @8;
+    chrysler @9;
+    tesla @10;
+    subaru @11;
+    gmPassive @12;
+    mazda @13;
+    nissan @14;
+    volkswagen @15;
+    toyotaIpas @16;
+    allOutput @17;
+    gmAscm @18;
+    noOutput @19;
+    hondaBosch @20;
+    volkswagenPq @21;
+    subaruPreglobal @22;
+    hyundaiLegacy @23;
+    hyundaiCommunity @24;
+    volkswagenMlb @25;
+    hongqi @26;
+    body @27;
+    hyundaiCanfd @28;
+    volkswagenMqbEvo @29;
+    chryslerCusw @30;
+    psa @31;
+    fcaGiorgio @32;
+    rivian @33;
+    volkswagenMeb @34;
+    byd @35;
+    volvo @36;
+    bmw @37;
+    mg @38;
+  }
+
+  enum SteerControlType {
+    torque @0;
+    angle @1;
+    curvature @2;
+  }
+
+  enum TransmissionType {
+    unknown @0;
+    automatic @1;
+    manual @2;
+    direct @3;
+    cvt @4;
+  }
+
+  struct CarFw {
+    ecu @0 :Ecu;
+    fwVersion @1 :Data;
+    address @2 :UInt32;
+    subAddress @3 :UInt8;
+    responseAddress @4 :UInt32;
+    request @5 :List(Data);
+    brand @6 :Text;
+    bus @7 :UInt8;
+    logging @8 :Bool;
+    obdMultiplexing @9 :Bool;
+  }
+
+  enum Ecu {
+    eps @0;
+    abs @1;
+    fwdRadar @2;
+    fwdCamera @3;
+    engine @4;
+    unknown @5;
+    dsu @6;
+    parkingAdas @7;
+    transmission @8;
+    srs @9;
+    gateway @10;
+    hud @11;
+    combinationMeter @12;
+    vsa @13;
+    programmedFuelInjection @14;
+    electricBrakeBooster @15;
+    shiftByWire @16;
+    debug @17;
+    hybrid @18;
+    adas @19;
+    hvac @20;
+    cornerRadar @21;
+    epb @22;
+    telematics @23;
+    body @24;
+  }
+
+  enum FingerprintSource {
+    can @0;
+    fw @1;
+    fixed @2;
+  }
+
+  enum NetworkLocation {
+    fwdCamera @0;
+    gateway @1;
+  }
+
+  deprecated :group {
+    mass @17 :Float32;
+    steerRatioRear @21 :Float32;
+    lateralParams @48 :LateralParams;
+    enableGasInterceptor @2 :Bool;
+    enableCamera @4 :Bool;
+    enableApgs @6 :Bool;
+    steerLimitAlert @28 :Bool;
+    steerRateCost @33 :Float32;
+    isPandaBlack @39 :Bool;
+    hasStockCamera @57 :Bool;
+    safetyParam @10 :Int16;
+    safetyModel @9 :SafetyModel;
+    safetyModelPassive @42 :SafetyModel = silent;
+    minSpeedCan @51 :Float32;
+    communityFeature @46 :Bool;
+    startingAccelRate @53 :Float32;
+    steerMaxBP @11 :List(Float32);
+    steerMaxV @12 :List(Float32);
+    gasMaxBP @13 :List(Float32);
+    gasMaxV @14 :List(Float32);
+    brakeMaxBP @15 :List(Float32);
+    brakeMaxV @16 :List(Float32);
+    directAccelControl @30 :Bool;
+    maxSteeringAngleDeg @54 :Float32;
+    longitudinalActuatorDelayLowerBound @61 :Float32;
+    stoppingControl @31 :Bool;
+    radarTimeStep @45 :Float32 = 0.05;
+    enableDsu @5 :Bool;
+    enableBsm @56 :Bool;
+    vEgoStarting @59 :Float32;
+    startAccel @32 :Float32;
+    startingState @70 :Bool;
+    vEgoStopping @29 :Float32;
+    stoppingDecelRate @52 :Float32;
   }
 }
 """
@@ -438,6 +695,7 @@ class CapnpRlogDecoder:
     self.cereal_dir = Path(cereal_dir) if cereal_dir is not None else (repo_root / "openpilot" / "cereal")
     self._explicit_car_dir = Path(opendbc_car_dir) if opendbc_car_dir is not None else None
     self._repo_root = repo_root
+    self.last_stream_truncated: bool = False
 
   @classmethod
   def is_available(cls) -> bool:
@@ -488,38 +746,107 @@ class CapnpRlogDecoder:
       return log_schema, custom_schema
 
   @staticmethod
-  def _decompress_log_bytes(log_path: Path) -> bytes:
+  def _decompress_log_bytes_checked(log_path: Path) -> tuple[bytes, bool]:
+    """Decompress `.zst`/`.bz2`/raw log bytes, recovering all valid leading frames on truncation."""
     suffix = log_path.suffix.lower()
+    truncated = False
     if suffix == ".zst":
       try:
         import zstandard  # type: ignore[import-not-found]
       except ImportError as exc:
         raise RuntimeError("zstandard is required to decompress .zst logs") from exc
       dctx = zstandard.ZstdDecompressor()
+      chunks: list[bytes] = []
+      dobj = dctx.decompressobj()
+      in_frame = False
       with log_path.open("rb") as fh:
-        with dctx.stream_reader(fh) as reader:
-          return reader.read()
+        while True:
+          comp_buf = fh.read(65536)
+          if not comp_buf:
+            break
+          pending = comp_buf
+          while pending:
+            in_frame = True
+            try:
+              out = dobj.decompress(pending)
+            except (zstandard.ZstdError, EOFError, OSError) as exc:
+              truncated = True
+              logger.warning(
+                "Truncated zstd stream in %s (recovered %d bytes): %s",
+                log_path.name,
+                sum(len(c) for c in chunks),
+                exc,
+              )
+              pending = b""
+              break
+            if out:
+              chunks.append(out)
+            if dobj.eof:
+              pending = dobj.unused_data
+              dobj = dctx.decompressobj()
+              in_frame = False
+            else:
+              pending = b""
+          if truncated:
+            break
+      if in_frame and not truncated:
+        truncated = True
+        logger.warning(
+          "Truncated zstd frame EOF in %s (recovered %d bytes)",
+          log_path.name,
+          sum(len(c) for c in chunks),
+        )
+      return b"".join(chunks), truncated
     if suffix == ".bz2":
+      chunks = []
       with bz2.open(log_path, "rb") as fh:
-        return fh.read()
-    return log_path.read_bytes()
-
-  def iter_events(self, log_path: str | Path) -> Iterator[Any]:
-    """Decompress and yield Cap'n Proto `Event` messages from an `rlog`/`qlog` file."""
-    path = Path(log_path)
-    log_schema, _ = self.load_schemas()
-    raw = self._decompress_log_bytes(path)
-    if not raw:
-      return
-    yield from log_schema.Event.read_multiple_bytes(raw, traversal_limit_in_words=2**30)
+        while True:
+          try:
+            buf = fh.read(65536)
+          except (EOFError, OSError) as exc:
+            truncated = True
+            logger.warning("Truncated bz2 stream in %s (recovered %d bytes): %s", log_path.name, sum(len(c) for c in chunks), exc)
+            break
+          if not buf:
+            break
+          chunks.append(buf)
+      return b"".join(chunks), truncated
+    return log_path.read_bytes(), False
 
   @staticmethod
-  def decode_events(
+  def _decompress_log_bytes(log_path: Path) -> bytes:
+    raw, _ = CapnpRlogDecoder._decompress_log_bytes_checked(log_path)
+    return raw
+
+  def iter_events(self, log_path: str | Path) -> Iterator[Any]:
+    """Decompress and yield Cap'n Proto `Event` messages, recovering gracefully on truncation."""
+    path = Path(log_path)
+    log_schema, _ = self.load_schemas()
+    raw, zst_truncated = self._decompress_log_bytes_checked(path)
+    self.last_stream_truncated = zst_truncated
+    if not raw:
+      return
+    yielded = 0
+    try:
+      for ev in log_schema.Event.read_multiple_bytes(raw, traversal_limit_in_words=2**30):
+        yielded += 1
+        yield ev
+    except Exception as exc:
+      self.last_stream_truncated = True
+      logger.warning(
+        "Truncated Cap'n Proto stream in %s after %d valid events: %s",
+        path.name,
+        yielded,
+        exc,
+      )
+
+  @staticmethod
+  def decode_events_with_summary(
     events: Iterable[Any],
     *,
     max_records: int | None = None,
-  ) -> list[dict[str, Any]]:
-    """Convert an event stream (Cap'n Proto `Event`s or test doubles) into per-frame telemetry dicts."""
+  ) -> tuple[list[dict[str, Any]], dict[str, Any]]:
+    """Decode events into `(per_frame_records, segment_telemetry_summary)` with zero wasted 100 Hz churn."""
     latest: dict[str, Any] = {
       "v_ego_mps": 0.0,
       "a_ego_mps2": 0.0,
@@ -553,11 +880,28 @@ class CapnpRlogDecoder:
       "modeld_dropped_frames": 0,
       "modeld_frame_drop_perc": 0.0,
       "modeld_exec_ms": 18.0,
+      "modeld_frame_age": 0,
+    }
+
+    seg_summary: dict[str, Any] = {
+      "git_commit": "",
+      "anticipate_frames": 0,
+      "selfdrived_lag_count": 0,
+      "modeld_lag_count": 0,
+      "controls_mismatch_count": 0,
+      "process_not_running_count": 0,
+      "watchdog_disabled_count": 0,
+      "safety_trip_count": 0,
+      "max_cpu_temp_c": 0.0,
+      "max_modeld_exec_ms": 0.0,
+      "max_modeld_frame_age": 0,
+      "truncated": False,
     }
 
     camera_records: list[dict[str, Any]] = []
     model_records: list[dict[str, Any]] = []
     car_records: list[dict[str, Any]] = []
+    car_event_count = 0
     base_ns: int | None = None
 
     def _snapshot(ts_s: float) -> dict[str, Any]:
@@ -573,9 +917,34 @@ class CapnpRlogDecoder:
       mono_ns = int(getattr(ev, "logMonoTime", 0) or 0)
       if base_ns is None and mono_ns > 0:
         base_ns = mono_ns
-      ts_s = ((mono_ns - base_ns) * 1e-9) if (base_ns is not None and mono_ns > 0) else (len(car_records) * 0.05)
+      ts_s = ((mono_ns - base_ns) * 1e-9) if (base_ns is not None and mono_ns > 0) else (car_event_count * 0.05)
 
-      if which == "carState":
+      if which == "initData":
+        init_d = getattr(ev, "initData", None)
+        if init_d is not None:
+          commit = str(getattr(init_d, "gitCommit", "") or "").strip()
+          if commit:
+            seg_summary["git_commit"] = commit
+
+      elif which == "onroadEvents":
+        ev_list = getattr(ev, "onroadEvents", None) or ()
+        try:
+          for oe in ev_list:
+            ename = str(getattr(oe, "name", "") or "").strip()
+            elower = ename.lower()
+            if "selfdrivedlagging" in elower:
+              seg_summary["selfdrived_lag_count"] += 1
+            elif "modeldlagging" in elower:
+              seg_summary["modeld_lag_count"] += 1
+            elif "controlsmismatch" in elower:
+              seg_summary["controls_mismatch_count"] += 1
+            elif "processnotrunning" in elower:
+              seg_summary["process_not_running_count"] += 1
+        except Exception:
+          pass
+
+      elif which == "carState":
+        car_event_count += 1
         cs = ev.carState
         v_ego = _safe_float(getattr(cs, "vEgo", 0.0), 0.0)
         latest["v_ego_mps"] = v_ego
@@ -607,7 +976,8 @@ class CapnpRlogDecoder:
         if latest["v_cruise_mps"] <= 0.0 and 0.0 < v_cruise_kph < 250.0:
           latest["v_cruise_mps"] = v_cruise_kph / 3.6
 
-        if max_records is None or len(car_records) < max_records:
+        # Skip allocating 100 Hz carState fallback snapshots once 20 Hz model/camera records exist
+        if not model_records and not camera_records and (max_records is None or len(car_records) < max_records):
           car_records.append(_snapshot(ts_s))
 
       elif which == "carStateBP":
@@ -674,6 +1044,13 @@ class CapnpRlogDecoder:
 
       elif which == "anticipateState":
         ast = ev.anticipateState
+        seg_summary["anticipate_frames"] += 1
+        wd_raw = str(getattr(ast, "watchdogMode", "") or "").strip().lower()
+        if wd_raw in ("disabled", "2"):
+          seg_summary["watchdog_disabled_count"] += 1
+        reason_str = str(getattr(ast, "reason", "") or "")
+        if "safety_invariant_trip" in reason_str:
+          seg_summary["safety_trip_count"] += 1
         latest["anticipate_state"] = {
           "valid": bool(getattr(ast, "valid", False)),
           "enabled": bool(getattr(ast, "enabled", False)),
@@ -686,7 +1063,8 @@ class CapnpRlogDecoder:
           "vision_dist_m": _safe_float(getattr(ast, "visionDistM", -1.0), -1.0),
           "fused_dist_m": _safe_float(getattr(ast, "fusedDistM", -1.0), -1.0),
           "a_target_mps2": _safe_float(getattr(ast, "aTargetMps2", 0.0), 0.0),
-          "reason": str(getattr(ast, "reason", "")),
+          "watchdog_mode": wd_raw,
+          "reason": reason_str,
           "weather_tier": int(getattr(ast, "weatherTier", 0) or 0),
           "weather_shadow_latched": bool(getattr(ast, "weatherShadowLatched", False)),
           "regen_headroom": _safe_float(getattr(ast, "regenHeadroom", 1.0), 1.0),
@@ -702,19 +1080,33 @@ class CapnpRlogDecoder:
           finite = [_safe_float(t, math.nan) for t in temps]
           finite = [t for t in finite if math.isfinite(t)]
           if finite:
-            latest["cpu_temp_c"] = max(finite)
+            max_t = max(finite)
+            latest["cpu_temp_c"] = max_t
+            if max_t > seg_summary["max_cpu_temp_c"]:
+              seg_summary["max_cpu_temp_c"] = round(max_t, 2)
 
       elif which == "modelV2":
         mv2 = ev.modelV2
         latest["modeld_frame_drop_perc"] = _safe_float(getattr(mv2, "frameDropPerc", 0.0), 0.0)
         exec_s = _safe_float(getattr(mv2, "modelExecutionTime", 0.0), 0.0)
         if exec_s > 0.0:
-          latest["modeld_exec_ms"] = exec_s * 1000.0 if exec_s < 2.0 else exec_s
+          exec_ms = exec_s * 1000.0 if exec_s < 2.0 else exec_s
+          latest["modeld_exec_ms"] = exec_ms
+          if exec_ms > seg_summary["max_modeld_exec_ms"]:
+            seg_summary["max_modeld_exec_ms"] = round(exec_ms, 2)
+        frame_age = int(getattr(mv2, "frameAge", 0) or 0)
+        latest["modeld_frame_age"] = frame_age
+        if frame_age > seg_summary["max_modeld_frame_age"]:
+          seg_summary["max_modeld_frame_age"] = frame_age
         latest["modeld_dropped_frames"] = int(getattr(mv2, "frameDrops", 0) or 0)
+        if car_records:
+          car_records.clear()
         if max_records is None or len(model_records) < max_records:
           model_records.append(_snapshot(ts_s))
 
       elif which in ("narrowRoadEncodeIdx", "narrowRoadCameraState"):
+        if car_records:
+          car_records.clear()
         if max_records is None or len(camera_records) < max_records:
           camera_records.append(_snapshot(ts_s))
 
@@ -727,7 +1119,28 @@ class CapnpRlogDecoder:
       chosen = camera_records
     else:
       chosen = car_records
-    return chosen[:max_records] if max_records is not None else chosen
+    return (chosen[:max_records] if max_records is not None else chosen), seg_summary
+
+  @staticmethod
+  def decode_events(
+    events: Iterable[Any],
+    *,
+    max_records: int | None = None,
+  ) -> list[dict[str, Any]]:
+    """Convert an event stream (Cap'n Proto `Event`s or test doubles) into per-frame telemetry dicts."""
+    records, _ = CapnpRlogDecoder.decode_events_with_summary(events, max_records=max_records)
+    return records
+
+  def decode_telemetry_with_summary(
+    self,
+    log_path: str | Path,
+    *,
+    max_records: int | None = None,
+  ) -> tuple[list[dict[str, Any]], dict[str, Any]]:
+    """Decode an `rlog.zst`/`qlog.zst` file into `(per_frame_records, segment_telemetry_summary)`."""
+    records, summary = self.decode_events_with_summary(self.iter_events(log_path), max_records=max_records)
+    summary["truncated"] = bool(self.last_stream_truncated)
+    return records, summary
 
   def decode_telemetry_records(
     self,
@@ -736,7 +1149,8 @@ class CapnpRlogDecoder:
     max_records: int | None = None,
   ) -> list[dict[str, Any]]:
     """Decode an `rlog.zst`/`qlog.zst` file into per-frame synchronized telemetry dicts."""
-    return self.decode_events(self.iter_events(log_path), max_records=max_records)
+    records, _ = self.decode_telemetry_with_summary(log_path, max_records=max_records)
+    return records
 
 
 def _build_ego_state_from_record(rec: dict[str, Any], ts_s: float) -> EgoState:
@@ -1043,6 +1457,7 @@ class HardCaseMiner:
     self._rlog_decoder = rlog_decoder
     self._archive_copy_fn = archive_copy_fn
     self._save_png_fn = save_png_fn
+    self._last_log_summary: dict[str, Any] = {}
 
   def _build_pipeline(self) -> SignVisionPipeline:
     if self._injected_pipeline is not None:
@@ -1088,7 +1503,11 @@ class HardCaseMiner:
       decoder = self._rlog_decoder if self._rlog_decoder is not None else CapnpRlogDecoder()
       if self._rlog_decoder is not None or CapnpRlogDecoder.is_available():
         try:
-          records = decoder.decode_telemetry_records(log_path, max_records=self.miner_cfg.max_frames)
+          if hasattr(decoder, "decode_telemetry_with_summary"):
+            records, log_summary = decoder.decode_telemetry_with_summary(log_path, max_records=self.miner_cfg.max_frames)
+            self._last_log_summary = dict(log_summary)
+          else:
+            records = decoder.decode_telemetry_records(log_path, max_records=self.miner_cfg.max_frames)
           if records:
             return self._iter_frames_from_records(loader, files.get("video"), records)
         except Exception as exc:
@@ -1123,6 +1542,7 @@ class HardCaseMiner:
         modeld_dropped_frames=int(rec.get("modeld_dropped_frames", 0) or 0),
         modeld_frame_drop_perc=_safe_float(rec.get("modeld_frame_drop_perc", 0.0), 0.0),
         modeld_exec_ms=_safe_float(rec.get("modeld_exec_ms", 18.0), 18.0),
+        modeld_frame_age=int(rec.get("modeld_frame_age", 0) or 0),
         timestamp_s=ts_s,
       )
       yield ReplayFrame(
@@ -1164,6 +1584,16 @@ class HardCaseMiner:
     frames_processed = 0
     traveled_m = 0.0
     prev_ts: float | None = None
+    self._last_log_summary = {}
+    replay_wd_disabled_count = 0
+    replay_safety_trip_count = 0
+
+    def _wd_mode_label(mode: Any) -> str:
+      if mode == WatchdogMode.DISABLED or str(mode).upper().endswith("DISABLED"):
+        return "DISABLED"
+      if mode == WatchdogMode.THROTTLED_4HZ or "THROTTLED" in str(mode).upper():
+        return "DEGRADED"
+      return "FULL"
 
     # Stateful trackers for deduplication & transition detection
     prev_planner_state: AnticipateStateCode = AnticipateStateCode.CLEAR
@@ -1222,6 +1652,7 @@ class HardCaseMiner:
         "lead_d_rel_m": round(_safe_float(getattr(rf.ego, "lead_d_rel_m", -1.0), -1.0), 2),
         "lead_v_lead_mps": round(_safe_float(getattr(rf.ego, "lead_v_lead_mps", 0.0), 0.0), 2),
         "planner_state": decision.state.name,
+        "watchdog_mode": _wd_mode_label(decision.watchdog_mode),
         "map_anchor": anchor.to_dict() if anchor is not None else None,
         "detections": [d.to_dict() for d in detections],
         "mean_luma": mean_luma,
@@ -1288,8 +1719,13 @@ class HardCaseMiner:
           dt=dt,
         )
 
+        # Track replay watchdog & safety invariant counts alongside raw rlog telemetry
+        if wd_status.mode == WatchdogMode.DISABLED:
+          replay_wd_disabled_count += 1
+
         # Trigger 0: runtime safety_invariant_trip anomaly (always highest priority)
         if "safety_invariant_trip" in str(decision.reason or ""):
+          replay_safety_trip_count += 1
           _record_clip(
             rf,
             REASON_SAFETY_INVARIANT_TRIP,
@@ -1532,6 +1968,24 @@ class HardCaseMiner:
       if mcfg.prune_inbox and seg_path.is_dir() and _is_within_dir(seg_path, self.cfg.inbox_dir):
         shutil.rmtree(seg_path, ignore_errors=True)
 
+    log_sum = self._last_log_summary
+    git_commit = str(log_sum.get("git_commit") or "")
+    anticipate_frames = int(log_sum.get("anticipate_frames") or 0)
+    selfdrived_lag_count = int(log_sum.get("selfdrived_lag_count") or 0)
+    modeld_lag_count = int(log_sum.get("modeld_lag_count") or 0)
+    controls_mismatch_count = int(log_sum.get("controls_mismatch_count") or 0)
+    process_not_running_count = int(log_sum.get("process_not_running_count") or 0)
+    watchdog_disabled_count = max(int(log_sum.get("watchdog_disabled_count") or 0), replay_wd_disabled_count)
+    safety_trip_count = max(int(log_sum.get("safety_trip_count") or 0), replay_safety_trip_count)
+    telemetry_summary = {
+      "frames_processed": frames_processed,
+      "max_cpu_temp_c": float(log_sum.get("max_cpu_temp_c") or 0.0),
+      "max_modeld_exec_ms": float(log_sum.get("max_modeld_exec_ms") or 0.0),
+      "max_modeld_frame_age": int(log_sum.get("max_modeld_frame_age") or 0),
+      "truncated": bool(log_sum.get("truncated", False)),
+      "reason_counts": dict(reason_counts),
+    }
+
     self.db.upsert_segment(
       seg_id,
       route_id=r_id,
@@ -1541,6 +1995,15 @@ class HardCaseMiner:
       archived_path=archived_path,
       pruned=pruned,
       voltage_mv=voltage_mv,
+      git_commit=git_commit,
+      anticipate_frames=anticipate_frames,
+      selfdrived_lag_count=selfdrived_lag_count,
+      modeld_lag_count=modeld_lag_count,
+      controls_mismatch_count=controls_mismatch_count,
+      process_not_running_count=process_not_running_count,
+      watchdog_disabled_count=watchdog_disabled_count,
+      safety_trip_count=safety_trip_count,
+      telemetry=telemetry_summary,
     )
 
     return SegmentMineSummary(

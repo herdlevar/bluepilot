@@ -104,7 +104,10 @@ class CarEvents:
     pcm_enable = self.CP.pcmCruise and self.CP.brand != 'honda'
     # TODO: on some hyundai cars, the cancel button is also the pause/resume button,
     # so only use it for cancel when running openpilot longitudinal
-    allow_button_cancel = self.CP.brand != 'hyundai'
+    # BluePilot: Ford also shares one CAN signal (CcAslButtnCnclResPress) for Cancel/Resume;
+    # CAN phase jitter between 0x083 and 0x165 can misclassify RES as cancel and kill ACC.
+    allow_button_cancel = self.CP.brand not in ('hyundai', 'ford')
+    # End BluePilot
 
     if CS.doorOpen:
       events.add(EventName.doorOpen)

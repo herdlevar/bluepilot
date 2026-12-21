@@ -95,10 +95,12 @@ def combine_anticipate_decision(
   accel_max: float = 2.0,
   *,
   gas_pressed: bool = False,
+  brake_pressed: bool = False,
   openpilot_longitudinal: bool = True,
   experimental_mode: bool = False,
   allow_in_experimental_mode: bool = False,
   msg_age_s: float | None = None,
+  require_msg_age: bool = False,
   safety_watchdog: SafetyInvariantWatchdog | None = None,
   now_s: float = 0.0,
 ) -> tuple[float, bool]:
@@ -108,20 +110,26 @@ def combine_anticipate_decision(
   or if any runtime safety invariant trips, returns `(output_a_target, output_should_stop)` unchanged.
   """
   wd = safety_watchdog if safety_watchdog is not None else _LONG_HOOK_WATCHDOG
-  if msg_age_s is not None and (not math.isfinite(msg_age_s) or msg_age_s > wd.max_stale_age_s):
+  stale_or_missing = (
+    (msg_age_s is None and require_msg_age)
+    or (msg_age_s is not None and (not math.isfinite(msg_age_s) or msg_age_s < 0.0 or msg_age_s > wd.max_stale_age_s))
+  )
+  if stale_or_missing:
     safe_a, safe_stop, _ = wd.check_long_hook_output(
       output_a_target=output_a_target,
       output_should_stop=output_should_stop,
       final_a=output_a_target,
       final_should_stop=output_should_stop,
       gas_pressed=gas_pressed,
+      brake_pressed=brake_pressed,
       shadow_or_latched=False,
       msg_age_s=msg_age_s,
+      require_msg_age=require_msg_age,
       now_s=now_s,
     )
     return safe_a, safe_stop
 
-  if not openpilot_longitudinal or decision_msg is None or gas_pressed:
+  if not openpilot_longitudinal or decision_msg is None or gas_pressed or brake_pressed:
     return output_a_target, output_should_stop
   if experimental_mode and not allow_in_experimental_mode:
     return output_a_target, output_should_stop
@@ -144,7 +152,8 @@ def combine_anticipate_decision(
   raw_kind = _read_attr(decision_msg, "stopKind", "stop_kind", int(StopKind.NONE))
   stop_kind = _parse_int_enum(raw_kind, StopKind, StopKind.NONE)
   sl_target_mps = float(_read_attr(decision_msg, "speedLimitTargetMps", "speed_limit_target_mps", -1.0))
-  speed_limit_active = (
+  sl_regen_active = bool(_read_attr(decision_msg, "slRegenActive", "sl_regen_active", False))
+  speed_limit_active = sl_regen_active or (
     stop_kind == StopKind.SPEED_LIMIT
     and math.isfinite(sl_target_mps)
     and sl_target_mps > 0.0
@@ -163,13 +172,15 @@ def combine_anticipate_decision(
   # Anticipate can only decelerate (never accelerate past ACC/cruise)
   a_virtual = min(a_virtual, 0.0)
 
-  # Belt-and-suspenders deceleration floor per state & stop_kind
-  if state == AnticipateStateCode.MAP_PRE_COAST and not curve_active:
-    if stop_kind == StopKind.STOP_AHEAD:
+  # Belt-and-suspenders deceleration floor per state & stop_kind (aligned with SafetyInvariantWatchdog)
+  if state == AnticipateStateCode.MAP_PRE_COAST:
+    if curve_active:
+      floor = _CURVE_REGEN_HARD_CAP_MPS2
+    elif stop_kind == StopKind.STOP_AHEAD:
       floor = _STOP_AHEAD_CAP_MPS2
     elif stop_kind == StopKind.STOPPED_VEHICLE:
       floor = _STOPPED_VEHICLE_CAP_MPS2
-    elif stop_kind == StopKind.SPEED_LIMIT:
+    elif stop_kind == StopKind.SPEED_LIMIT or sl_regen_active:
       floor = _SPEED_LIMIT_REGEN_CAP_MPS2
     elif math.isfinite(sl_target_mps) and sl_target_mps > 0.0 and v_ego > sl_target_mps + 0.5:
       floor = _SPEED_LIMIT_REGEN_CAP_MPS2
@@ -181,6 +192,8 @@ def combine_anticipate_decision(
       a_virtual = max(a_virtual, _CURVE_REGEN_HARD_CAP_MPS2)
     elif speed_limit_active:
       a_virtual = max(a_virtual, _SPEED_LIMIT_REGEN_CAP_MPS2)
+  else:
+    a_virtual = max(a_virtual, wd.hard_decel_floor_mps2)
 
   # Top safety priority: real leadOne / SCC curve / forceDecel always win via min(...)
   final_a = min(float(output_a_target), a_virtual)
@@ -195,7 +208,7 @@ def combine_anticipate_decision(
     or (
       state == AnticipateStateCode.VISION_CONFIRMED_BRAKING
       and v_ego < 0.3
-      and a_virtual < 0.1
+      and a_virtual < -0.05
       and 0.0 <= x_virtual_stop <= 1.5
     )
   )
@@ -206,8 +219,10 @@ def combine_anticipate_decision(
     final_a=final_a,
     final_should_stop=final_should_stop,
     gas_pressed=bool(gas_pressed),
+    brake_pressed=bool(brake_pressed),
     shadow_or_latched=bool(shadow_mode or weather_shadow_latched),
     msg_age_s=msg_age_s,
+    require_msg_age=require_msg_age,
     now_s=now_s,
   )
   return safe_a, safe_stop
@@ -254,15 +269,20 @@ def apply_anticipate_longitudinal(
     return output_a_target, output_should_stop
 
   gas_pressed = False
+  brake_pressed = False
   if _sm_has_service(sm, "carState"):
-    gas_pressed = bool(getattr(sm["carState"], "gasPressed", False))
+    cs = sm["carState"]
+    gas_pressed = bool(getattr(cs, "gasPressed", False))
+    brake_pressed = bool(getattr(cs, "brakePressed", False))
 
   experimental_mode = False
   if _sm_has_service(sm, "selfdriveState"):
     experimental_mode = bool(getattr(sm["selfdriveState"], "experimentalMode", False))
 
   decision_msg = sm["anticipateState"]
-  msg_age_s = _extract_service_age_s(sm, "anticipateState", now_s=now_s)
+  ref_now_s = time.monotonic() if now_s is None else float(now_s)
+  has_recv_time = isinstance(getattr(sm, "recv_time", None), dict)
+  msg_age_s = _extract_service_age_s(sm, "anticipateState", now_s=ref_now_s)
 
   return combine_anticipate_decision(
     decision_msg,
@@ -272,10 +292,12 @@ def apply_anticipate_longitudinal(
     accel_min,
     accel_max,
     gas_pressed=gas_pressed,
+    brake_pressed=brake_pressed,
     openpilot_longitudinal=openpilot_long,
     experimental_mode=experimental_mode,
     allow_in_experimental_mode=allow_in_experimental_mode,
     msg_age_s=msg_age_s,
+    require_msg_age=has_recv_time,
     safety_watchdog=safety_watchdog,
-    now_s=0.0 if now_s is None else float(now_s),
+    now_s=ref_now_s,
   )

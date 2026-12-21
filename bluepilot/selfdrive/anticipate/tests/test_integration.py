@@ -22,6 +22,7 @@ import re
 import tempfile
 from types import SimpleNamespace
 import unittest
+from unittest import mock
 from urllib.request import urlopen
 
 from bluepilot.selfdrive.anticipate.daemon import (
@@ -30,9 +31,11 @@ from bluepilot.selfdrive.anticipate.daemon import (
   _OPTIONAL_SUB_SERVICES,
   _STOP_KIND_TO_CAPNP,
   _DictParamsFallback,
+  compute_adaptive_vision_hz,
   discover_stage1_config,
   discover_stage2_config,
   extract_ego_state,
+  extract_health_snapshot,
   extract_upcoming_curves,
   populate_anticipate_state_msg,
 )
@@ -152,7 +155,7 @@ def _build_base_sm(
         frameDropPerc=0.0,
         modelExecutionTime=0.016,
       ),
-      "radarState": SimpleNamespace(leadOne=SimpleNamespace(status=False, dRel=100.0)),
+      "radarState": SimpleNamespace(leadOne=SimpleNamespace(present=False, dRel=100.0)),
       "deviceState": SimpleNamespace(cpuTempC=[cpu_temp_c - 2.0, cpu_temp_c]),
     }
   )
@@ -475,8 +478,19 @@ class TestEndToEndDaemonPipeline(unittest.TestCase):
     self.assertEqual(visual.icon_shape, "octagon")
     self.assertTrue(visual.show_shadow_badge)
 
-    # Verify audio cue transition mapper fires soft tick on lock
-    cue_mapper = AnticipateAudioCueMapper()
+    # Verify audio cue transition mapper stays silent in shadow by default and fires soft tick when emit_in_shadow=True
+    quiet_mapper = AnticipateAudioCueMapper()
+    self.assertEqual(
+      quiet_mapper.update(
+        ui_snap.state,
+        watchdog_mode=ui_snap.watchdog_mode,
+        enabled=ui_snap.enabled,
+        shadow_mode=ui_snap.shadow_mode,
+        timestamp_s=50.0,
+      ),
+      AudioCue.NONE,
+    )
+    cue_mapper = AnticipateAudioCueMapper(emit_in_shadow=True)
     cue = cue_mapper.update(
       ui_snap.state,
       watchdog_mode=ui_snap.watchdog_mode,
@@ -555,7 +569,7 @@ class TestEndToEndDaemonPipeline(unittest.TestCase):
     sm.data["carState"].rightBlinker = False
     sm.data["carState"].wheelSpeeds = SimpleNamespace(fl=23.5, fr=23.5, rl=21.5, rr=21.5)  # 2.0 m/s FWD slip
     sm.data["radarState"] = SimpleNamespace(
-      leadOne=SimpleNamespace(status=True, dRel=18.5, vLead=2.2),
+      leadOne=SimpleNamespace(present=True, dRel=18.5, vLead=2.2),
     )
     sm.data["carStateBP"] = SimpleNamespace(
       hybridBattery=SimpleNamespace(
@@ -721,8 +735,8 @@ class TestSchemaParamsAndHooksIntegrity(unittest.TestCase):
     self.assertIn("anticipateState @145 :Custom.AnticipateState;", log_text)
     self.assertNotIn("customReserved19 @145", log_text)
 
-    # services.py registers anticipateState @ 10 Hz
-    self.assertIn('"anticipateState": (True, 10.),', services_text)
+    # services.py registers anticipateState @ 10 Hz with 1 Hz qlog decimation
+    self.assertIn('"anticipateState": (True, 10., 10),', services_text)
 
     # Every field populated by populate_anticipate_state_msg is declared in AnticipateState struct
     struct_body = custom_text.split("struct AnticipateState @0xa4f1eb3323f5f582 {", 1)[1]
@@ -744,7 +758,10 @@ class TestSchemaParamsAndHooksIntegrity(unittest.TestCase):
       "openpilot/cereal/log.capnp",
       "openpilot/cereal/services.py",
       "openpilot/system/hardware/power_monitoring.py",
+      "openpilot/system/hardware/hardwared.py",
       "openpilot/system/manager/process_config.py",
+      "openpilot/selfdrive/car/car_events.py",
+      "openpilot/selfdrive/selfdrived/selfdrived.py",
       "openpilot/selfdrive/controls/lib/longitudinal_planner.py",
       "openpilot/selfdrive/controls/plannerd.py",
       "openpilot/selfdrive/ui/ui_state.py",
@@ -782,6 +799,64 @@ class TestSchemaParamsAndHooksIntegrity(unittest.TestCase):
     settings_src = (REPO_ROOT / "openpilot" / "selfdrive" / "ui" / "bp" / "mici" / "layouts" / "settings" / "bluepilot.py").read_text(encoding="utf-8")
     ast.parse(settings_src)
     self.assertIn("AnticipateSettingsMici", settings_src)
+
+  def test_daemon_isolation_runs_before_stage1_and_extracts_lag_and_adaptive_hz(self) -> None:
+    from bluepilot.selfdrive.anticipate.types import EgoState, MapAnchor
+    from bluepilot.selfdrive.anticipate.vision_daemon import ComputeWatchdog
+
+    order: list[str] = []
+    orig_apply = ComputeWatchdog.apply_cpu_isolation
+
+    def _tracked_apply(self_wd):
+      order.append("apply_cpu_isolation")
+      return orig_apply(self_wd)
+
+    with (
+      mock.patch.object(ComputeWatchdog, "apply_cpu_isolation", _tracked_apply),
+      mock.patch("bluepilot.selfdrive.anticipate.daemon.Stage1Detector", side_effect=lambda *a, **kw: (order.append("Stage1Detector"), Stage1Detector(*a, **kw))[1]),
+    ):
+      d = AnticipateDaemon(
+        params=_DictParamsFallback({"AnticipateEnabled": True, "AnticipateShadowMode": True}),
+        sm=_build_base_sm(lat=47.38, lon=-122.61, v_ego=0.0),
+        pm=_MockPubMaster(),
+        enable_cereal=False,
+        enable_visionipc=False,
+        apply_cpu_isolation=True,
+      )
+      self.addCleanup(d.close)
+    self.assertGreaterEqual(len(order), 2)
+    self.assertEqual(order[0], "apply_cpu_isolation")
+    self.assertIn("Stage1Detector", order[1:])
+
+    # extract_health_snapshot detects selfdrivedLagging & per-core CPU usage
+    sm_lag = _MockSubMaster(
+      {
+        "deviceState": SimpleNamespace(cpuTempC=[60.0, 62.0], cpuUsagePercent=[20, 25, 30, 35, 88, 40, 45, 50]),
+        "modelV2": SimpleNamespace(frameDropPerc=0.5, frameAge=0, modelExecutionTime=0.017),
+        "selfdriveState": SimpleNamespace(alertText1="System Lagging", alertType="selfdrivedLagging/softDisable"),
+        "onroadEvents": [SimpleNamespace(name="selfdrivedLagging")],
+      }
+    )
+    h = extract_health_snapshot(sm_lag, 10.0)
+    self.assertTrue(h.selfdrived_lagging)
+    self.assertAlmostEqual(h.core4_usage_perc, 88.0)
+    self.assertAlmostEqual(h.cpu_usage_perc, (20 + 25 + 30 + 35 + 88 + 40 + 45 + 50) / 8.0)
+
+    # Adaptive vision cadence scales cleanly by driving context
+    self.assertAlmostEqual(compute_adaptive_vision_hz(EgoState(v_ego_mps=0.0)), 0.5)
+    self.assertAlmostEqual(
+      compute_adaptive_vision_hz(EgoState(v_ego_mps=0.0), last_decision=AnticipateDecision(state=AnticipateStateCode.STOPPED_HOLD)),
+      2.0,
+    )
+    self.assertAlmostEqual(compute_adaptive_vision_hz(EgoState(v_ego_mps=28.0)), 1.0)
+    self.assertAlmostEqual(
+      compute_adaptive_vision_hz(
+        EgoState(v_ego_mps=28.0),
+        map_anchor=MapAnchor(node_id=1, lat=47.38, lon=-122.61, kind=StopKind.STOP_SIGN, d_map_m=180.0),
+      ),
+      3.0,
+    )
+    self.assertAlmostEqual(compute_adaptive_vision_hz(EgoState(v_ego_mps=12.0)), 3.0)
 
 
 if __name__ == "__main__":

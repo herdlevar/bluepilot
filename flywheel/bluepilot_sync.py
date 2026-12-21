@@ -15,6 +15,7 @@ from __future__ import annotations
 import argparse
 from collections.abc import Callable, Mapping, Sequence
 from dataclasses import dataclass, field
+import importlib.util
 import json
 import logging
 import os
@@ -37,8 +38,19 @@ CommandRunner = Callable[[Sequence[str], Path, Mapping[str, str] | None], Comman
 DEFAULT_TEST_TARGETS: tuple[str, ...] = (
   "bluepilot/selfdrive/anticipate/tests",
   "bluepilot/system/hardware/tests",
+  "bluepilot/tests/test_bluepilot_hooks.py",
   "openpilot/selfdrive/ui/bp/tests/test_anticipate_mici.py",
   "flywheel/tests",
+)
+
+OPTIONAL_OPENDBC_TEST_TARGETS: tuple[str, ...] = (
+  "openpilot/sunnypilot/sunnylink/tests/test_ford_settings.py",
+  "bluepilot/selfdrive/car/tests",
+  "bluepilot/selfdrive/controls/tests",
+)
+
+OPTIONAL_PYRAY_TEST_TARGETS: tuple[str, ...] = (
+  "openpilot/selfdrive/ui/bp/tests/test_lanefull_toggles.py",
 )
 
 
@@ -131,13 +143,28 @@ def _detect_upstream_version(runner: CommandRunner, repo_root: Path, upstream_re
   return _sanitize_branch_token(upstream_sha[:10])
 
 
+def _resolve_effective_test_targets(test_targets: Sequence[str]) -> list[str]:
+  resolved = list(test_targets)
+  if tuple(test_targets) == DEFAULT_TEST_TARGETS:
+    if importlib.util.find_spec("opendbc") is not None:
+      for t in OPTIONAL_OPENDBC_TEST_TARGETS:
+        if t not in resolved:
+          resolved.append(t)
+    if importlib.util.find_spec("pyray") is not None:
+      for t in OPTIONAL_PYRAY_TEST_TARGETS:
+        if t not in resolved:
+          resolved.append(t)
+  return resolved
+
+
 def _run_unit_tests(
   worktree: Path,
   runner: CommandRunner,
   python_exe: str,
   test_targets: Sequence[str] = DEFAULT_TEST_TARGETS,
 ) -> tuple[bool, dict[str, Any]]:
-  existing = [t for t in test_targets if (worktree / t).exists()]
+  effective = _resolve_effective_test_targets(test_targets)
+  existing = [t for t in effective if (worktree / t).exists()]
   if not existing:
     return False, {"error": "No test targets found in worktree", "targets": list(test_targets)}
   test_runner = worktree / "tools" / "test_runner.py"

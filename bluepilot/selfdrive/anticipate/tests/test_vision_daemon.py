@@ -65,6 +65,7 @@ from bluepilot.selfdrive.anticipate.vision_daemon import (
   discover_stage2_models,
   estimate_frame_visibility_flags,
   infer_focal_length_px,
+  nv12_subrect_to_rgb,
   nv12_to_rgb,
   render_annotated_frame,
   resolve_narrow_road_stream_type,
@@ -1129,6 +1130,210 @@ class TestSignVisionPipelineAndRunner(unittest.TestCase):
       self.assertEqual(dets, [])
       self.assertIsNone(rgb)
       self.assertEqual(status.mode, WatchdogMode.FULL_10HZ)
+
+  def test_nv12_subrect_matches_full_conversion_and_direct_resize(self) -> None:
+    w, h = 128, 80
+    stride, y_h = 256, 96
+    rng = np.random.default_rng(42)
+    y_plane = rng.integers(0, 256, size=(y_h, stride), dtype=np.uint8)
+    uv_plane = rng.integers(0, 256, size=(h // 2, stride), dtype=np.uint8)
+    nv12 = np.concatenate([y_plane.ravel(), uv_plane.ravel()])
+
+    # Force pure-NumPy path on full nv12_to_rgb to verify exact bit-for-bit match on AGNOS 19.9 (no cv2)
+    with mock.patch.dict(sys.modules, {"cv2": None}):
+      full_rgb = nv12_to_rgb(nv12, w, h, stride=stride, y_height=y_h)
+    sub_rgb = nv12_subrect_to_rgb(nv12, w, h, 16, 12, 88, 60, out_hw=None, stride=stride, y_height=y_h)
+    self.assertEqual(sub_rgb.shape, (48, 72, 3))
+    max_diff = int(np.max(np.abs(sub_rgb.astype(np.int16) - full_rgb[12:60, 16:88].astype(np.int16))))
+    self.assertEqual(max_diff, 0)
+
+    # Also verify saturated red/blue extremes never overflow integer arithmetic
+    y_ext = np.full((y_h, stride), 180, dtype=np.uint8)
+    uv_ext = np.full((h // 2, stride), 128, dtype=np.uint8)
+    uv_ext[:, 0::2] = 255  # max U -> bright blue
+    uv_ext[:, 1::2] = 255  # max V -> bright red
+    nv12_ext = np.concatenate([y_ext.ravel(), uv_ext.ravel()])
+    ext_rgb = nv12_subrect_to_rgb(nv12_ext, w, h, 0, 0, 16, 16, stride=stride, y_height=y_h)
+    self.assertEqual(int(ext_rgb[0, 0, 0]), 255)
+    self.assertEqual(int(ext_rgb[0, 0, 2]), 255)
+
+    resized = nv12_subrect_to_rgb(nv12, w, h, 8, 16, 120, 64, out_hw=(24, 48), stride=stride, y_height=y_h)
+    self.assertEqual(resized.shape, (24, 48, 3))
+    self.assertEqual(resized.dtype, np.uint8)
+
+  def test_process_nv12_frame_runs_stage1_and_native_stage2_without_full_rgb(self) -> None:
+    w, h = 320, 180
+    stride, y_h = 384, 192
+    y_plane = np.full((y_h, stride), 60, dtype=np.uint8)
+    uv_plane = np.full((h // 2, stride), 128, dtype=np.uint8)
+    # Paint a bright red traffic light top lens inside x=[140..164], y=[52..76] (Y=180, U=90, V=235)
+    y_plane[52:64, 144:160] = 180
+    uv_plane[26:32, 144:160:2] = 84
+    uv_plane[26:32, 145:160:2] = 240
+    nv12 = np.concatenate([y_plane.ravel(), uv_plane.ravel()])
+
+    seen_crop_shapes: list[tuple[int, ...]] = []
+
+    def fake_stage1(crop_rgb, crop_meta):
+      seen_crop_shapes.append(crop_rgb.shape)
+      return [
+        RawDetection(
+          cls="traffic_light",
+          confidence=0.92,
+          bbox_px=(142.0, 50.0, 162.0, 86.0),
+          bbox_norm=(142.0 / w, 50.0 / h, 162.0 / w, 86.0 / h),
+        )
+      ]
+
+    pipe = SignVisionPipeline(
+      stage1=Stage1Detector(Stage1Config(input_hw=(64, 128)), backend=fake_stage1),
+      stage2=Stage2CropClassifier(auto_discover=False),
+    )
+    with mock.patch("bluepilot.selfdrive.anticipate.vision_daemon.nv12_to_rgb", side_effect=AssertionError("must not convert full frame")):
+      dets, status = pipe.process_nv12_frame(
+        nv12, w, h, v_ego=12.0, timestamp=1.0, stride=stride, y_height=y_h, force_run=True,
+      )
+    self.assertEqual(seen_crop_shapes, [(64, 128, 3)])
+    self.assertEqual(len(dets), 1)
+    self.assertEqual(dets[0].cls, "traffic_light")
+    self.assertEqual(dets[0].light_state, TrafficLightState.RED)
+    self.assertEqual(status.mode, WatchdogMode.FULL_10HZ)
+
+  def test_visionipc_runner_skips_recv_when_watchdog_disabled_or_duty_capped(self) -> None:
+    recv_calls = 0
+
+    class _FakeClient:
+      timestamp_eof = 1_000_000_000
+
+      def recv(self):
+        nonlocal recv_calls
+        recv_calls += 1
+        return types.SimpleNamespace(data=bytes(128 * 96 + 128 * 32), stride=128, uv_offset=128 * 96)
+
+    wd = ComputeWatchdog(WatchdogConfig(max_duty_cycle=0.25))
+    pipe = SignVisionPipeline(
+      stage1=Stage1Detector(Stage1Config(input_hw=(32, 64)), backend=lambda _c, _m: []),
+      stage2=Stage2CropClassifier(auto_discover=False),
+      watchdog=wd,
+    )
+    runner = VisionIpcRunner(pipeline=pipe)
+    runner._connected = True
+    runner._client = _FakeClient()
+    runner.frame_width = 128
+    runner.frame_height = 64
+
+    # 1. Selfdrived lagging -> watchdog DISABLED -> client.recv() MUST NOT BE CALLED
+    dets, st, rgb = runner.step(
+      v_ego=15.0,
+      health=HealthSnapshot(cpu_temp_c=60.0, selfdrived_lagging=True, timestamp_s=10.0),
+      now_s=10.0,
+    )
+    self.assertEqual(recv_calls, 0)
+    self.assertEqual(dets, [])
+    self.assertIsNone(rgb)
+    self.assertEqual(st.mode, WatchdogMode.DISABLED)
+
+    # 2. Fresh watchdog with 160 ms last_infer_ms & 0.25 duty cap -> min interval = 0.64 s
+    wd2 = ComputeWatchdog(WatchdogConfig(max_duty_cycle=0.25))
+    pipe2 = SignVisionPipeline(
+      stage1=Stage1Detector(Stage1Config(input_hw=(32, 64)), backend=lambda _c, _m: []),
+      stage2=Stage2CropClassifier(auto_discover=False),
+      watchdog=wd2,
+    )
+    runner2 = VisionIpcRunner(pipeline=pipe2)
+    runner2._connected = True
+    runner2._client = _FakeClient()
+    runner2.frame_width = 128
+    runner2.frame_height = 64
+
+    runner2.step(v_ego=15.0, health=HealthSnapshot(cpu_temp_c=58.0, timestamp_s=20.0), now_s=20.0)
+    self.assertEqual(recv_calls, 1)
+    # Simulate 160 ms inference -> next allowed frame is >= 20.64 s
+    wd2._last_infer_ms = 160.0
+    wd2._last_run_ts = 20.0
+    runner2.step(v_ego=15.0, health=HealthSnapshot(cpu_temp_c=58.0, timestamp_s=20.30), now_s=20.30)
+    self.assertEqual(recv_calls, 1)  # Skipped WITHOUT touching VisionIPC!
+    runner2.step(v_ego=15.0, health=HealthSnapshot(cpu_temp_c=58.0, timestamp_s=20.70), now_s=20.70)
+    self.assertEqual(recv_calls, 2)  # Allowed once duty cooldown elapsed
+
+  def test_watchdog_selfdrived_lagging_60s_cooldown_cpu_usage_and_all_thread_isolation(self) -> None:
+    wd = ComputeWatchdog(WatchdogConfig(lag_disable_hold_s=60.0, disable_recovery_hold_s=5.0))
+    # High Core 4 (selfdrived) usage throttles, critical disables
+    st_warn = wd.update(health=HealthSnapshot(cpu_temp_c=58.0, core4_usage_perc=80.0), timestamp_s=1.0)
+    self.assertEqual(st_warn.mode, WatchdogMode.THROTTLED_4HZ)
+    self.assertIn("core4_usage", st_warn.reason)
+
+    # selfdrivedLagging instantly disables and enforces 60s hold even when clear
+    st_lag = wd.update(health=HealthSnapshot(cpu_temp_c=58.0, selfdrived_lagging=True), timestamp_s=10.0)
+    self.assertEqual(st_lag.mode, WatchdogMode.DISABLED)
+    self.assertIn("selfdrived_lagging", st_lag.reason)
+    st_hold = wd.update(health=HealthSnapshot(cpu_temp_c=55.0, selfdrived_lagging=False), timestamp_s=50.0)
+    self.assertEqual(st_hold.mode, WatchdogMode.DISABLED)
+    self.assertIn("cooldown", st_hold.reason)
+    # After 60s hold + 5s disable_recovery_hold_s, recovers cleanly to THROTTLED_4HZ
+    wd.update(health=HealthSnapshot(cpu_temp_c=55.0, selfdrived_lagging=False), timestamp_s=71.0)
+    st_rec = wd.update(health=HealthSnapshot(cpu_temp_c=55.0, selfdrived_lagging=False), timestamp_s=77.0)
+    self.assertEqual(st_rec.mode, WatchdogMode.THROTTLED_4HZ)
+
+    # Verify default vision worker core stays strictly on Core 2 ONLY (off Core 1 sensord, Core 3 pandad, Gold 4-7)
+    self.assertEqual(WatchdogConfig().cpu_cores, (2,))
+    self.assertEqual(Stage1Config().intra_op_threads, 1)
+
+    # Verify all-thread affinity + SCHED_IDLE isolation covers sibling worker threads
+    pinned_tids: list[tuple[int, set[int]]] = []
+    sched_tids: list[tuple[int, int]] = []
+    wd_iso = ComputeWatchdog(WatchdogConfig(cpu_cores=(1, 2), use_sched_idle=True))
+    with (
+      mock.patch.object(ComputeWatchdog, "_list_other_thread_tids", return_value=[101, 102]),
+      mock.patch("os.sched_getaffinity", return_value={0, 1, 2, 3, 4, 5, 6, 7}, create=True),
+      mock.patch("os.sched_setaffinity", side_effect=lambda tid, mask: pinned_tids.append((tid, set(mask))), create=True),
+      mock.patch("os.SCHED_IDLE", 5, create=True),
+      mock.patch("os.sched_param", side_effect=lambda p: p, create=True),
+      mock.patch("os.sched_setscheduler", side_effect=lambda tid, pol, _p: sched_tids.append((tid, pol)), create=True),
+      mock.patch("os.nice", return_value=19, create=True),
+    ):
+      applied, detail = wd_iso.apply_cpu_isolation()
+    self.assertTrue(applied)
+    self.assertTrue(wd_iso.sched_idle_applied)
+    self.assertIn("sched=SCHED_IDLE", detail)
+    self.assertEqual(pinned_tids, [(0, {1, 2}), (101, {1, 2}), (102, {1, 2})])
+    self.assertEqual(sched_tids, [(0, 5), (101, 5), (102, 5)])
+
+  def test_phase2_watchdog_critical_cores_frame_age_audit_and_coast_caps(self) -> None:
+    # 1. Critical cores (3-7) high CPU triggers throttle/disable cleanly
+    wd = ComputeWatchdog(WatchdogConfig())
+    st_warn = wd.update(health=HealthSnapshot(cpu_temp_c=55.0, critical_core_max_perc=80.0, critical_core_max_id=5), timestamp_s=1.0)
+    self.assertEqual(st_warn.mode, WatchdogMode.THROTTLED_4HZ)
+    st_dis = wd.update(health=HealthSnapshot(cpu_temp_c=55.0, critical_core_max_perc=92.0, critical_core_max_id=6), timestamp_s=2.0)
+    self.assertEqual(st_dis.mode, WatchdogMode.DISABLED)
+
+    # 2. modeld_frame_age >= disable threshold disables vision immediately
+    wd_age = ComputeWatchdog(WatchdogConfig())
+    st_age = wd_age.update(health=HealthSnapshot(cpu_temp_c=55.0, modeld_frame_age=7), timestamp_s=1.0)
+    self.assertEqual(st_age.mode, WatchdogMode.DISABLED)
+
+    # 3. audit_thread_isolation re-pins late-spawned threads back to Core 2 + SCHED_IDLE
+    re_pinned: list[tuple[int, set[int]]] = []
+    re_sched: list[tuple[int, int]] = []
+    wd_aud = ComputeWatchdog(WatchdogConfig(cpu_cores=(2,), use_sched_idle=True))
+    wd_aud.pinned_cores = (2,)
+    with (
+      mock.patch.object(ComputeWatchdog, "_list_other_thread_tids", return_value=[301, 302]),
+      mock.patch("os.sched_setaffinity", side_effect=lambda tid, mask: re_pinned.append((tid, set(mask))), create=True),
+      mock.patch("os.SCHED_IDLE", 5, create=True),
+      mock.patch("os.sched_param", side_effect=lambda p: p, create=True),
+      mock.patch("os.sched_setscheduler", side_effect=lambda tid, pol, _p: re_sched.append((tid, pol)), create=True),
+      mock.patch("os.nice", return_value=19, create=True),
+    ):
+      fixed = wd_aud.audit_thread_isolation(timestamp_s=10.0)
+    self.assertEqual(fixed, 2)
+    self.assertIn((302, {2}), re_pinned)
+    self.assertIn((302, 5), re_sched)
+
+    # 4. Close-range FOV-exit coast caps: traffic_light <= 3.0s, static stop_sign <= 8.0s
+    tcfg = TrackerConfig()
+    self.assertLessEqual(tcfg.close_range_coast_max_s, 3.0)
+    self.assertGreaterEqual(tcfg.close_range_coast_stop_sign_max_s, 6.0)
 
 
 class TestModelToolsManifest(unittest.TestCase):
