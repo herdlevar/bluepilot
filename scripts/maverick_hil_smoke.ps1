@@ -233,7 +233,7 @@ print("HIL_JSON_END")
 $remotePy = $remotePy.Replace("__CAPTURE_SEC__", [string]$CanCaptureSec)
 $b64 = [Convert]::ToBase64String([Text.Encoding]::UTF8.GetBytes(($remotePy -replace "`r`n", "`n")))
 
-$raw = $b64 | ssh -o BatchMode=yes -o ConnectTimeout=8 -o StrictHostKeyChecking=accept-new $Target "base64 -d | /usr/local/venv/bin/python -"
+$raw = $b64 | ssh -o BatchMode=yes -o ConnectTimeout=8 -o StrictHostKeyChecking=accept-new $Target "tr -d '\r\n' | base64 -d | /usr/local/venv/bin/python -"
 if ($LASTEXITCODE -ne 0) {
   throw "SSH HIL smoke test failed against $Target (exit $LASTEXITCODE)"
 }
