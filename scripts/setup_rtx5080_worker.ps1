@@ -75,7 +75,7 @@ $ErrorActionPreference = "Stop"
 $TaskName = "MaverickRTX5080Worker"
 $RepoRoot = (Resolve-Path (Join-Path $PSScriptRoot "..")).Path
 $LocalStateDir = Join-Path $env:LOCALAPPDATA "MaverickPilot"
-$LauncherCmd = Join-Path $LocalStateDir "run_rtx5080_worker.cmd"
+$LauncherPyw = Join-Path $LocalStateDir "run_rtx5080_worker.pyw"
 $LogFile = Join-Path $LocalStateDir "rtx5080_worker.log"
 
 function Test-PythonHasCuda {
@@ -138,46 +138,74 @@ function Resolve-CudaPythonPath {
 
 function Invoke-Install {
   $pyInfo = Resolve-CudaPythonPath -Requested $PythonExe
+  $pyDir = Split-Path -Parent $pyInfo.Path
+  $pythonwCandidate = Join-Path $pyDir "pythonw.exe"
+  $launchExe = if (Test-Path $pythonwCandidate) { $pythonwCandidate } else { $pyInfo.Path }
+  $isWindowless = ($launchExe -like "*pythonw.exe")
+
   Write-Host "=== Installing $TaskName ===" -ForegroundColor Cyan
   Write-Host "  Repo Root:     $RepoRoot"
-  Write-Host ("  Python Exe:    {0} (CUDA={1})" -f $pyInfo.Path, $pyInfo.HasCuda)
+  Write-Host ("  Python Exe:    {0} (CUDA={1}, Windowless={2})" -f $launchExe, $pyInfo.HasCuda, $isWindowless)
   Write-Host "  nr200 URL:     $Nr200Url"
   Write-Host "  Hot Root:      $HotRoot"
   Write-Host "  GPU Lock File: $GpuLockFile"
+  Write-Host "  Launcher:      $LauncherPyw"
   Write-Host "  Log File:      $LogFile"
 
   if (-not $pyInfo.HasCuda) {
     Write-Warning "Selected Python interpreter reported torch.cuda.is_available() == False; falling back to CPU/venv."
   }
 
-  $cmdLines = @(
-    "@echo off",
-    "setlocal",
-    "cd /d `"$RepoRoot`"",
-    "set PYTHONPATH=$RepoRoot",
-    "set MAVERICK_NR200_URL=$Nr200Url",
-    "set MAVERICK_FLYWHEEL_HOT_ROOT=$HotRoot",
-    "set MAVERICK_GPU_LOCK_FILE=$GpuLockFile",
-    "if not exist `"$LocalStateDir`" mkdir `"$LocalStateDir`"",
-    "`"$($pyInfo.Path)`" -m flywheel.rtx5080_worker --nr200-url `"$Nr200Url`" --hot-root `"$HotRoot`" --worker-id `"$WorkerId`" --poll-interval $PollInterval >> `"$LogFile`" 2>&1"
+  $pywLines = @(
+    "import os, sys, traceback",
+    "from pathlib import Path",
+    "",
+    "REPO_ROOT = r`"$RepoRoot`"",
+    "LOG_FILE = Path(r`"$LogFile`")",
+    "LOG_FILE.parent.mkdir(parents=True, exist_ok=True)",
+    "os.chdir(REPO_ROOT)",
+    "if REPO_ROOT not in sys.path:",
+    "    sys.path.insert(0, REPO_ROOT)",
+    "os.environ[`"PYTHONPATH`"] = REPO_ROOT",
+    "os.environ[`"MAVERICK_NR200_URL`"] = r`"$Nr200Url`"",
+    "os.environ[`"MAVERICK_FLYWHEEL_HOT_ROOT`"] = r`"$HotRoot`"",
+    "os.environ[`"MAVERICK_GPU_LOCK_FILE`"] = r`"$GpuLockFile`"",
+    "",
+    "with LOG_FILE.open(`"a`", encoding=`"utf-8`", buffering=1) as log_fh:",
+    "    sys.stdout = log_fh",
+    "    sys.stderr = log_fh",
+    "    try:",
+    "        from flywheel.rtx5080_worker import main",
+    "        rc = main([",
+    "            `"--nr200-url`", r`"$Nr200Url`",",
+    "            `"--hot-root`", r`"$HotRoot`",",
+    "            `"--worker-id`", r`"$WorkerId`",",
+    "            `"--poll-interval`", `"$PollInterval`",",
+    "        ])",
+    "        raise SystemExit(int(rc or 0))",
+    "    except BaseException:",
+    "        traceback.print_exc()",
+    "        log_fh.flush()",
+    "        raise"
   )
-  $cmdBody = ($cmdLines -join "`r`n") + "`r`n"
+  $pywBody = ($pywLines -join "`r`n") + "`r`n"
 
   if ($DryRun) {
-    Write-Host "  [DryRun] Write launcher: $LauncherCmd" -ForegroundColor Yellow
-    Write-Host "  [DryRun] Register Scheduled Task '$TaskName' (AtLogOn, RestartCount=999, RestartInterval=2m)" -ForegroundColor Yellow
+    Write-Host "  [DryRun] Write windowless launcher: $LauncherPyw" -ForegroundColor Yellow
+    Write-Host "  [DryRun] Register Scheduled Task '$TaskName' using $launchExe (AtLogOn, RestartCount=999, RestartInterval=2m)" -ForegroundColor Yellow
     return
   }
 
   New-Item -ItemType Directory -Force -Path $LocalStateDir | Out-Null
-  Set-Content -Path $LauncherCmd -Value $cmdBody -Encoding ASCII
+  Set-Content -Path $LauncherPyw -Value $pywBody -Encoding UTF8
 
-  $taskAction = New-ScheduledTaskAction -Execute "cmd.exe" -Argument "/c `"$LauncherCmd`"" -WorkingDirectory $RepoRoot
+  $taskAction = New-ScheduledTaskAction -Execute $launchExe -Argument "`"$LauncherPyw`"" -WorkingDirectory $RepoRoot
   $taskTrigger = New-ScheduledTaskTrigger -AtLogOn -User $env:USERNAME
   $taskSettings = New-ScheduledTaskSettingsSet `
     -AllowStartIfOnBatteries `
     -DontStopIfGoingOnBatteries `
     -StartWhenAvailable `
+    -Hidden `
     -MultipleInstances IgnoreNew `
     -RestartCount 999 `
     -RestartInterval (New-TimeSpan -Minutes 2) `
@@ -188,10 +216,10 @@ function Invoke-Install {
     -Action $taskAction `
     -Trigger $taskTrigger `
     -Settings $taskSettings `
-    -Description "Maverick Flywheel v2: Outbound-only RTX 5080 training worker (Night Owl 00:30-06:30 PT + 60s poll, polite gpu_work.lock)" `
+    -Description "Maverick Flywheel v2: Windowless outbound-only RTX 5080 training worker (Night Owl 00:30-06:30 PT + 60s poll, polite gpu_work.lock)" `
     -Force | Out-Null
 
-  Write-Host "  [OK] Registered Windows Scheduled Task: $TaskName" -ForegroundColor Green
+  Write-Host "  [OK] Registered windowless Windows Scheduled Task: $TaskName" -ForegroundColor Green
   Write-Host "  Start now with: Start-ScheduledTask -TaskName $TaskName" -ForegroundColor Cyan
 }
 
@@ -202,7 +230,7 @@ function Invoke-Status {
   Write-Host "  nr200 URL:            $Nr200Url"
   Write-Host "  Hot Root (SMB):       $HotRoot (exists=$(Test-Path $HotRoot))"
   Write-Host "  GPU Lock File:        $GpuLockFile (locked=$(Test-Path $GpuLockFile))"
-  Write-Host "  Launcher CMD:         $LauncherCmd (exists=$(Test-Path $LauncherCmd))"
+  Write-Host "  Launcher PYW:         $LauncherPyw (exists=$(Test-Path $LauncherPyw))"
 
   $task = Get-ScheduledTask -TaskName $TaskName -ErrorAction SilentlyContinue
   if ($null -eq $task) {
