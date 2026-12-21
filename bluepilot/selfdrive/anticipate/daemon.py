@@ -606,25 +606,26 @@ def populate_anticipate_state_msg(msg_struct: Any, decision: AnticipateDecision)
 def discover_stage1_config(
   candidates: Sequence[tuple[str | Path, tuple[int, int]]] = DEFAULT_STAGE1_MODEL_CANDIDATES,
   *,
-  phase: int = 1,
+  phase: int = 2,
   conf_threshold: float = 0.30,
   preferred_backend: str = "auto",
 ) -> Any:
   """Auto-discover an on-device Stage-1 ONNX model, preferring fast SD845 192x384 first."""
   if Stage1Config is None:
     return None
+  clamped_phase = max(1, min(3, int(phase)))
   for raw_path, input_hw in candidates:
     path = Path(raw_path)
     if path.is_file():
-      logger.info("Auto-discovered Stage-1 ONNX model: %s (input_hw=%s)", path, input_hw)
+      logger.info("Auto-discovered Stage-1 ONNX model: %s (input_hw=%s, phase=%d)", path, input_hw, clamped_phase)
       return Stage1Config(
         model_path=str(path),
         input_hw=(int(input_hw[0]), int(input_hw[1])),
-        phase=int(phase),
+        phase=clamped_phase,
         conf_threshold=float(conf_threshold),
         preferred_backend=preferred_backend,
       )
-  return Stage1Config(model_path=None)
+  return Stage1Config(model_path=None, phase=clamped_phase)
 
 
 class AnticipateDaemon:
@@ -659,6 +660,7 @@ class AnticipateDaemon:
     self.shadow_mode: bool = _read_param_bool(self.params, "AnticipateShadowMode", True)
     self.hud_enabled: bool = _read_param_bool(self.params, "AnticipateHudEnabled", False)
     self.regen_profile: int = _read_param_int(self.params, "AnticipateRegenProfile", int(RegenProfile.EARLY_GLIDE_HYBRID))
+    self.vision_phase_idx: int = _read_param_int(self.params, "AnticipateVisionPhase", 1)
     self.osm_index_path: str = _read_param_str(self.params, "AnticipateOsmIndexPath", DEFAULT_OSM_INDEX_PATH)
     self._last_param_refresh_s: float = -1e9
     self._last_tick_s: float | None = None
@@ -679,7 +681,7 @@ class AnticipateDaemon:
     if vision_pipeline is not None:
       self.vision_pipeline = vision_pipeline
     elif SignVisionPipeline is not None:
-      stage1_cfg = discover_stage1_config()
+      stage1_cfg = discover_stage1_config(phase=max(1, min(3, self.vision_phase_idx + 1)))
       stage1 = Stage1Detector(config=stage1_cfg) if (Stage1Detector is not None and stage1_cfg is not None) else None
       self.vision_pipeline = SignVisionPipeline(stage1=stage1, apply_isolation=apply_cpu_isolation)
     else:
@@ -769,11 +771,18 @@ class AnticipateDaemon:
     self.shadow_mode = _read_param_bool(self.params, "AnticipateShadowMode", self.shadow_mode)
     new_hud = _read_param_bool(self.params, "AnticipateHudEnabled", self.hud_enabled)
     new_profile = _read_param_int(self.params, "AnticipateRegenProfile", self.regen_profile)
+    new_phase_idx = _read_param_int(self.params, "AnticipateVisionPhase", self.vision_phase_idx)
     new_osm_path = _read_param_str(self.params, "AnticipateOsmIndexPath", self.osm_index_path)
 
     if new_profile != self.regen_profile:
       self.regen_profile = new_profile
       self.planner.set_profile(new_profile)
+
+    if new_phase_idx != self.vision_phase_idx:
+      self.vision_phase_idx = new_phase_idx
+      new_phase = max(1, min(3, self.vision_phase_idx + 1))
+      if self.vision_pipeline is not None and getattr(self.vision_pipeline, "stage1", None) is not None:
+        self.vision_pipeline.stage1.config.phase = new_phase
 
     if new_osm_path != self.osm_index_path:
       self.osm_index_path = new_osm_path

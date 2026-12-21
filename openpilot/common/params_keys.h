@@ -414,6 +414,7 @@ inline static std::unordered_map<std::string, ParamKeyAttributes> keys = {
     {"AnticipateShadowMode", {PERSISTENT | BACKUP, BOOL, "1"}},
     {"AnticipateHudEnabled", {PERSISTENT | BACKUP, BOOL, "0"}},
     {"AnticipateRegenProfile", {PERSISTENT | BACKUP, INT, "0"}},
+    {"AnticipateVisionPhase", {PERSISTENT | BACKUP, INT, "1"}},  // 0=P1 Stop Signs, 1=P2 +Traffic Lights, 2=P3 +Speed/Alerts
     {"AnticipateOsmIndexPath", {PERSISTENT | BACKUP, STRING, "/data/media/0/osm/maverick_stops.sqlite"}},
     // End BluePilot
 };

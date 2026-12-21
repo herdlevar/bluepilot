@@ -43,6 +43,7 @@ class _FakeParams:
     "AnticipateEnabled": False,
     "AnticipateShadowMode": True,
     "AnticipateRegenProfile": 0,
+    "AnticipateVisionPhase": 1,
     "AnticipateHudEnabled": False,
     "MaverickSmartPower": False,
     "MaverickPowerHomeWindowMin": 12,
@@ -758,16 +759,17 @@ class TestAnticipateSettingsMici(unittest.TestCase):
         back_cb = mock.Mock()
         panel = settings_mod.AnticipateSettingsMici(back_callback=back_cb)
 
-        # Verify all 9 controls mounted on the scroller.
-        self.assertEqual(len(panel._scroller.items), 9)
+        # Verify all 10 controls mounted on the scroller.
+        self.assertEqual(len(panel._scroller.items), 10)
         self.assertEqual(panel._back_callback, back_cb)
         self.assertIn(panel._update_toggles, fake_ui.offroad_callbacks)
 
-        # Verify safe defaults: Anticipate OFF, Shadow Mode ON with clear label, Smart Power OFF.
+        # Verify safe defaults: Anticipate OFF, Shadow Mode ON with clear label, Smart Power OFF, Phase 2 default.
         self.assertFalse(panel.anticipate_enabled._checked)
         self.assertTrue(panel.shadow_mode._checked)
         self.assertEqual(panel.shadow_mode.value, "Log & HUD only, no braking")
         self.assertEqual(panel.regen_profile.value, "Early Glide Hybrid")
+        self.assertEqual(panel.vision_phase.value, "P2: + Traffic Lights")
         self.assertFalse(panel.hud_enabled._checked)
         self.assertFalse(panel.smart_power._checked)
         self.assertFalse(panel.home_window_min.enabled)

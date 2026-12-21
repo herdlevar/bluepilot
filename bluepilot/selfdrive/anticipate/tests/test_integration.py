@@ -490,7 +490,7 @@ class TestEndToEndDaemonPipeline(unittest.TestCase):
       cfg_wide = discover_stage1_config(candidates)
       self.assertEqual(Path(cfg_wide.model_path), wide_path)
       self.assertEqual(cfg_wide.input_hw, (384, 640))
-      self.assertEqual(cfg_wide.phase, 1)
+      self.assertEqual(cfg_wide.phase, 2)
       self.assertAlmostEqual(cfg_wide.conf_threshold, 0.30)
       self.assertEqual(cfg_wide.preferred_backend, "auto")
 
@@ -499,9 +499,13 @@ class TestEndToEndDaemonPipeline(unittest.TestCase):
       cfg_fast = discover_stage1_config(candidates)
       self.assertEqual(Path(cfg_fast.model_path), fast_path)
       self.assertEqual(cfg_fast.input_hw, (192, 384))
-      self.assertEqual(cfg_fast.phase, 1)
+      self.assertEqual(cfg_fast.phase, 2)
       self.assertAlmostEqual(cfg_fast.conf_threshold, 0.30)
       self.assertEqual(cfg_fast.preferred_backend, "auto")
+
+      # Explicit phase override still respected
+      cfg_p1 = discover_stage1_config(candidates, phase=1)
+      self.assertEqual(cfg_p1.phase, 1)
 
 
 def _build_ego_for_curve(v_ego: float):
@@ -528,6 +532,7 @@ class TestSchemaParamsAndHooksIntegrity(unittest.TestCase):
       "AnticipateShadowMode": ("PERSISTENT | BACKUP", "BOOL", '"1"'),
       "AnticipateHudEnabled": ("PERSISTENT | BACKUP", "BOOL", '"0"'),
       "AnticipateRegenProfile": ("PERSISTENT | BACKUP", "INT", '"0"'),
+      "AnticipateVisionPhase": ("PERSISTENT | BACKUP", "INT", '"1"'),
       "AnticipateOsmIndexPath": ("PERSISTENT | BACKUP", "STRING", '"/data/media/0/osm/maverick_stops.sqlite"'),
     }
 

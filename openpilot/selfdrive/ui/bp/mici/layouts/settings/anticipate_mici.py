@@ -24,6 +24,12 @@ REGEN_PROFILE_OPTIONS: list[str] = [
   "Assertive",
 ]
 
+VISION_PHASE_OPTIONS: list[str] = [
+  "P1: Stop Signs",
+  "P2: + Traffic Lights",
+  "P3: + Speed & Alerts",
+]
+
 SHADOW_MODE_ON_SUBTITLE = "Log & HUD only, no braking"
 SHADOW_MODE_OFF_SUBTITLE = "Active longitudinal braking"
 SHADOW_MODE_DETAILS = (
@@ -41,6 +47,7 @@ ANTICIPATE_PARAM_SPECS: tuple[tuple[str, str], ...] = (
   ("AnticipateEnabled", "bool"),
   ("AnticipateShadowMode", "bool"),
   ("AnticipateRegenProfile", "int"),
+  ("AnticipateVisionPhase", "int"),
   ("AnticipateHudEnabled", "bool"),
   ("MaverickSmartPower", "bool"),
   ("MaverickPowerHomeWindowMin", "int"),
@@ -77,6 +84,12 @@ class AnticipateSettingsMici(NavScroller):
       "AnticipateRegenProfile",
       list(REGEN_PROFILE_OPTIONS),
       value_size=26,
+    )
+    self.vision_phase = BigMultiParamToggleBP(
+      tr("Vision Detection Phase"),
+      "AnticipateVisionPhase",
+      list(VISION_PHASE_OPTIONS),
+      value_size=24,
     )
     self.hud_enabled = BigParamControlBP(
       tr("Wi-Fi Debug HUD"),
@@ -125,6 +138,7 @@ class AnticipateSettingsMici(NavScroller):
       self.anticipate_enabled,
       self.shadow_mode,
       self.regen_profile,
+      self.vision_phase,
       self.hud_enabled,
       self.smart_power,
       self.home_window_min,
@@ -195,6 +209,7 @@ class AnticipateSettingsMici(NavScroller):
       values[key] = checked
       item.set_checked(checked)
     self.regen_profile._load_value()
+    self.vision_phase._load_value()
     self._sync_ui_states(
       anticipate_on=values["AnticipateEnabled"],
       shadow_on=values["AnticipateShadowMode"],
