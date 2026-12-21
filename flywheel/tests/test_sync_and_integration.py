@@ -576,6 +576,11 @@ class TestSyncDaemonAndContainerStack(unittest.TestCase):
     dockerfile = (REPO_ROOT / "docker" / "Dockerfile.flywheel").read_text(encoding="utf-8")
     for token in (
       "FROM python:3.12-slim",
+      "build-essential",
+      "cmake",
+      "pkg-config",
+      "capnproto",
+      "libcapnp-dev",
       "git",
       "openssh-client",
       "curl",
@@ -584,6 +589,7 @@ class TestSyncDaemonAndContainerStack(unittest.TestCase):
       "opencv-python-headless",
       "onnxruntime",
       "pillow",
+      "pycapnp",
       "zstandard",
       "osmium",
       "numpy",
@@ -593,10 +599,24 @@ class TestSyncDaemonAndContainerStack(unittest.TestCase):
       with self.subTest(dockerfile_token=token):
         self.assertIn(token, dockerfile)
 
+    gpu_dockerfile = (REPO_ROOT / "docker" / "Dockerfile.flywheel-gpu").read_text(encoding="utf-8")
+    for token in (
+      "pytorch/pytorch:",
+      "ultralytics",
+      "pycapnp",
+      "zstandard",
+      "opencv-python-headless",
+      "tr -d '\\r'",
+      "flywheel.teacher_daemon",
+    ):
+      with self.subTest(gpu_dockerfile_token=token):
+        self.assertIn(token, gpu_dockerfile)
+
     compose = (REPO_ROOT / "docker" / "docker-compose.flywheel.yml").read_text(encoding="utf-8")
     for token in (
       "restart: unless-stopped",
-      "${MAVERICK_DATA_DIR:-E:/MaverickPilot}:/data/maverick",
+      "${MAVERICK_DATA_DIR:-F:/MaverickPilot}:/data/maverick",
+      "${MAVERICK_COLD_DIR:-E:/MaverickPilot/routes}:/data/cold_routes",
       "${MAVERICK_SSH_KEY:-C:/Users/freez/.ssh/maverick_id_ed25519}:/run/maverick_ssh/id_ed25519:ro",
       "control-center:",
       '"8095:8095"',
@@ -606,6 +626,11 @@ class TestSyncDaemonAndContainerStack(unittest.TestCase):
       "flywheel.route_watcher",
       "sync-scheduler:",
       "flywheel.sync_daemon",
+      "teacher-gpu:",
+      "maverick-teacher-gpu",
+      "docker/Dockerfile.flywheel-gpu",
+      "flywheel.teacher_daemon",
+      "driver: nvidia",
       "night-owl-trainer:",
       "- gpu",
     ):
@@ -616,11 +641,15 @@ class TestSyncDaemonAndContainerStack(unittest.TestCase):
     for token in (
       '$HostName = "192.168.86.58"',
       '$User = "freez"',
-      '$RemoteShareDir = "Z:\\MaverickPilot\\app"',
-      '$ServerBashDir = "/e/MaverickPilot/app"',
-      '$DataDir = "/e/MaverickPilot"',
+      '$RemoteShareDir = "Y:\\MaverickPilot\\app"',
+      '$ServerBashDir = "/f/MaverickPilot/app"',
+      '$DataDir = "/f/MaverickPilot"',
+      '$ColdDir = "/e/MaverickPilot/routes"',
       '"Auto", "Docker", "Native"',
       "8095",
+      "teacher-gpu",
+      "MaverickFlywheel-BootWatchdog",
+      "PT30S",
       "yolo11n_192x384_fp32.onnx",
       "wa_maverick_stops.sqlite",
       "docker/docker-compose.flywheel.yml",
@@ -629,6 +658,18 @@ class TestSyncDaemonAndContainerStack(unittest.TestCase):
     ):
       with self.subTest(deploy_token=token):
         self.assertIn(token, deploy_ps1)
+
+    worker_ps1 = (REPO_ROOT / "scripts" / "setup_rtx5080_worker.ps1").read_text(encoding="utf-8")
+    for token in (
+      "MaverickRTX5080Worker",
+      "torch.cuda.is_available()",
+      ".venv-bench\\Scripts\\python.exe",
+      "flywheel.rtx5080_worker",
+      "gpu_work.lock",
+      "192.168.86.58:8095",
+    ):
+      with self.subTest(worker_ps1_token=token):
+        self.assertIn(token, worker_ps1)
 
 
 if __name__ == "__main__":

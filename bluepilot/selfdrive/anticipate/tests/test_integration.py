@@ -26,8 +26,13 @@ from urllib.request import urlopen
 
 from bluepilot.selfdrive.anticipate.daemon import (
   AnticipateDaemon,
+  _AUDIO_CUE_TO_CAPNP,
+  _OPTIONAL_SUB_SERVICES,
+  _STOP_KIND_TO_CAPNP,
   _DictParamsFallback,
   discover_stage1_config,
+  discover_stage2_config,
+  extract_ego_state,
   extract_upcoming_curves,
   populate_anticipate_state_msg,
 )
@@ -38,11 +43,21 @@ from bluepilot.selfdrive.anticipate.types import (
   AnticipateDecision,
   AnticipateStateCode,
   AudioCue,
+  SpeedLimitMode,
   StopKind,
+  TrafficLightState,
   VisionDetection,
   WatchdogStatus,
+  WeatherMode,
+  WeatherTier,
 )
 from bluepilot.selfdrive.anticipate.vision_daemon import RawDetection, SignVisionPipeline, Stage1Detector
+from bluepilot.selfdrive.anticipate.weather_guard import (
+  FORD_BODY_INFO_3_FD1_ADDR,
+  FORD_EXTERIOR_ENV_ADDR,
+  encode_ford_body_info_3_payload,
+  encode_ford_exterior_env_payload,
+)
 from bluepilot.system.hardware.maverick_power import MaverickPowerPolicy
 from openpilot.selfdrive.ui.bp.mici.onroad.anticipate_indicator_mici import (
   AnticipateAudioCueMapper,
@@ -507,6 +522,151 @@ class TestEndToEndDaemonPipeline(unittest.TestCase):
       cfg_p1 = discover_stage1_config(candidates, phase=1)
       self.assertEqual(cfg_p1.phase, 1)
 
+  def test_stage2_onnx_auto_discovery_and_missing_fallback(self) -> None:
+    with tempfile.TemporaryDirectory() as tmpdir:
+      root = Path(tmpdir)
+      # Neither model exists -> clean None paths without crash
+      cfg_empty = discover_stage2_config(root)
+      self.assertIsNotNone(cfg_empty)
+      self.assertIsNone(cfg_empty.tl_model_path)
+      self.assertIsNone(cfg_empty.sl_model_path)
+
+      tl_path = root / "stage2_tl_32x64_fp32.onnx"
+      sl_path = root / "stage2_sl_48x48_fp32.onnx"
+      tl_path.write_bytes(b"fake-stage2-tl")
+      sl_path.write_bytes(b"fake-stage2-sl")
+
+      cfg_found = discover_stage2_config(root)
+      self.assertEqual(Path(cfg_found.tl_model_path), tl_path)
+      self.assertEqual(Path(cfg_found.sl_model_path), sl_path)
+
+  def test_v2_daemon_wiring_carstatebp_can_weather_wheel_slip_blinker_lead_and_mici_hud(self) -> None:
+    import numpy as np
+
+    self.assertIn("carStateBP", _OPTIONAL_SUB_SERVICES)
+    self.assertIn("can", _OPTIONAL_SUB_SERVICES)
+    self.assertEqual(_STOP_KIND_TO_CAPNP[StopKind.STOP_AHEAD], "stopAhead")
+    self.assertEqual(_STOP_KIND_TO_CAPNP[StopKind.SPEED_LIMIT], "speedLimit")
+    self.assertEqual(_AUDIO_CUE_TO_CAPNP[AudioCue.GREEN_LIGHT_CHIME], "greenLightChime")
+
+    sm = _build_base_sm(lat=self.base_lat, lon=self.base_lon, v_ego=22.0, v_cruise_kph=90.0)
+    sm.data["carState"].espActive = False
+    sm.data["carState"].leftBlinker = True
+    sm.data["carState"].rightBlinker = False
+    sm.data["carState"].wheelSpeeds = SimpleNamespace(fl=23.5, fr=23.5, rl=21.5, rr=21.5)  # 2.0 m/s FWD slip
+    sm.data["radarState"] = SimpleNamespace(
+      leadOne=SimpleNamespace(status=True, dRel=18.5, vLead=2.2),
+    )
+    sm.data["carStateBP"] = SimpleNamespace(
+      hybridBattery=SimpleNamespace(
+        dataAvailable=True,
+        socActual=75.0,
+        socMaxPerc=78.0,
+        voltActual=218.5,
+        voltHighLimit=224.0,
+        ampsActual=-22.0,
+      ),
+      hybridDrive=SimpleNamespace(dataAvailable=True, powerFlowMode="REGEN"),
+    )
+    sm.data["can"] = [
+      SimpleNamespace(address=FORD_BODY_INFO_3_FD1_ADDR, dat=encode_ford_body_info_3_payload(wiper_stat=2), src=0),
+      SimpleNamespace(address=FORD_EXTERIOR_ENV_ADDR, dat=encode_ford_exterior_env_payload(ambient_temp_c=1.0), src=0),
+    ]
+    sm.alive["carStateBP"] = True
+    sm.alive["can"] = True
+
+    ego_check = extract_ego_state(sm, 10.0)
+    self.assertTrue(ego_check.left_blinker)
+    self.assertFalse(ego_check.right_blinker)
+    self.assertAlmostEqual(ego_check.wheel_slip_mps, 2.0, places=2)
+    self.assertAlmostEqual(ego_check.hv_soc_perc, 75.0, places=1)
+    self.assertAlmostEqual(ego_check.hv_soc_max_perc, 78.0, places=1)
+    self.assertAlmostEqual(ego_check.hv_volt_actual, 218.5, places=1)
+    self.assertAlmostEqual(ego_check.hv_volt_high_limit, 224.0, places=1)
+    self.assertAlmostEqual(ego_check.hv_amps_actual, -22.0, places=1)
+    self.assertEqual(ego_check.hv_power_flow_mode, "REGEN")
+    self.assertTrue(ego_check.lead_present)
+    self.assertAlmostEqual(ego_check.lead_d_rel_m, 18.5, places=1)
+    self.assertAlmostEqual(ego_check.lead_v_lead_mps, 2.2, places=1)
+    self.assertTrue(ego_check.wipers_on)
+    self.assertAlmostEqual(ego_check.ambient_temp_c, 1.0, places=2)
+
+    # Full daemon tick: freezing CAN temp (1.0 C) + active wipers -> SNOW_SHADOW latches!
+    params = _DictParamsFallback(
+      {
+        "AnticipateEnabled": True,
+        "AnticipateShadowMode": False,
+        "AnticipateHudEnabled": False,
+        "AnticipateRegenProfile": 0,
+        "AnticipateWeatherMode": int(WeatherMode.AUTO),
+        "AnticipateSpeedLimitMode": int(SpeedLimitMode.EARLY_REGEN),
+        "AnticipateSpeedLimitOffsetMph": 5,
+        "AnticipateGreenChimeEnabled": True,
+      }
+    )
+    hud = AnticipateHudServer(host="127.0.0.1", port=0)
+    hud.start()
+    self.addCleanup(hud.stop)
+
+    # Bright white snow-glare lower-road synthetic frame verifies pipeline.last_visibility_flags wiring
+    snow_frame = np.full((120, 160, 3), 215, dtype=np.uint8)
+    snow_frame[:50, :] = 180
+    pipeline = SignVisionPipeline(stage1=Stage1Detector(backend=lambda _c, _m: []), apply_isolation=False)
+
+    daemon = AnticipateDaemon(
+      params=params,
+      sm=sm,
+      pm=_MockPubMaster(),
+      map_tracker=self.tracker,
+      vision_pipeline=pipeline,
+      hud_server=hud,
+      enable_cereal=False,
+      enable_visionipc=False,
+    )
+    self.addCleanup(daemon.close)
+
+    dec = daemon.tick(now_s=100.0, rgb_frame=snow_frame)
+    self.assertTrue(daemon.last_ego.cam_snow_glare)
+    self.assertEqual(dec.weather_tier, WeatherTier.SNOW_SHADOW)
+    self.assertTrue(dec.weather_shadow_latched)
+    self.assertTrue(dec.shadow_mode)
+    self.assertFalse(dec.actuate)
+    self.assertLess(dec.regen_headroom, 0.75)
+    self.assertAlmostEqual(dec.hv_soc_perc, 75.0, places=1)
+
+    # Populated capnp message passes through long_hook unchanged (SNOW_SHADOW safety) and renders on MICI
+    capnp_msg = populate_anticipate_state_msg(SimpleNamespace(), dec)
+    self.assertEqual(capnp_msg.weatherTier, int(WeatherTier.SNOW_SHADOW))
+    self.assertTrue(capnp_msg.weatherShadowLatched)
+    self.assertAlmostEqual(capnp_msg.hvSocPerc, 75.0, places=1)
+    sm.data["anticipateState"] = capnp_msg
+    sm.alive["anticipateState"] = True
+    sm.valid["anticipateState"] = True
+    a_out, stop_out = apply_anticipate_longitudinal(sm, _MockCP(True), 22.0, 0.25, False)
+    self.assertEqual(a_out, 0.25)
+    self.assertFalse(stop_out)
+
+    ui_snap = _extract_snapshot(capnp_msg)
+    visual = compute_indicator_visual(ui_snap, metric=True)
+    self.assertTrue(visual.visible)
+    self.assertIn("SNOW SHADOW", [b.text for b in visual.micro_badges])
+
+    hud_snap = hud.get_state_snapshot()
+    self.assertEqual(hud_snap["anticipate"]["weather_tier_name"], "SNOW_SHADOW")
+    self.assertTrue(hud_snap["anticipate"]["weather_shadow_latched"])
+    self.assertAlmostEqual(hud_snap["anticipate"]["hv_soc_perc"], 75.0, places=1)
+
+    # Verify 1 Hz cached param refresh picks up manual WeatherMode.DRY override cleanly
+    params.put("AnticipateWeatherMode", int(WeatherMode.DRY))
+    params.put("AnticipateSpeedLimitOffsetMph", 7)
+    daemon.tick(now_s=100.2, detections_override=[])  # within 1s -> still cached
+    self.assertEqual(daemon.weather_mode, int(WeatherMode.AUTO))
+    dec_dry = daemon.tick(now_s=101.5, detections_override=[])  # >1s -> refreshed!
+    self.assertEqual(daemon.weather_mode, int(WeatherMode.DRY))
+    self.assertEqual(daemon.speed_limit_offset_mph, 7)
+    self.assertEqual(dec_dry.weather_tier, WeatherTier.DRY)
+    self.assertFalse(dec_dry.weather_shadow_latched)
+
 
 def _build_ego_for_curve(v_ego: float):
   from bluepilot.selfdrive.anticipate.types import EgoState
@@ -534,6 +694,10 @@ class TestSchemaParamsAndHooksIntegrity(unittest.TestCase):
       "AnticipateRegenProfile": ("PERSISTENT | BACKUP", "INT", '"0"'),
       "AnticipateVisionPhase": ("PERSISTENT | BACKUP", "INT", '"1"'),
       "AnticipateOsmIndexPath": ("PERSISTENT | BACKUP", "STRING", '"/data/media/0/osm/maverick_stops.sqlite"'),
+      "AnticipateWeatherMode": ("PERSISTENT | BACKUP", "INT", '"0"'),
+      "AnticipateSpeedLimitMode": ("PERSISTENT | BACKUP", "INT", '"1"'),
+      "AnticipateSpeedLimitOffsetMph": ("PERSISTENT | BACKUP", "INT", '"5"'),
+      "AnticipateGreenChimeEnabled": ("PERSISTENT | BACKUP", "BOOL", '"1"'),
     }
 
     compact_section = re.sub(r"\s+", " ", bp_section)
@@ -566,6 +730,9 @@ class TestSchemaParamsAndHooksIntegrity(unittest.TestCase):
     for field_name in vars(mock_struct):
       with self.subTest(capnp_field=field_name):
         self.assertRegex(struct_body, rf"\b{re.escape(field_name)}\s+@\d+\s+:")
+    for enum_name in ("stopAhead", "speedLimit", "greenLightChime"):
+      with self.subTest(capnp_enum=enum_name):
+        self.assertRegex(struct_body, rf"\b{re.escape(enum_name)}\s+@\d+;")
 
   def test_bluepilot_hooks_txt_lists_every_modified_upstream_file_with_markers(self) -> None:
     hooks_text = (REPO_ROOT / ".github" / "bluepilot-hooks.txt").read_text(encoding="utf-8")

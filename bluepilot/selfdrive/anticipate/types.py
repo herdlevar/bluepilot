@@ -33,6 +33,27 @@ class StopKind(IntEnum):
   RAILWAY_CROSSING = 4
   PEDESTRIAN_CROSSING = 5
   STOPPED_VEHICLE = 6
+  STOP_AHEAD = 7
+  SPEED_LIMIT = 8
+
+
+class WeatherTier(IntEnum):
+  DRY = 0
+  WET = 1
+  SNOW_SHADOW = 2
+
+
+class WeatherMode(IntEnum):
+  AUTO = 0
+  DRY = 1
+  WET = 2
+  SNOW_SHADOW = 3
+
+
+class SpeedLimitMode(IntEnum):
+  OFF = 0
+  DISPLAY_ONLY = 1
+  EARLY_REGEN = 2
 
 
 class TrafficLightState(IntEnum):
@@ -57,6 +78,7 @@ class AudioCue(IntEnum):
   HOLD_CHIME = 2
   YELLOW_COMMIT_WARN = 3
   WATCHDOG_DEGRADED = 4
+  GREEN_LIGHT_CHIME = 5
 
 
 class RegenProfile(IntEnum):
@@ -83,6 +105,8 @@ VISION_CLASS_TO_STOP_KIND: dict[str, StopKind] = {
   "vehicle_rear": StopKind.STOPPED_VEHICLE,
   "crosswalk": StopKind.PEDESTRIAN_CROSSING,
   "rr_crossing": StopKind.RAILWAY_CROSSING,
+  "stop_ahead_w3_1": StopKind.STOP_AHEAD,
+  "speed_limit": StopKind.SPEED_LIMIT,
 }
 
 
@@ -104,6 +128,27 @@ class EgoState:
   v_cruise_mps: float = 20.0
   gps_valid: bool = True
   timestamp_s: float = 0.0
+  left_blinker: bool = False
+  right_blinker: bool = False
+  esp_active: bool = False
+  wheel_slip_mps: float = 0.0
+  wipers_on: bool = False
+  ambient_temp_c: float | None = None
+  cam_snow_glare: bool = False
+  cam_wet_glare: bool = False
+  hv_soc_perc: float = -1.0
+  hv_soc_max_perc: float = 78.0
+  hv_volt_actual: float = -1.0
+  hv_volt_high_limit: float = -1.0
+  hv_amps_actual: float = 0.0
+  hv_power_flow_mode: str = ""
+  lead_present: bool = False
+  lead_d_rel_m: float = -1.0
+  lead_v_lead_mps: float = 0.0
+  weather_mode: int = 0
+  speed_limit_mode: int = 1
+  speed_limit_offset_mph: int = 5
+  green_chime_enabled: bool = True
 
   def to_dict(self) -> dict[str, Any]:
     return asdict(self)
@@ -342,8 +387,17 @@ class AnticipateDecision:
   curve_active: bool = False
   reason: str = ""
   timestamp_s: float = 0.0
+  weather_tier: WeatherTier = WeatherTier.DRY
+  weather_shadow_latched: bool = False
+  regen_headroom: float = 1.0
+  hv_soc_perc: float = -1.0
+  speed_limit_mph: int = 0
+  speed_limit_target_mps: float = -1.0
+  green_light_ready: bool = False
+  queue_looming_active: bool = False
 
   def to_dict(self) -> dict[str, Any]:
+    tier = self.weather_tier if isinstance(self.weather_tier, WeatherTier) else WeatherTier(int(self.weather_tier))
     return {
       "valid": bool(self.valid),
       "enabled": bool(self.enabled),
@@ -375,4 +429,13 @@ class AnticipateDecision:
       "curve_active": bool(self.curve_active),
       "reason": self.reason,
       "timestamp_s": _safe_float(self.timestamp_s, 0.0),
+      "weather_tier": int(tier),
+      "weather_tier_name": tier.name,
+      "weather_shadow_latched": bool(self.weather_shadow_latched),
+      "regen_headroom": _safe_float(self.regen_headroom, 1.0),
+      "hv_soc_perc": _safe_float(self.hv_soc_perc, -1.0),
+      "speed_limit_mph": int(self.speed_limit_mph),
+      "speed_limit_target_mps": _safe_float(self.speed_limit_target_mps, -1.0),
+      "green_light_ready": bool(self.green_light_ready),
+      "queue_looming_active": bool(self.queue_looming_active),
     }

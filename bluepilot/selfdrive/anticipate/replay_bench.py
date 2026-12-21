@@ -40,18 +40,24 @@ from .types import (
   HybridRegenConfig,
   MapAnchor,
   RegenProfile,
+  SpeedLimitMode,
   StopKind,
   TrafficLightState,
   VisionDetection,
   WatchdogMode,
   WatchdogStatus,
+  WeatherMode,
+  WeatherTier,
 )
 from .vision_daemon import (
   DEFAULT_FOCAL_LENGTH_PX,
   DEFAULT_FRAME_HEIGHT,
   DEFAULT_FRAME_WIDTH,
+  MUTCD_SPEED_LIMIT_HEIGHT_M,
+  MUTCD_STOP_AHEAD_SIZE_M,
   MUTCD_STOP_SIGN_SIZE_M,
   MUTCD_TRAFFIC_LIGHT_HEIGHT_M,
+  TYPICAL_VEHICLE_REAR_WIDTH_M,
   ComputeWatchdog,
   HealthSnapshot,
   HorizonCropMeta,
@@ -110,6 +116,13 @@ class FrameTraceRecord:
   gas_pressed: bool
   num_detections: int
   max_hits: int
+  weather_tier: int = 0
+  weather_shadow_latched: bool = False
+  regen_headroom: float = 1.0
+  speed_limit_mph: int = 0
+  green_light_ready: bool = False
+  queue_looming_active: bool = False
+  audio_cue: int = 0
 
 
 @dataclass
@@ -544,16 +557,28 @@ def _project_box_px(
   frame_h: int = DEFAULT_FRAME_HEIGHT,
   focal_px: float = DEFAULT_FOCAL_LENGTH_PX,
 ) -> tuple[float, float, float, float]:
-  """Pinhole-project a US MUTCD stop sign or overhead traffic signal into 1928x1208 pixels."""
+  """Pinhole-project a US MUTCD sign, overhead traffic signal, or rear vehicle into 1928x1208 pixels."""
   d = max(3.0, distance_m)
   if cls == "stop_sign":
     h_px = (MUTCD_STOP_SIGN_SIZE_M * focal_px) / d
     w_px = h_px
     cy = frame_h * 0.49
+  elif cls == "stop_ahead_w3_1":
+    h_px = (MUTCD_STOP_AHEAD_SIZE_M * focal_px) / d
+    w_px = h_px
+    cy = frame_h * 0.49
+  elif cls == "speed_limit":
+    h_px = (MUTCD_SPEED_LIMIT_HEIGHT_M * focal_px) / d
+    w_px = max(6.0, h_px * 0.80)
+    cy = frame_h * 0.49
   elif cls == "traffic_light":
     h_px = (MUTCD_TRAFFIC_LIGHT_HEIGHT_M * focal_px) / d
     w_px = max(6.0, h_px * 0.42)
     cy = frame_h * 0.36
+  elif cls == "vehicle_rear":
+    w_px = (TYPICAL_VEHICLE_REAR_WIDTH_M * focal_px) / d
+    h_px = max(8.0, w_px * 0.78)
+    cy = frame_h * 0.50
   else:
     h_px = (0.75 * focal_px) / d
     w_px = h_px
@@ -572,8 +597,10 @@ def _paint_synthetic_scene(
   cls: str,
   box_px: tuple[float, float, float, float],
   light_state: TrafficLightState = TrafficLightState.UNKNOWN,
+  *,
+  brake_lights_on: bool = False,
 ) -> None:
-  """Paint realistic high-res pixels for a stop sign or 3-lens traffic signal onto `canvas`."""
+  """Paint realistic high-res pixels for a sign, 3-lens traffic signal, or rear vehicle onto `canvas`."""
   x1, y1, x2, y2 = (int(box_px[0]), int(box_px[1]), max(int(box_px[0]) + 4, int(box_px[2])), max(int(box_px[1]) + 6, int(box_px[3])))
   h_frame, w_frame = canvas.shape[:2]
   x1 = max(0, min(w_frame - 4, x1))
@@ -583,6 +610,27 @@ def _paint_synthetic_scene(
 
   if cls == "stop_sign":
     canvas[y1:y2, x1:x2] = (210, 28, 28)
+  elif cls == "stop_ahead_w3_1":
+    canvas[y1:y2, x1:x2] = (248, 200, 20)
+  elif cls == "speed_limit":
+    canvas[y1:y2, x1:x2] = (242, 244, 246)
+    canvas[y1:min(y2, y1 + 2), x1:x2] = (20, 20, 24)
+    canvas[max(y1, y2 - 2):y2, x1:x2] = (20, 20, 24)
+  elif cls == "vehicle_rear":
+    canvas[y1:y2, x1:x2] = (48, 52, 58)
+    if brake_lights_on:
+      bh = y2 - y1
+      bw = x2 - x1
+      ty1 = y1 + max(1, int(bh * 0.28))
+      ty2 = y1 + max(2, int(bh * 0.70))
+      sw = max(2, int(bw * 0.25))
+      canvas[ty1:ty2, x1:min(x2, x1 + sw)] = (252, 20, 20)
+      canvas[ty1:ty2, max(x1, x2 - sw):x2] = (252, 20, 20)
+      cy1 = y1 + max(0, int(bh * 0.12))
+      cy2 = y1 + max(1, int(bh * 0.26))
+      cx1 = x1 + max(1, int(bw * 0.36))
+      cx2 = x1 + max(2, int(bw * 0.64))
+      canvas[cy1:cy2, cx1:cx2] = (252, 22, 22)
   elif cls == "traffic_light":
     canvas[y1:y2, x1:x2] = (25, 25, 28)
     bh = y2 - y1
@@ -622,10 +670,37 @@ class SyntheticScenarioSpec:
   expect_override_release: bool = False
   expect_watchdog_disable: bool = False
   scale_miles_multiplier: float = 1.0
+  # v2 Maverick Pilot scenario extensions (all backward-compatible defaults)
+  esp_spike_time_window_s: tuple[float, float] | None = None
+  wipers_on: bool = False
+  weather_mode: int = int(WeatherMode.AUTO)
+  hv_soc_perc: float = -1.0
+  hv_soc_max_perc: float = 78.0
+  hv_volt_actual: float = -1.0
+  hv_volt_high_limit: float = -1.0
+  left_blinker: bool = False
+  adjacent_red_left_arrow: bool = False
+  speed_limit_mode: int = int(SpeedLimitMode.DISPLAY_ONLY)
+  speed_limit_offset_mph: int = 5
+  posted_speed_limit_mph: int = 0
+  green_chime_enabled: bool = True
+  lead_schedule: Callable[[float, float], tuple[bool, float, float]] | None = None
+  vehicle_brake_lights: bool = False
+  expect_weather_shadow_latch: bool = False
+  expect_weather_tier: WeatherTier | None = None
+  max_peak_decel_mps2: float | None = None
+  expect_min_regen_headroom_below: float | None = None
+  expect_early_coast_above_m: float | None = None
+  expect_stop_ahead_pre_coast: bool = False
+  expect_speed_limit_mph: int | None = None
+  expect_speed_limit_regen: bool = False
+  expect_green_chime_blocked_then_fired: bool = False
+  green_chime_block_until_s: float = 0.0
+  expect_queue_looming: bool = False
 
 
 def build_default_synthetic_suite() -> list[SyntheticScenarioSpec]:
-  """Build the standard 8-scenario Maverick Anticipate synthetic verification suite."""
+  """Build the full 16-scenario Maverick Anticipate v1 + v2 synthetic verification suite."""
   return [
     SyntheticScenarioSpec(
       name="mapped_stop_45mph",
@@ -742,6 +817,146 @@ def build_default_synthetic_suite() -> list[SyntheticScenarioSpec]:
       expect_watchdog_disable=True,
       scale_miles_multiplier=50.0,
     ),
+    # --- v2 Maverick Pilot Scenarios ---
+    SyntheticScenarioSpec(
+      name="snow_shadow_esp_latch",
+      description="Ford ESC espActive event latches SNOW_SHADOW for remainder of ignition cycle (zero braking actuation)",
+      init_speed_mps=17.9,
+      init_dist_m=180.0,
+      duration_s=10.0,
+      target_kind=StopKind.STOP_SIGN,
+      has_osm_map=True,
+      lateral_m=3.2,
+      vision_visible_below_m=150.0,
+      esp_spike_time_window_s=(0.2, 0.5),
+      expect_stop=False,
+      expect_vision_lock_by_90m=True,
+      expect_zero_braking=True,
+      expect_weather_shadow_latch=True,
+      expect_weather_tier=WeatherTier.SNOW_SHADOW,
+    ),
+    SyntheticScenarioSpec(
+      name="wet_road_decel_softening",
+      description="Active wipers engage Tier-1 WET: early 1.25x pre-coast (>185 m) & softened decel (<=1.35 m/s^2)",
+      init_speed_mps=20.1,
+      init_dist_m=225.0,
+      duration_s=30.0,
+      target_kind=StopKind.STOP_SIGN,
+      has_osm_map=True,
+      lateral_m=3.3,
+      vision_visible_below_m=150.0,
+      wipers_on=True,
+      expect_stop=True,
+      expect_vision_lock_by_90m=True,
+      expect_weather_tier=WeatherTier.WET,
+      max_peak_decel_mps2=1.40,
+      expect_early_coast_above_m=185.0,
+    ),
+    SyntheticScenarioSpec(
+      name="high_soc_regen_ceiling_glide",
+      description="Maverick Hybrid 76.5% HV SOC reduces regen headroom and extends early glide start past 185 m",
+      init_speed_mps=20.1,
+      init_dist_m=235.0,
+      duration_s=28.0,
+      target_kind=StopKind.STOP_SIGN,
+      has_osm_map=True,
+      lateral_m=3.3,
+      vision_visible_below_m=150.0,
+      hv_soc_perc=76.5,
+      hv_soc_max_perc=78.0,
+      hv_volt_actual=220.0,
+      hv_volt_high_limit=224.0,
+      expect_stop=True,
+      expect_vision_lock_by_90m=True,
+      expect_min_regen_headroom_below=0.75,
+      expect_early_coast_above_m=185.0,
+    ),
+    SyntheticScenarioSpec(
+      name="stop_ahead_w3_1_rural_night",
+      description="Unmapped W3-1 STOP AHEAD warning sign triggers gentle <=0.65 m/s^2 pre-coast without full stopping",
+      init_speed_mps=22.4,
+      init_dist_m=145.0,
+      duration_s=8.0,
+      target_kind=StopKind.STOP_AHEAD,
+      has_osm_map=False,
+      lateral_m=3.2,
+      vision_visible_below_m=140.0,
+      expect_stop=False,
+      expect_vision_lock_by_90m=True,
+      expect_stop_ahead_pre_coast=True,
+      max_peak_decel_mps2=0.70,
+    ),
+    SyntheticScenarioSpec(
+      name="red_left_straight_through_clear",
+      description="Straight-through GREEN + adjacent RED_LEFT arrow with left_blinker=False stays CLEAR (0 false stops)",
+      init_speed_mps=20.1,
+      init_dist_m=165.0,
+      duration_s=9.5,
+      target_kind=StopKind.TRAFFIC_SIGNAL,
+      has_osm_map=True,
+      lateral_m=0.5,
+      vision_visible_below_m=145.0,
+      light_schedule=lambda _t, _d: TrafficLightState.GREEN,
+      left_blinker=False,
+      adjacent_red_left_arrow=True,
+      expect_stop=False,
+      expect_vision_lock_by_90m=True,
+      expect_zero_braking=True,
+    ),
+    SyntheticScenarioSpec(
+      name="speed_limit_55_to_35_early_regen",
+      description="US R2-1 Speed Limit 35 (+5 mph offset) from 55 mph applies smooth Early Regen slowdown (-0.8..-1.2 m/s^2)",
+      init_speed_mps=24.6,
+      init_dist_m=140.0,
+      duration_s=10.0,
+      target_kind=StopKind.SPEED_LIMIT,
+      has_osm_map=False,
+      lateral_m=3.1,
+      vision_visible_below_m=135.0,
+      speed_limit_mode=int(SpeedLimitMode.EARLY_REGEN),
+      speed_limit_offset_mph=5,
+      posted_speed_limit_mph=35,
+      expect_stop=False,
+      expect_vision_lock_by_90m=True,
+      expect_speed_limit_mph=35,
+      expect_speed_limit_regen=True,
+      max_peak_decel_mps2=1.25,
+    ),
+    SyntheticScenarioSpec(
+      name="smart_green_chime_blocked_vs_clear",
+      description="In STOPPED_HOLD at red light: suppresses GREEN_LIGHT_CHIME while lead stopped at 6 m, chimes once lead departs",
+      init_speed_mps=12.0,
+      init_dist_m=60.0,
+      duration_s=18.5,
+      target_kind=StopKind.TRAFFIC_SIGNAL,
+      has_osm_map=True,
+      lateral_m=0.5,
+      vision_visible_below_m=60.0,
+      light_schedule=lambda t, _d: TrafficLightState.RED if t < 13.5 else TrafficLightState.GREEN,
+      green_chime_enabled=True,
+      lead_schedule=lambda t, _d: (True, 6.0, 0.0) if t < 15.5 else (True, 15.0, 2.5),
+      expect_stop=True,
+      expect_vision_lock_by_90m=False,
+      expect_green_chime_blocked_then_fired=True,
+      green_chime_block_until_s=15.5,
+    ),
+    SyntheticScenarioSpec(
+      name="distant_stopped_queue_looming",
+      description="Distant 185 m stopped in-lane queue with lit brake lights triggers <=1.0 m/s^2 early glide then yields to radar",
+      init_speed_mps=26.8,
+      init_dist_m=185.0,
+      duration_s=5.0,
+      target_kind=StopKind.STOPPED_VEHICLE,
+      has_osm_map=False,
+      lateral_m=0.2,
+      vision_visible_below_m=185.0,
+      vehicle_brake_lights=True,
+      lead_schedule=lambda _t, d: (True, d, 0.0) if d < 105.0 else (False, -1.0, 0.0),
+      expect_stop=False,
+      expect_vision_lock_by_90m=True,
+      expect_queue_looming=True,
+      max_peak_decel_mps2=1.05,
+    ),
   ]
 
 
@@ -761,7 +976,7 @@ def run_synthetic_scenario(
   pipeline = SignVisionPipeline(
     cropper=HorizonCropper(DEFAULT_FRAME_WIDTH, DEFAULT_FRAME_HEIGHT),
     stage1=Stage1Detector(Stage1Config(phase=3, conf_threshold=0.35), backend=_stage1_backend),
-    stage2=Stage2CropClassifier(enable_hsv_sanity_check=True),
+    stage2=Stage2CropClassifier(auto_discover=False, enable_hsv_sanity_check=True),
     tracker=MultiFrameTracker(TrackerConfig()),
     watchdog=ComputeWatchdog(),
   )
@@ -785,6 +1000,7 @@ def run_synthetic_scenario(
   infer_samples: list[float] = []
 
   first_vision_lock_dist = -1.0
+  first_coast_dist_m = -1.0
   false_braking_events = 0
   in_false_brake = False
   override_frames = 0
@@ -798,6 +1014,29 @@ def run_synthetic_scenario(
   max_drops = 0
   watchdog_disabled_frames = 0
   stopped_cleanly = False
+  min_v_ego = v_ego
+
+  # v2 scenario telemetry trackers
+  weather_tiers_seen: set[WeatherTier] = set()
+  snow_latch_seen = False
+  snow_latch_broken = False
+  actuated_while_snow_latched = False
+  min_regen_headroom = 1.0
+  stop_ahead_pre_coast_seen = False
+  speed_limits_seen: set[int] = set()
+  speed_limit_regen_seen = False
+  green_chime_premature = False
+  green_chime_fired_clear = False
+  queue_looming_seen = False
+  queue_looming_yielded_to_radar = False
+
+  cls_by_kind: dict[StopKind, str] = {
+    StopKind.STOP_SIGN: "stop_sign",
+    StopKind.TRAFFIC_SIGNAL: "traffic_light",
+    StopKind.STOP_AHEAD: "stop_ahead_w3_1",
+    StopKind.SPEED_LIMIT: "speed_limit",
+    StopKind.STOPPED_VEHICLE: "vehicle_rear",
+  }
 
   num_steps = max(1, int(round(spec.duration_s / dt)))
   for idx in range(num_steps):
@@ -810,19 +1049,42 @@ def run_synthetic_scenario(
 
     # Inject visible target into raw camera frame & synthetic Stage-1 box stream
     # (respecting HorizonCropper's [0.05, 0.95] horizontal narrow-cam crop bounds)
-    if spec.target_kind != StopKind.NONE and 2.0 < dist_m <= spec.vision_visible_below_m:
-      cls_name = "stop_sign" if spec.target_kind == StopKind.STOP_SIGN else "traffic_light"
-      box_px = _project_box_px(cls_name, dist_m, spec.lateral_m)
-      box_norm = HorizonCropper.full_px_to_norm(box_px, DEFAULT_FRAME_WIDTH, DEFAULT_FRAME_HEIGHT)
-      cx_norm = 0.5 * (box_norm[0] + box_norm[2])
-      if 0.05 <= cx_norm <= 0.945:
-        _paint_synthetic_scene(frame, cls_name, box_px, light_state=gt_light)
-        current_raw_dets.append(RawDetection(
-          cls=cls_name,
-          confidence=0.90,
-          bbox_px=box_px,
-          bbox_norm=box_norm,
-        ))
+    if spec.target_kind != StopKind.NONE and spec.target_kind in cls_by_kind:
+      vis_dist = dist_m
+      if 2.0 < vis_dist <= spec.vision_visible_below_m:
+        cls_name = cls_by_kind[spec.target_kind]
+        box_px = _project_box_px(cls_name, vis_dist, spec.lateral_m)
+        box_norm = HorizonCropper.full_px_to_norm(box_px, DEFAULT_FRAME_WIDTH, DEFAULT_FRAME_HEIGHT)
+        cx_norm = 0.5 * (box_norm[0] + box_norm[2])
+        if 0.05 <= cx_norm <= 0.945:
+          _paint_synthetic_scene(
+            frame,
+            cls_name,
+            box_px,
+            light_state=gt_light,
+            brake_lights_on=spec.vehicle_brake_lights,
+          )
+          current_raw_dets.append(RawDetection(
+            cls=cls_name,
+            confidence=0.90,
+            bbox_px=box_px,
+            bbox_norm=box_norm,
+            speed_limit_mph=spec.posted_speed_limit_mph if cls_name == "speed_limit" else 0,
+          ))
+        if spec.adjacent_red_left_arrow and cls_name == "traffic_light":
+          adj_box = _project_box_px("traffic_light", vis_dist, lateral_m=-2.6)
+          adj_norm = HorizonCropper.full_px_to_norm(adj_box, DEFAULT_FRAME_WIDTH, DEFAULT_FRAME_HEIGHT)
+          adj_cx = 0.5 * (adj_norm[0] + adj_norm[2])
+          if 0.05 <= adj_cx <= 0.945:
+            _paint_synthetic_scene(frame, "traffic_light", adj_box, light_state=TrafficLightState.RED_LEFT)
+            current_raw_dets.append(RawDetection(
+              cls="traffic_light",
+              confidence=0.92,
+              bbox_px=adj_box,
+              bbox_norm=adj_norm,
+              light_state=TrafficLightState.RED_LEFT,
+              light_confidence=0.92,
+            ))
 
     # Inject realistic false-positive clutter (opposing-lane left sign + rare 1-frame noise flicker)
     if spec.inject_fp_clutter:
@@ -875,16 +1137,21 @@ def run_synthetic_scenario(
     if wd_status.mode == WatchdogMode.DISABLED:
       watchdog_disabled_frames += 1
 
-    # Record first locked vision detection distance (hits >= 2 for mapped, hits >= 5 for unmapped)
-    min_lock_hits = 2 if spec.has_osm_map else 5
+    # Record first locked vision detection distance (hits >= 2 mapped, >= 3 v2 signs/queue, >= 5 unmapped stop)
+    if spec.has_osm_map:
+      min_lock_hits = 2
+    elif spec.target_kind in (StopKind.STOP_AHEAD, StopKind.SPEED_LIMIT, StopKind.STOPPED_VEHICLE):
+      min_lock_hits = 3
+    else:
+      min_lock_hits = 5
     for det in detections:
       if det.resolved_stop_kind == spec.target_kind and det.hits >= min_lock_hits and first_vision_lock_dist < 0.0:
         first_vision_lock_dist = dist_m
 
-    # Build OSM map anchor if scenario is mapped and ahead
+    # Build OSM map anchor if scenario is mapped and ahead (supports extended 240 m wet/high-SOC glide)
     ego_lat = base_lat + (traveled_m / 111_132.0)
     anchors: list[MapAnchor] = []
-    if spec.has_osm_map and spec.target_kind != StopKind.NONE and -5.0 <= dist_m <= 210.0:
+    if spec.has_osm_map and spec.target_kind != StopKind.NONE and -5.0 <= dist_m <= 245.0:
       node_lat = base_lat + ((traveled_m + dist_m) / 111_132.0)
       anchors.append(MapAnchor(
         node_id=node_id,
@@ -907,6 +1174,15 @@ def run_synthetic_scenario(
       lo_d, hi_d = spec.gas_override_dist_window_m
       gas_pressed = lo_d <= dist_m <= hi_d
 
+    esp_active = False
+    if spec.esp_spike_time_window_s is not None:
+      ew0, ew1 = spec.esp_spike_time_window_s
+      esp_active = ew0 <= t_s <= ew1
+
+    lead_present, lead_d_rel_m, lead_v_lead_mps = (False, -1.0, 0.0)
+    if spec.lead_schedule is not None:
+      lead_present, lead_d_rel_m, lead_v_lead_mps = spec.lead_schedule(t_s, dist_m)
+
     ego = EgoState(
       v_ego_mps=v_ego,
       a_ego_mps2=a_ego,
@@ -922,12 +1198,54 @@ def run_synthetic_scenario(
       v_cruise_mps=spec.init_speed_mps,
       gps_valid=True,
       timestamp_s=t_s,
+      left_blinker=spec.left_blinker,
+      esp_active=esp_active,
+      wipers_on=spec.wipers_on,
+      hv_soc_perc=spec.hv_soc_perc,
+      hv_soc_max_perc=spec.hv_soc_max_perc,
+      hv_volt_actual=spec.hv_volt_actual,
+      hv_volt_high_limit=spec.hv_volt_high_limit,
+      lead_present=lead_present,
+      lead_d_rel_m=lead_d_rel_m,
+      lead_v_lead_mps=lead_v_lead_mps,
+      weather_mode=spec.weather_mode,
+      speed_limit_mode=spec.speed_limit_mode,
+      speed_limit_offset_mph=spec.speed_limit_offset_mph,
+      green_chime_enabled=spec.green_chime_enabled,
     )
 
     decision = _invoke_planner(planner, ego, anchors, detections, wd_status, enabled=True, shadow_mode=False, dt=dt)
 
     if decision.state.name not in states_seen:
       states_seen.append(decision.state.name)
+
+    # Track v2 scenario signals
+    weather_tiers_seen.add(decision.weather_tier)
+    if decision.weather_shadow_latched:
+      snow_latch_seen = True
+      if decision.actuate:
+        actuated_while_snow_latched = True
+    elif snow_latch_seen:
+      snow_latch_broken = True
+
+    min_regen_headroom = min(min_regen_headroom, decision.regen_headroom)
+    if decision.state == AnticipateStateCode.MAP_PRE_COAST and first_coast_dist_m < 0.0 and dist_m > 0.0:
+      first_coast_dist_m = dist_m
+    if decision.state == AnticipateStateCode.MAP_PRE_COAST and decision.stop_kind == StopKind.STOP_AHEAD and decision.actuate:
+      stop_ahead_pre_coast_seen = True
+    if decision.speed_limit_mph > 0:
+      speed_limits_seen.add(decision.speed_limit_mph)
+    if decision.stop_kind == StopKind.SPEED_LIMIT and decision.actuate and decision.a_target_mps2 < -0.5:
+      speed_limit_regen_seen = True
+    if spec.expect_green_chime_blocked_then_fired:
+      if t_s < spec.green_chime_block_until_s and (decision.green_light_ready or decision.audio_cue == AudioCue.GREEN_LIGHT_CHIME):
+        green_chime_premature = True
+      if t_s >= spec.green_chime_block_until_s and decision.green_light_ready and decision.audio_cue == AudioCue.GREEN_LIGHT_CHIME:
+        green_chime_fired_clear = True
+    if decision.queue_looming_active:
+      queue_looming_seen = True
+    elif queue_looming_seen and lead_present and lead_d_rel_m < 105.0:
+      queue_looming_yielded_to_radar = True
 
     # Track braking smoothness & jerk
     if decision.actuate and decision.a_target_mps2 < 0.0:
@@ -986,6 +1304,13 @@ def run_synthetic_scenario(
       gas_pressed=gas_pressed,
       num_detections=len(detections),
       max_hits=max_hits,
+      weather_tier=int(decision.weather_tier),
+      weather_shadow_latched=bool(decision.weather_shadow_latched),
+      regen_headroom=float(decision.regen_headroom),
+      speed_limit_mph=int(decision.speed_limit_mph),
+      green_light_ready=bool(decision.green_light_ready),
+      queue_looming_active=bool(decision.queue_looming_active),
+      audio_cue=int(decision.audio_cue),
     ))
 
     if capture_annotated_frames and idx % 5 == 0:
@@ -997,12 +1322,16 @@ def run_synthetic_scenario(
     elif decision.actuate:
       a_ego = decision.a_target_mps2
     else:
-      # Gentle ACC cruise restore toward set speed
-      a_ego = max(-0.5, min(0.8, (spec.init_speed_mps - v_ego) * 0.5))
+      # Gentle ACC cruise restore toward set speed (respect speed-limit target if active)
+      cruise_tgt = spec.init_speed_mps
+      if decision.speed_limit_target_mps > 0.0 and spec.speed_limit_mode == int(SpeedLimitMode.EARLY_REGEN):
+        cruise_tgt = min(cruise_tgt, decision.speed_limit_target_mps)
+      a_ego = max(-0.5, min(0.8, (cruise_tgt - v_ego) * 0.5))
 
     v_next = max(0.0, v_ego + a_ego * dt)
     ds = 0.5 * (v_ego + v_next) * dt
     v_ego = v_next
+    min_v_ego = min(min_v_ego, v_ego)
     traveled_m += ds
     if spec.target_kind != StopKind.NONE:
       dist_m -= ds
@@ -1033,6 +1362,40 @@ def run_synthetic_scenario(
   if spec.expect_watchdog_disable and watchdog_disabled_frames == 0:
     passed = False
     notes.append("Watchdog did not transition to DISABLED during 86C thermal spike")
+  if spec.expect_weather_shadow_latch:
+    if not snow_latch_seen or snow_latch_broken or actuated_while_snow_latched:
+      passed = False
+      notes.append(
+        f"SNOW_SHADOW latch failure: seen={snow_latch_seen}, broken={snow_latch_broken}, actuated={actuated_while_snow_latched}"
+      )
+  if spec.expect_weather_tier is not None and spec.expect_weather_tier not in weather_tiers_seen:
+    passed = False
+    notes.append(f"Expected weather tier {spec.expect_weather_tier.name}, saw {[t.name for t in weather_tiers_seen]}")
+  if spec.max_peak_decel_mps2 is not None and peak_decel > spec.max_peak_decel_mps2:
+    passed = False
+    notes.append(f"Peak decel {peak_decel:.2f} m/s^2 exceeded cap {spec.max_peak_decel_mps2:.2f} m/s^2")
+  if spec.expect_min_regen_headroom_below is not None and min_regen_headroom >= spec.expect_min_regen_headroom_below:
+    passed = False
+    notes.append(f"Min regen headroom {min_regen_headroom:.2f} did not drop below {spec.expect_min_regen_headroom_below:.2f}")
+  if spec.expect_early_coast_above_m is not None and first_coast_dist_m < spec.expect_early_coast_above_m:
+    passed = False
+    notes.append(f"Early coast started at {first_coast_dist_m:.1f}m < expected {spec.expect_early_coast_above_m:.1f}m")
+  if spec.expect_stop_ahead_pre_coast:
+    if not stop_ahead_pre_coast_seen or "STOPPED_HOLD" in states_seen:
+      passed = False
+      notes.append(f"STOP_AHEAD pre-coast failure: pre_coast={stop_ahead_pre_coast_seen}, states={states_seen}")
+  if spec.expect_speed_limit_mph is not None and spec.expect_speed_limit_mph not in speed_limits_seen:
+    passed = False
+    notes.append(f"Expected speed_limit_mph={spec.expect_speed_limit_mph}, saw {sorted(speed_limits_seen)}")
+  if spec.expect_speed_limit_regen and (not speed_limit_regen_seen or min_v_ego > spec.init_speed_mps - 3.0):
+    passed = False
+    notes.append(f"Speed limit early regen did not slow vehicle (regen_seen={speed_limit_regen_seen}, min_v={min_v_ego:.2f})")
+  if spec.expect_green_chime_blocked_then_fired and (green_chime_premature or not green_chime_fired_clear):
+    passed = False
+    notes.append(f"Smart green chime failure: premature={green_chime_premature}, fired_clear={green_chime_fired_clear}")
+  if spec.expect_queue_looming and (not queue_looming_seen or not queue_looming_yielded_to_radar):
+    passed = False
+    notes.append(f"Queue looming failure: seen={queue_looming_seen}, yielded_to_radar={queue_looming_yielded_to_radar}")
 
   metrics = ScenarioMetrics(
     name=spec.name,
@@ -1277,6 +1640,29 @@ class RealRouteLoader:
           latest["brake_pressed"] = bool(cs.brakePressed)
           latest["cruise_enabled"] = bool(cs.cruiseState.enabled)
           latest["v_cruise_mps"] = float(cs.cruiseState.speed)
+          latest["esp_active"] = bool(getattr(cs, "espActive", False))
+          latest["left_blinker"] = bool(getattr(cs, "leftBlinker", False))
+          latest["right_blinker"] = bool(getattr(cs, "rightBlinker", False))
+          ws = getattr(cs, "wheelSpeeds", None)
+          if ws is not None:
+            latest["wheel_slip_mps"] = abs(0.5 * (float(ws.fl) + float(ws.fr)) - 0.5 * (float(ws.rl) + float(ws.rr)))
+        elif which == "carStateBP":
+          hb = getattr(msg.carStateBP, "hybridBattery", None)
+          if hb is not None and bool(getattr(hb, "dataAvailable", True)):
+            latest["hv_soc_perc"] = float(getattr(hb, "socActual", -1.0))
+            latest["hv_soc_max_perc"] = float(getattr(hb, "socMaxPerc", 78.0))
+            latest["hv_volt_actual"] = float(getattr(hb, "voltActual", -1.0))
+            latest["hv_volt_high_limit"] = float(getattr(hb, "voltHighLimit", -1.0))
+            latest["hv_amps_actual"] = float(getattr(hb, "ampsActual", 0.0))
+          hd = getattr(msg.carStateBP, "hybridDrive", None)
+          if hd is not None and bool(getattr(hd, "dataAvailable", True)):
+            latest["hv_power_flow_mode"] = str(getattr(hd, "powerFlowMode", ""))
+        elif which == "radarState":
+          lead = getattr(msg.radarState, "leadOne", None)
+          if lead is not None:
+            latest["lead_present"] = bool(getattr(lead, "status", False))
+            latest["lead_d_rel_m"] = float(getattr(lead, "dRel", -1.0))
+            latest["lead_v_lead_mps"] = float(getattr(lead, "vLead", 0.0))
         elif which == "liveLocationKalman":
           llk = msg.liveLocationKalman
           if len(llk.positionGeodetic.value) >= 2:
@@ -1345,6 +1731,21 @@ class RealRouteLoader:
           v_cruise_mps=float(rec.get("v_cruise_mps", rec.get("v_ego_mps", 0.0))),
           gps_valid=bool(rec.get("lat", 0.0) != 0.0 or rec.get("lon", 0.0) != 0.0),
           timestamp_s=ts_s,
+          left_blinker=bool(rec.get("left_blinker", False)),
+          right_blinker=bool(rec.get("right_blinker", False)),
+          esp_active=bool(rec.get("esp_active", False)),
+          wheel_slip_mps=float(rec.get("wheel_slip_mps", 0.0)),
+          wipers_on=bool(rec.get("wipers_on", False)),
+          ambient_temp_c=rec.get("ambient_temp_c"),
+          hv_soc_perc=float(rec.get("hv_soc_perc", -1.0)),
+          hv_soc_max_perc=float(rec.get("hv_soc_max_perc", 78.0)),
+          hv_volt_actual=float(rec.get("hv_volt_actual", -1.0)),
+          hv_volt_high_limit=float(rec.get("hv_volt_high_limit", -1.0)),
+          hv_amps_actual=float(rec.get("hv_amps_actual", 0.0)),
+          hv_power_flow_mode=str(rec.get("hv_power_flow_mode", "")),
+          lead_present=bool(rec.get("lead_present", False)),
+          lead_d_rel_m=float(rec.get("lead_d_rel_m", -1.0)),
+          lead_v_lead_mps=float(rec.get("lead_v_lead_mps", 0.0)),
         )
         health = HealthSnapshot(
           cpu_temp_c=float(rec.get("cpu_temp_c", 58.0)),

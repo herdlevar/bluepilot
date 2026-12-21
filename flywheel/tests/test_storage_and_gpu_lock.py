@@ -1,20 +1,23 @@
 """Unit tests for flywheel.config, flywheel.storage, and flywheel.gpu_lock."""
 from __future__ import annotations
 
-from datetime import datetime
+from datetime import datetime, timedelta, timezone
 import json
 import os
 from pathlib import Path
 import tempfile
 import unittest
 from unittest import mock
-from zoneinfo import ZoneInfo
+from zoneinfo import ZoneInfo, ZoneInfoNotFoundError
 
 from flywheel.config import (
   DEFAULT_COLD_ROUTES_ROOT,
   DEFAULT_GPU_LOCK_FILE,
   DEFAULT_HOT_ROOT,
   DEFAULT_MINER_GUARD_DIR,
+  DEFAULT_NR200_MDNS_URL,
+  DEFAULT_NR200_MESHNET_URL,
+  DEFAULT_NR200_URL,
   DEFAULT_WA_MUTCD_CLASSES,
   FlywheelConfig,
 )
@@ -27,7 +30,10 @@ from flywheel.gpu_lock import (
 )
 from flywheel.storage import FlywheelDB, ensure_directories
 
-PT = ZoneInfo("America/Los_Angeles")
+try:
+  PT = ZoneInfo("America/Los_Angeles")
+except (ZoneInfoNotFoundError, KeyError, OSError):
+  PT = timezone(timedelta(hours=-8))
 
 
 class FakeMinerGuard:
@@ -60,14 +66,23 @@ class TestFlywheelConfig(unittest.TestCase):
   def test_defaults_and_derived_paths(self):
     cfg = FlywheelConfig()
     self.assertEqual(cfg.hot_root, DEFAULT_HOT_ROOT)
+    self.assertEqual(cfg.hot_root, Path(r"Y:\MaverickPilot"))
     self.assertEqual(cfg.cold_routes_root, DEFAULT_COLD_ROUTES_ROOT)
+    self.assertEqual(cfg.cold_routes_root, Path(r"Z:\MaverickPilot\routes"))
+    self.assertEqual(cfg.nr200_url, DEFAULT_NR200_URL)
+    self.assertEqual(cfg.nr200_url, "http://192.168.86.58:8095")
+    self.assertEqual(cfg.nr200_mdns_url, DEFAULT_NR200_MDNS_URL)
+    self.assertEqual(cfg.nr200_meshnet_url, DEFAULT_NR200_MESHNET_URL)
     self.assertEqual(cfg.comma_ip, "192.168.86.128")
     self.assertEqual(cfg.comma_user, "comma")
     self.assertEqual(cfg.control_center_port, 8095)
     self.assertAlmostEqual(cfg.min_pull_voltage_v, 12.40)
     self.assertAlmostEqual(cfg.min_push_voltage_v, 12.45)
-    self.assertEqual(cfg.night_owl_start_hour, 1)
+    self.assertEqual(cfg.rtx5080_worker_poll_s, 60)
+    self.assertEqual(cfg.night_owl_start_hour, 0)
+    self.assertEqual(cfg.night_owl_start_minute, 30)
     self.assertEqual(cfg.night_owl_end_hour, 6)
+    self.assertEqual(cfg.night_owl_end_minute, 30)
     self.assertEqual(cfg.gpu_lock_file, DEFAULT_GPU_LOCK_FILE)
     self.assertEqual(cfg.miner_guard_dir, DEFAULT_MINER_GUARD_DIR)
     self.assertEqual(cfg.wa_mutcd_classes, DEFAULT_WA_MUTCD_CLASSES)
@@ -75,12 +90,14 @@ class TestFlywheelConfig(unittest.TestCase):
     self.assertEqual(cfg.class_to_id["stop_sign"], 0)
     self.assertEqual(cfg.class_to_id["stop_ahead_w3_1"], 1)
     self.assertEqual(cfg.db_path, DEFAULT_HOT_ROOT / "flywheel.sqlite")
+    self.assertEqual(cfg.pending_archive_dir, DEFAULT_HOT_ROOT / "routes_pending_archive")
     self.assertEqual(cfg.device_model_path, "/data/media/0/models/yolo11n_192x384_fp32.onnx")
     self.assertEqual(cfg.device_osm_path, "/data/media/0/osm/maverick_stops.sqlite")
     self.assertEqual(cfg.comma_target, "comma@192.168.86.128")
     # JSON serializable
     encoded = json.dumps(cfg.to_dict())
     self.assertIn("192.168.86.128", encoded)
+    self.assertIn("192.168.86.58:8095", encoded)
 
   def test_from_env_and_ensure_directories_tmpdir_only(self):
     with tempfile.TemporaryDirectory() as tmp:
@@ -90,6 +107,7 @@ class TestFlywheelConfig(unittest.TestCase):
       env = {
         "MAVERICK_FLYWHEEL_HOT_ROOT": str(hot),
         "MAVERICK_FLYWHEEL_COLD_ROOT": str(cold),
+        "MAVERICK_NR200_URL": "http://100.73.208.174:8095/",
         "MAVERICK_COMMA_IP": "10.0.0.50",
         "MAVERICK_FLYWHEEL_PORT": "8099",
         "MAVERICK_GPU_LOCK_FILE": str(lock),
@@ -98,6 +116,7 @@ class TestFlywheelConfig(unittest.TestCase):
         cfg = FlywheelConfig.from_env()
       self.assertEqual(cfg.hot_root, hot)
       self.assertEqual(cfg.cold_routes_root, cold)
+      self.assertEqual(cfg.nr200_url, "http://100.73.208.174:8095")
       self.assertEqual(cfg.comma_ip, "10.0.0.50")
       self.assertEqual(cfg.control_center_port, 8099)
       self.assertEqual(cfg.gpu_lock_file, lock)
@@ -138,6 +157,8 @@ class TestFlywheelDB(unittest.TestCase):
         "model_versions",
         "sync_runs",
         "osm_runs",
+        "train_jobs",
+        "workers",
       }
       self.assertTrue(expected.issubset(tables))
       self.assertFalse(db.closed)
@@ -312,6 +333,81 @@ class TestFlywheelDB(unittest.TestCase):
       self.assertEqual(summary["latest_sync_run"]["run_id"], "sync_001")
       self.assertEqual(summary["latest_osm_run"]["run_id"], "osm_001")
 
+  def test_train_jobs_and_workers_crud(self):
+    with FlywheelDB(self.cfg.db_path) as db:
+      # Validation rejects bogus tasks
+      with self.assertRaises(ValueError):
+        db.enqueue_train_job("bogus_task")
+
+      j1 = db.enqueue_train_job("stage1", requested_by="night_owl", force_now=False, created_at="2026-12-20T01:00:00+00:00")
+      j2 = db.enqueue_train_job("stage2_tl", requested_by="ui", force_now=True, created_at="2026-12-20T01:05:00+00:00")
+      self.assertEqual(j1["status"], "queued")
+      self.assertFalse(j1["force_now"])
+      self.assertTrue(j2["force_now"])
+      self.assertEqual(len(db.list_train_jobs(status="queued")), 2)
+
+      # force_now job is prioritized ahead of normal queued job
+      claimed1 = db.claim_next_train_job("pc-rtx5080-trainer")
+      assert claimed1 is not None
+      self.assertEqual(claimed1["job_id"], j2["job_id"])
+      self.assertEqual(claimed1["status"], "running")
+      self.assertEqual(claimed1["worker_id"], "pc-rtx5080-trainer")
+
+      prog = db.update_train_job_progress(
+        j2["job_id"],
+        progress_pct=62.5,
+        stage_label="training_stage2_tl",
+        metrics={"epoch": 6},
+      )
+      assert prog is not None
+      self.assertAlmostEqual(prog["progress_pct"], 62.5)
+      self.assertEqual(prog["stage_label"], "training_stage2_tl")
+      self.assertEqual(prog["metrics"]["epoch"], 6)
+
+      done = db.complete_train_job(j2["job_id"], status="succeeded", metrics={"val_acc": 0.97})
+      assert done is not None
+      self.assertEqual(done["status"], "succeeded")
+      self.assertEqual(done["progress_pct"], 100.0)
+      self.assertEqual(done["metrics"]["val_acc"], 0.97)
+      self.assertIsNotNone(done["finished_at"])
+
+      # Claim second job and fail it
+      claimed2 = db.claim_next_train_job("pc-rtx5080-trainer")
+      assert claimed2 is not None
+      self.assertEqual(claimed2["job_id"], j1["job_id"])
+      failed = db.complete_train_job(j1["job_id"], status="failed", error="cuda_oom")
+      assert failed is not None
+      self.assertEqual(failed["status"], "failed")
+      self.assertEqual(failed["error"], "cuda_oom")
+
+      # No remaining queued jobs
+      self.assertIsNone(db.claim_next_train_job("pc-rtx5080-trainer"))
+
+      with self.assertRaises(ValueError):
+        db.complete_train_job(j1["job_id"], status="running")
+
+      # Worker heartbeats
+      w4060 = db.upsert_worker_heartbeat(
+        "nr200-rtx4060-teacher",
+        hostname="nr200",
+        gpu_name="NVIDIA GeForce RTX 4060",
+        status="idle",
+        meta={"total_labeled": 12},
+      )
+      w5080 = db.upsert_worker_heartbeat(
+        "pc-rtx5080-trainer",
+        hostname="gaming-pc",
+        gpu_name="NVIDIA GeForce RTX 5080",
+        status="training",
+        current_job_id=j2["job_id"],
+        meta={"progress_pct": 62.5},
+      )
+      self.assertEqual(w4060["worker_id"], "nr200-rtx4060-teacher")
+      self.assertEqual(w5080["current_job_id"], j2["job_id"])
+      workers = db.list_workers()
+      self.assertEqual(len(workers), 2)
+      self.assertEqual({w["worker_id"] for w in workers}, {"nr200-rtx4060-teacher", "pc-rtx5080-trainer"})
+
 
 class TestPoliteGpuGuard(unittest.TestCase):
   def setUp(self):
@@ -464,7 +560,7 @@ class TestPoliteGpuGuard(unittest.TestCase):
     status = guard.get_gpu_status()
     self.assertTrue(status["miner_guard_available"])
     self.assertTrue(status["can_auto_run_now"])
-    self.assertEqual(status["night_owl_window_pt"], "01:00-06:00 PT")
+    self.assertEqual(status["night_owl_window_pt"], "00:00-06:00 PT")
     self.assertIsNotNone(status["miner_status"])
 
     with guard.acquire("outer_job") as outer:

@@ -32,7 +32,9 @@ from .model_tools import (
   COMMA4_FAST_STAGE1_INPUT_HW as COMMA4_FAST_STAGE1_INPUT_HW,
   COMMA4_STAGE1_INPUT_HW as COMMA4_STAGE1_INPUT_HW,
   DEFAULT_STAGE2_SL_INPUT_HW,
+  DEFAULT_STAGE2_SL_MODEL_NAME,
   DEFAULT_STAGE2_TL_INPUT_HW,
+  DEFAULT_STAGE2_TL_MODEL_NAME,
   STAGE1_MUTCD_CLASSES,
   STAGE2_SPEED_LIMIT_CLASSES_MPH,
   STAGE2_TRAFFIC_LIGHT_CLASSES,
@@ -60,17 +62,33 @@ COMMA4_FRAME_WIDTH: int = 1344
 COMMA4_FRAME_HEIGHT: int = 760
 COMMA4_FOCAL_LENGTH_PX: float = 1141.5
 
+# Default on-device directory scanned for Stage-2 FP32 ONNX classifiers
+DEFAULT_STAGE2_MODELS_DIR: str = "/data/media/0/models"
+
 # Standard US MUTCD physical object dimensions (meters) for monocular distance estimation
 MUTCD_STOP_SIGN_SIZE_M: float = 0.75       # 30-inch R1-1 standard octagon
+MUTCD_STOP_AHEAD_SIZE_M: float = 0.76      # 30-inch W3-1 yellow diamond warning sign
 MUTCD_TRAFFIC_LIGHT_HEIGHT_M: float = 0.90  # Standard 3-lens 12-inch signal housing
 MUTCD_SPEED_LIMIT_HEIGHT_M: float = 0.76   # 30-inch tall R2-1 speed limit sign
 TYPICAL_VEHICLE_REAR_WIDTH_M: float = 1.85  # Standard US passenger vehicle width
 
 PHASE_ACTIVE_CLASSES: dict[int, frozenset[str]] = {
   1: frozenset({"stop_sign"}),
-  2: frozenset({"stop_sign", "traffic_light", "vehicle_rear"}),
-  3: frozenset(STAGE1_MUTCD_CLASSES),
+  2: frozenset({"stop_sign", "stop_ahead_w3_1", "traffic_light", "vehicle_rear"}),
+  3: frozenset(STAGE1_MUTCD_CLASSES) | frozenset({"stop_ahead_w3_1", "speed_limit", "speed_limit_sign"}),
 }
+
+
+def _resolve_stop_kind(cls: str) -> StopKind:
+  """Map a Stage-1 class name to `StopKind` with graceful fallback for v2 enum members."""
+  mapped = VISION_CLASS_TO_STOP_KIND.get(cls)
+  if mapped is not None:
+    return mapped
+  if cls == "stop_ahead_w3_1":
+    return getattr(StopKind, "STOP_AHEAD", StopKind.NONE)
+  if cls in ("speed_limit", "speed_limit_sign"):
+    return getattr(StopKind, "SPEED_LIMIT", StopKind.NONE)
+  return StopKind.NONE
 
 # Pretrained COCO 80-class YOLO11n/YOLOv8n index -> canonical Maverick MUTCD class mapping
 COCO80_TO_MUTCD_CLASS_MAP: dict[int, str] = {
@@ -376,11 +394,15 @@ class Stage1Config:
   preferred_backend: str = "auto"
   class_id_map: dict[int, str] | None = None
   auto_coco80_mapping: bool = True
+  include_speed_limit: bool = False
 
   def resolved_active_classes(self) -> frozenset[str]:
     if self.active_classes is not None:
       return self.active_classes
-    return PHASE_ACTIVE_CLASSES.get(int(self.phase), PHASE_ACTIVE_CLASSES[3])
+    base = PHASE_ACTIVE_CLASSES.get(int(self.phase), PHASE_ACTIVE_CLASSES[3])
+    if self.include_speed_limit:
+      return base | frozenset({"speed_limit", "speed_limit_sign"})
+    return base
 
 
 class _CpuOnnxRunner:
@@ -748,8 +770,11 @@ def analyze_traffic_light_hsv(crop_rgb: np.ndarray) -> tuple[TrafficLightState, 
   yellow_mask = active & (h_deg >= 18.0) & (h_deg < 62.0)
   green_mask = active & (h_deg >= 80.0) & (h_deg <= 185.0)
 
-  # Standard vertical 3-lens US housing prior: top=red, middle=yellow, bottom=green
+  # Standard US MUTCD 3-lens housing priors:
+  # - Vertical:   top=red, middle=yellow, bottom=green
+  # - Horizontal (WA mast-arm): left=red, middle=yellow, right=green
   is_vertical = rows >= int(cols * 1.15)
+  is_horizontal = cols >= int(rows * 1.15)
   if is_vertical and rows >= 6:
     r1 = rows // 3
     r2 = (2 * rows) // 3
@@ -759,6 +784,15 @@ def analyze_traffic_light_hsv(crop_rgb: np.ndarray) -> tuple[TrafficLightState, 
     w_yel[r1:r2, :] = 1.35
     w_grn = np.full((rows, cols), 0.65, dtype=np.float32)
     w_grn[r2:, :] = 1.35
+  elif is_horizontal and cols >= 6:
+    c1 = cols // 3
+    c2 = (2 * cols) // 3
+    w_red = np.full((rows, cols), 0.65, dtype=np.float32)
+    w_red[:, :c1] = 1.35
+    w_yel = np.full((rows, cols), 0.65, dtype=np.float32)
+    w_yel[:, c1:c2] = 1.35
+    w_grn = np.full((rows, cols), 0.65, dtype=np.float32)
+    w_grn[:, c2:] = 1.35
   else:
     w_red = w_yel = w_grn = np.ones((rows, cols), dtype=np.float32)
 
@@ -788,32 +822,192 @@ def analyze_traffic_light_hsv(crop_rgb: np.ndarray) -> tuple[TrafficLightState, 
   return color_to_state[best_color], confidence, scores
 
 
+def analyze_vehicle_brake_lights(crop_rgb: np.ndarray) -> tuple[bool, float]:
+  """Analyze a `vehicle_rear` RGB crop for illuminated brake lights (redness + luminance + body contrast).
+
+  Designed for both close vehicles and distant 95..220 m stopped-queue vehicles on comma four's narrow cam:
+  - Captures saturated red taillights and bright bloomed LED cores along the outer left/right flanks
+    plus optional center high-mount stop lamp (CHMSL).
+  - Rejects uniformly red-painted vehicles in daylight when the center trunk/body is equally red & bright.
+  Returns `(brake_lights_on, redness_luminance_score)` with score in `[0.0, 1.0]`.
+  """
+  if crop_rgb.size == 0 or crop_rgb.ndim != 3 or crop_rgb.shape[2] < 3 or crop_rgb.shape[0] < 4 or crop_rgb.shape[1] < 6:
+    return False, 0.0
+
+  rgb = crop_rgb[..., :3]
+  h, w, _ = rgb.shape
+  arr = rgb.astype(np.float32) * (1.0 / 255.0)
+  hue, sat, val = rgb_to_hsv_numpy(rgb)
+  r = arr[..., 0]
+  g = arr[..., 1]
+  b = arr[..., 2]
+  red_excess = np.maximum(0.0, r - np.maximum(g, b))
+
+  hsv_red = ((hue < 18.0) | (hue >= 342.0)) & (sat >= 0.45) & (val >= 0.55)
+  bloom_red = (r >= 0.80) & (red_excess >= 0.22)
+  red_mask = hsv_red | bloom_red
+  intensity = (0.5 * val + 0.5 * np.clip(red_excess * 1.4, 0.0, 1.0)) * red_mask
+
+  y1 = max(0, int(h * 0.22))
+  y2 = max(y1 + 1, min(h, int(math.ceil(h * 0.78))))
+  side_w = max(2, int(round(w * 0.28)))
+  side_w = min(side_w, max(1, w // 2))
+
+  left_mask = red_mask[y1:y2, :side_w]
+  right_mask = red_mask[y1:y2, w - side_w:]
+  left_frac = float(np.mean(left_mask)) if left_mask.size else 0.0
+  right_frac = float(np.mean(right_mask)) if right_mask.size else 0.0
+
+  left_int = float(np.mean(intensity[y1:y2, :side_w])) if left_mask.size else 0.0
+  right_int = float(np.mean(intensity[y1:y2, w - side_w:])) if right_mask.size else 0.0
+
+  # Center high-mount stop lamp (CHMSL) near rear window / roofline
+  cy1 = max(0, int(h * 0.08))
+  cy2 = max(cy1 + 1, min(h, int(math.ceil(h * 0.42))))
+  cx1 = max(0, int(w * 0.32))
+  cx2 = max(cx1 + 1, min(w, int(math.ceil(w * 0.68))))
+  chmsl_mask = red_mask[cy1:cy2, cx1:cx2]
+  chmsl_frac = float(np.mean(chmsl_mask)) if chmsl_mask.size else 0.0
+
+  # Contrast check against center vehicle body to suppress uniformly red-painted cars
+  body_red_frac = 0.0
+  is_uniform_red_paint = False
+  if w > 2 * side_w + 1:
+    body_mask = red_mask[y1:y2, side_w:w - side_w]
+    body_r = r[y1:y2, side_w:w - side_w]
+    if body_mask.size:
+      body_red_frac = float(np.mean(body_mask))
+      body_mean_r = float(np.mean(body_r))
+      left_r_slice = r[y1:y2, :side_w]
+      right_r_slice = r[y1:y2, w - side_w:]
+      lit_r_vals: list[float] = []
+      if np.any(left_mask):
+        lit_r_vals.append(float(np.mean(left_r_slice[left_mask])))
+      if np.any(right_mask):
+        lit_r_vals.append(float(np.mean(right_r_slice[right_mask])))
+      side_lit_r = max(lit_r_vals) if lit_r_vals else 0.0
+      if body_red_frac >= 0.55 and (side_lit_r - body_mean_r) < 0.12:
+        is_uniform_red_paint = True
+
+  dual_taillights = left_frac >= 0.08 and right_frac >= 0.08
+  side_plus_chmsl = max(left_frac, right_frac) >= 0.10 and chmsl_frac >= 0.06 and body_red_frac < 0.45
+  active = (not is_uniform_red_paint) and (dual_taillights or side_plus_chmsl)
+
+  raw_score = 0.5 * (left_int + right_int) + 0.25 * chmsl_frac
+  score = 0.0 if is_uniform_red_paint else float(min(1.0, max(0.0, raw_score * 3.5)))
+  return bool(active), score
+
+
+def detect_vehicle_brake_lights(crop_rgb: np.ndarray) -> bool:
+  """Detect illuminated rear brake lights on a `vehicle_rear` RGB crop."""
+  active, _ = analyze_vehicle_brake_lights(crop_rgb)
+  return active
+
+
 def detect_brake_lights_hsv(crop_rgb: np.ndarray) -> bool:
-  """Detect bright saturated red tail/brake lights along the outer left/right edges of a vehicle rear."""
-  if crop_rgb.size == 0 or crop_rgb.ndim != 3 or crop_rgb.shape[0] < 6 or crop_rgb.shape[1] < 8:
-    return False
-  h, w, _ = crop_rgb.shape
-  # Focus on middle vertical band (taillight height) and outer 25% on both sides
-  band = crop_rgb[int(h * 0.25):int(h * 0.78), :, :]
-  if band.size == 0:
-    return False
-  side_w = max(2, int(w * 0.25))
-  left_patch = band[:, :side_w, :]
-  right_patch = band[:, w - side_w:, :]
+  """Backwards-compatible alias for `detect_vehicle_brake_lights`."""
+  return detect_vehicle_brake_lights(crop_rgb)
 
-  def _red_frac(patch: np.ndarray) -> float:
-    hue, sat, val = rgb_to_hsv_numpy(patch)
-    mask = ((hue < 16.0) | (hue >= 344.0)) & (sat >= 0.48) & (val >= 0.55)
-    return float(np.mean(mask))
 
-  return _red_frac(left_patch) >= 0.08 and _red_frac(right_patch) >= 0.08
+def estimate_frame_visibility_flags(rgb_u8: np.ndarray) -> dict[str, bool]:
+  """Lightweight pure-NumPy CPU camera visibility heuristic returning `{'snow_glare': bool, 'wet_glare': bool}`.
+
+  Uses strided subsampling (`< 0.5 ms` on SD845) across upper sky and lower road bands:
+  - `snow_glare`: high lower-road snow luminance + low contrast + low chromatic saturation.
+  - `wet_glare`: dark/overcast sky + bright specular reflection streaks on darker lower road.
+  """
+  if rgb_u8.size == 0 or rgb_u8.ndim != 3 or rgb_u8.shape[2] < 3 or rgb_u8.shape[0] < 16 or rgb_u8.shape[1] < 16:
+    return {"snow_glare": False, "wet_glare": False}
+
+  h, w = int(rgb_u8.shape[0]), int(rgb_u8.shape[1])
+  step_y = max(1, h // 96)
+  step_x = max(1, w // 128)
+  sub = rgb_u8[::step_y, ::step_x, :3].astype(np.float32) * (1.0 / 255.0)
+  sh, sw = sub.shape[0], sub.shape[1]
+  if sh < 8 or sw < 8:
+    return {"snow_glare": False, "wet_glare": False}
+
+  luma = 0.299 * sub[..., 0] + 0.587 * sub[..., 1] + 0.114 * sub[..., 2]
+  cmax = np.maximum(np.maximum(sub[..., 0], sub[..., 1]), sub[..., 2])
+  cmin = np.minimum(np.minimum(sub[..., 0], sub[..., 1]), sub[..., 2])
+  sat = np.where(cmax > 1e-4, (cmax - cmin) / np.maximum(cmax, 1e-4), 0.0)
+
+  sky_y1, sky_y2 = max(0, int(sh * 0.05)), max(1, int(sh * 0.35))
+  sky_x1, sky_x2 = max(0, int(sw * 0.10)), max(1, int(sw * 0.90))
+  road_y1, road_y2 = max(0, int(sh * 0.58)), max(1, int(sh * 0.92))
+  road_x1, road_x2 = max(0, int(sw * 0.15)), max(1, int(sw * 0.85))
+
+  sky_luma = luma[sky_y1:sky_y2, sky_x1:sky_x2]
+  road_luma = luma[road_y1:road_y2, road_x1:road_x2]
+  road_sat = sat[road_y1:road_y2, road_x1:road_x2]
+  if sky_luma.size == 0 or road_luma.size == 0:
+    return {"snow_glare": False, "wet_glare": False}
+
+  sky_mean = float(np.mean(sky_luma))
+  road_mean = float(np.mean(road_luma))
+  road_std = float(np.std(road_luma))
+  road_sat_mean = float(np.mean(road_sat))
+  road_bright_frac = float(np.mean(road_luma >= 0.65))
+
+  snow_glare = (
+    road_mean >= 0.68
+    and road_bright_frac >= 0.55
+    and road_std <= 0.16
+    and road_sat_mean <= 0.22
+  )
+
+  road_p50 = float(np.percentile(road_luma, 50))
+  road_p95 = float(np.percentile(road_luma, 95))
+  road_specular_frac = float(np.mean(road_luma >= 0.72))
+
+  wet_glare = (
+    (not snow_glare)
+    and sky_mean <= 0.42
+    and road_p95 >= 0.72
+    and (road_p95 - road_p50) >= 0.30
+    and road_std >= 0.12
+    and 0.015 <= road_specular_frac <= 0.55
+  )
+
+  return {"snow_glare": bool(snow_glare), "wet_glare": bool(wet_glare)}
+
+
+def discover_stage2_models(models_dir: str | Path = DEFAULT_STAGE2_MODELS_DIR) -> dict[str, Path | None]:
+  """Auto-discover Stage-2 FP32 ONNX models in `models_dir` without crashing when missing."""
+  root = Path(models_dir)
+  tl_candidate = root / DEFAULT_STAGE2_TL_MODEL_NAME
+  sl_candidate = root / DEFAULT_STAGE2_SL_MODEL_NAME
+  return {
+    "tl": tl_candidate if tl_candidate.is_file() else None,
+    "sl": sl_candidate if sl_candidate.is_file() else None,
+  }
+
+
+@dataclass
+class Stage2Config:
+  """Configuration for CPU-isolated Stage-2 crop classifiers (Traffic Lights + US Speed Limits)."""
+  tl_model_path: str | Path | None = None
+  sl_model_path: str | Path | None = None
+  models_dir: str | Path | None = DEFAULT_STAGE2_MODELS_DIR
+  auto_discover: bool = True
+  tl_input_hw: tuple[int, int] = DEFAULT_STAGE2_TL_INPUT_HW
+  sl_input_hw: tuple[int, int] = DEFAULT_STAGE2_SL_INPUT_HW
+  tl_min_confidence: float = 0.55
+  sl_min_confidence: float = 0.65
+  crop_pad_ratio: float = 0.12
+  intra_op_threads: int = 2
+  inter_op_threads: int = 1
+  preferred_backend: str = "auto"
+  enable_hsv_sanity_check: bool = True
 
 
 class Stage2CropClassifier:
   """Raw high-resolution crop classifier for traffic lights, speed limits, and brake lights.
 
-  Extracts un-downscaled crops directly from the native 1928x1208 narrow camera frame so
-  distant 100-180 m traffic signals retain every raw sensor pixel.
+  Extracts un-downscaled crops directly from the native narrow camera frame so distant
+  100-180 m traffic signals, turn arrows, and US speed limit signs retain every raw sensor pixel.
+  Loads real CPU FP32 ONNX models via `onnxruntime` (preferred) or `cv2.dnn` (AGNOS comma four
+  fallback), auto-discovering `/data/media/0/models/stage2_*_fp32.onnx` when present.
   """
 
   def __init__(
@@ -821,37 +1015,92 @@ class Stage2CropClassifier:
     tl_model_path: str | Path | None = None,
     sl_model_path: str | Path | None = None,
     *,
-    tl_input_hw: tuple[int, int] = DEFAULT_STAGE2_TL_INPUT_HW,
-    sl_input_hw: tuple[int, int] = DEFAULT_STAGE2_SL_INPUT_HW,
-    crop_pad_ratio: float = 0.12,
-    intra_op_threads: int = 2,
-    inter_op_threads: int = 1,
-    preferred_backend: str = "auto",
+    config: Stage2Config | None = None,
+    tl_input_hw: tuple[int, int] | None = None,
+    sl_input_hw: tuple[int, int] | None = None,
+    tl_min_confidence: float | None = None,
+    sl_min_confidence: float | None = None,
+    crop_pad_ratio: float | None = None,
+    intra_op_threads: int | None = None,
+    inter_op_threads: int | None = None,
+    preferred_backend: str | None = None,
+    models_dir: str | Path | None = None,
+    auto_discover: bool | None = None,
     tl_backend: Callable[[np.ndarray], tuple[TrafficLightState, float]] | None = None,
     sl_backend: Callable[[np.ndarray], tuple[int, float]] | None = None,
-    enable_hsv_sanity_check: bool = True,
+    enable_hsv_sanity_check: bool | None = None,
   ) -> None:
-    self.tl_input_hw = tl_input_hw
-    self.sl_input_hw = sl_input_hw
-    self.crop_pad_ratio = float(crop_pad_ratio)
-    self.intra_op_threads = int(intra_op_threads)
-    self.inter_op_threads = int(inter_op_threads)
-    self.preferred_backend = preferred_backend
+    cfg = config or Stage2Config()
+    eff_tl_path = tl_model_path if tl_model_path is not None else cfg.tl_model_path
+    eff_sl_path = sl_model_path if sl_model_path is not None else cfg.sl_model_path
+    eff_models_dir = models_dir if models_dir is not None else cfg.models_dir
+    eff_auto_discover = cfg.auto_discover if auto_discover is None else bool(auto_discover)
+
+    self.tl_input_hw: tuple[int, int] = tl_input_hw if tl_input_hw is not None else cfg.tl_input_hw
+    self.sl_input_hw: tuple[int, int] = sl_input_hw if sl_input_hw is not None else cfg.sl_input_hw
+    self.tl_min_confidence: float = float(tl_min_confidence if tl_min_confidence is not None else cfg.tl_min_confidence)
+    self.sl_min_confidence: float = float(sl_min_confidence if sl_min_confidence is not None else cfg.sl_min_confidence)
+    self.crop_pad_ratio: float = float(crop_pad_ratio if crop_pad_ratio is not None else cfg.crop_pad_ratio)
+    self.intra_op_threads: int = int(intra_op_threads if intra_op_threads is not None else cfg.intra_op_threads)
+    self.inter_op_threads: int = int(inter_op_threads if inter_op_threads is not None else cfg.inter_op_threads)
+    self.preferred_backend: str = preferred_backend if preferred_backend is not None else cfg.preferred_backend
+    self.enable_hsv_sanity_check: bool = (
+      cfg.enable_hsv_sanity_check if enable_hsv_sanity_check is None else bool(enable_hsv_sanity_check)
+    )
     self._tl_backend = tl_backend
     self._sl_backend = sl_backend
-    self.enable_hsv_sanity_check = bool(enable_hsv_sanity_check)
 
-    self._tl_runner = self._try_load_runner(Path(tl_model_path), "Stage2-TL") if (tl_model_path and tl_backend is None) else None
-    self._sl_runner = self._try_load_runner(Path(sl_model_path), "Stage2-SL") if (sl_model_path and sl_backend is None) else None
+    # Auto-discover Stage-2 models from models_dir (default /data/media/0/models/) when not explicitly set
+    if eff_auto_discover and eff_models_dir is not None:
+      discovered = discover_stage2_models(eff_models_dir)
+      if eff_tl_path is None and tl_backend is None:
+        eff_tl_path = discovered["tl"]
+      if eff_sl_path is None and sl_backend is None:
+        eff_sl_path = discovered["sl"]
+
+    self.tl_model_path: Path | None = Path(eff_tl_path) if eff_tl_path is not None else None
+    self.sl_model_path: Path | None = Path(eff_sl_path) if eff_sl_path is not None else None
+    self.config = Stage2Config(
+      tl_model_path=self.tl_model_path,
+      sl_model_path=self.sl_model_path,
+      models_dir=eff_models_dir,
+      auto_discover=eff_auto_discover,
+      tl_input_hw=self.tl_input_hw,
+      sl_input_hw=self.sl_input_hw,
+      tl_min_confidence=self.tl_min_confidence,
+      sl_min_confidence=self.sl_min_confidence,
+      crop_pad_ratio=self.crop_pad_ratio,
+      intra_op_threads=self.intra_op_threads,
+      inter_op_threads=self.inter_op_threads,
+      preferred_backend=self.preferred_backend,
+      enable_hsv_sanity_check=self.enable_hsv_sanity_check,
+    )
+
+    self._tl_runner = (
+      self._try_load_runner(self.tl_model_path, "Stage2-TL")
+      if (self.tl_model_path is not None and tl_backend is None)
+      else None
+    )
+    self._sl_runner = (
+      self._try_load_runner(self.sl_model_path, "Stage2-SL")
+      if (self.sl_model_path is not None and sl_backend is None)
+      else None
+    )
     # Keep `_tl_session` / `_sl_session` aliases for backwards-compatible introspection
     self._tl_session: Any = self._tl_runner
     self._sl_session: Any = self._sl_runner
+    self.tl_model_loaded: bool = self._tl_runner is not None
+    self.sl_model_loaded: bool = self._sl_runner is not None
     self.tl_backend_name: str = "custom" if tl_backend is not None else (
       self._tl_runner.backend_name if self._tl_runner is not None else "hsv_fallback"
     )
     self.sl_backend_name: str = "custom" if sl_backend is not None else (
       self._sl_runner.backend_name if self._sl_runner is not None else "none"
     )
+
+  @property
+  def has_speed_limit_classifier(self) -> bool:
+    return self._sl_backend is not None or self._sl_runner is not None
 
   def _try_load_runner(self, path: Path, stage_label: str) -> _CpuOnnxRunner | None:
     runner, _, _ = _load_cpu_onnx_runner(
@@ -883,22 +1132,25 @@ class Stage2CropClassifier:
     return exps / np.maximum(np.sum(exps), 1e-12)
 
   def classify_traffic_light(self, raw_crop: np.ndarray) -> tuple[TrafficLightState, float]:
-    """Classify traffic-light state with optional ONNX model + mandatory HSV safety sanity check."""
+    """Classify traffic-light state + arrows via Stage-2 ONNX with `< 0.55` HSV fallback & red safety check."""
     hsv_state, hsv_conf, hsv_scores = analyze_traffic_light_hsv(raw_crop)
 
     pred_state: TrafficLightState | None = None
     pred_conf: float = 0.0
 
     if self._tl_backend is not None:
-      pred_state, pred_conf = self._tl_backend(raw_crop)
+      b_state, b_conf = self._tl_backend(raw_crop)
+      if float(b_conf) >= self.tl_min_confidence:
+        pred_state, pred_conf = b_state, float(b_conf)
     elif self._tl_runner is not None:
       raw_logits = self._tl_runner.run(raw_crop, self.tl_input_hw)
       if raw_logits is not None:
         probs = self._softmax(raw_logits.ravel())
         best_idx = int(np.argmax(probs))
-        if 0 <= best_idx < len(STAGE2_TRAFFIC_LIGHT_CLASSES):
+        best_prob = float(probs[best_idx])
+        if best_prob >= self.tl_min_confidence and 0 <= best_idx < len(STAGE2_TRAFFIC_LIGHT_CLASSES):
           pred_state = _TL_NAME_TO_ENUM.get(STAGE2_TRAFFIC_LIGHT_CLASSES[best_idx], TrafficLightState.UNKNOWN)
-          pred_conf = float(probs[best_idx])
+          pred_conf = best_prob
 
     if pred_state is None:
       return hsv_state, hsv_conf
@@ -917,9 +1169,11 @@ class Stage2CropClassifier:
     return pred_state, pred_conf
 
   def classify_speed_limit(self, raw_crop: np.ndarray) -> tuple[int, float]:
-    """Classify US MUTCD speed-limit sign (mph) from a raw full-resolution crop."""
+    """Classify US MUTCD speed-limit sign (mph) from a raw full-resolution crop (`conf >= 0.65`)."""
     if self._sl_backend is not None:
-      return self._sl_backend(raw_crop)
+      mph, conf = self._sl_backend(raw_crop)
+      conf_f = float(conf)
+      return (int(mph), conf_f) if (int(mph) > 0 and conf_f >= self.sl_min_confidence) else (0, conf_f)
     if self._sl_runner is None:
       return 0, 0.0
 
@@ -928,8 +1182,19 @@ class Stage2CropClassifier:
       return 0, 0.0
     probs = self._softmax(raw_logits.ravel())
     best_idx = int(np.argmax(probs))
-    if 0 <= best_idx < len(STAGE2_SPEED_LIMIT_CLASSES_MPH):
-      return int(STAGE2_SPEED_LIMIT_CLASSES_MPH[best_idx]), float(probs[best_idx])
+    best_prob = float(probs[best_idx])
+
+    # Standard 14-class output: (0, 15, 20, ..., 75); also gracefully supports legacy 13-class (15..75)
+    classes = (
+      STAGE2_SPEED_LIMIT_CLASSES_MPH[1:]
+      if probs.size == (len(STAGE2_SPEED_LIMIT_CLASSES_MPH) - 1)
+      else STAGE2_SPEED_LIMIT_CLASSES_MPH
+    )
+    if 0 <= best_idx < len(classes):
+      mph = int(classes[best_idx])
+      if mph > 0 and best_prob >= self.sl_min_confidence:
+        return mph, best_prob
+      return 0, best_prob
     return 0, 0.0
 
   def refine_detections(self, full_rgb: np.ndarray, raw_detections: list[RawDetection]) -> list[RawDetection]:
@@ -942,13 +1207,13 @@ class Stage2CropClassifier:
           if state != TrafficLightState.UNKNOWN or det.light_state == TrafficLightState.UNKNOWN:
             det.light_state = state
             det.light_confidence = conf
-      elif det.cls == "speed_limit_sign":
+      elif det.cls in ("speed_limit_sign", "speed_limit"):
         mph, conf = self.classify_speed_limit(raw_crop)
-        if mph > 0 and conf >= 0.45:
+        if mph > 0 and conf >= self.sl_min_confidence:
           det.speed_limit_mph = mph
       elif det.cls == "vehicle_rear":
         if not det.brake_lights_on:
-          det.brake_lights_on = detect_brake_lights_hsv(raw_crop)
+          det.brake_lights_on = detect_vehicle_brake_lights(raw_crop)
     return raw_detections
 
 
@@ -958,6 +1223,7 @@ class TrackerConfig:
   frame_height: int = DEFAULT_FRAME_HEIGHT
   focal_length_px: float | None = None
   stop_sign_size_m: float = MUTCD_STOP_SIGN_SIZE_M
+  stop_ahead_size_m: float = MUTCD_STOP_AHEAD_SIZE_M
   traffic_light_height_m: float = MUTCD_TRAFFIC_LIGHT_HEIGHT_M
   speed_limit_height_m: float = MUTCD_SPEED_LIMIT_HEIGHT_M
   vehicle_width_m: float = TYPICAL_VEHICLE_REAR_WIDTH_M
@@ -967,6 +1233,7 @@ class TrackerConfig:
   conf_ema_alpha: float = 0.40
   dist_ema_alpha: float = 0.45
   rate_ema_alpha: float = 0.45
+  rate_window_s: float = 0.50
   forward_cone_half_width_m: float = 8.5
   forward_cone_half_angle_deg: float = 22.0
   right_of_path_min_lateral_m: float = -0.6
@@ -1018,6 +1285,7 @@ class _TrackState:
   prev_box_size_px: float
   coasting_s: float = 0.0
   last_observed_ts: float = 0.0
+  obs_history: list[tuple[float, float, float]] = field(default_factory=list)
 
 
 class MultiFrameTracker:
@@ -1053,12 +1321,15 @@ class MultiFrameTracker:
       # for a front-facing octagon bw == bh, yielding exact 0.75 * f_px / bh.
       obs_px = bh if (0.60 <= (bw / bh) <= 1.45) else math.sqrt(bw * bh)
       dist = (self.config.stop_sign_size_m * f) / max(obs_px, 1.0)
+    elif cls == "stop_ahead_w3_1":
+      obs_px = bh if (0.60 <= (bw / bh) <= 1.45) else math.sqrt(bw * bh)
+      dist = (self.config.stop_ahead_size_m * f) / max(obs_px, 1.0)
     elif cls == "traffic_light":
       obs_px = bh if bh >= bw else bw
       dist = (self.config.traffic_light_height_m * f) / max(obs_px, 1.0)
     elif cls == "vehicle_rear":
       dist = (self.config.vehicle_width_m * f) / max(bw, 1.0)
-    elif cls == "speed_limit_sign":
+    elif cls in ("speed_limit_sign", "speed_limit"):
       dist = (self.config.speed_limit_height_m * f) / max(bh, 1.0)
     else:
       return -1.0
@@ -1189,23 +1460,39 @@ class MultiFrameTracker:
       raw_size = self._box_size_px(det.cls, det.bbox_px)
 
       prev_dist = tr.distance_m
-      prev_size = tr.prev_box_size_px
-      eff_dt = max(0.02, timestamp_s - tr.last_timestamp_s)
+      # Append un-lagged raw observation to short sliding window for accurate rate estimation
+      # (avoids the 1/dist_ema_alpha inflation when differentiating lagged EMA distance vs raw_dist)
+      tr.obs_history.append((timestamp_s, raw_dist, raw_size))
+      cutoff_ts = timestamp_s - max(0.15, float(self.config.rate_window_s))
+      while len(tr.obs_history) > 2 and tr.obs_history[0][0] < cutoff_ts:
+        tr.obs_history.pop(0)
+      if len(tr.obs_history) > 8:
+        tr.obs_history = tr.obs_history[-8:]
+
+      ref_ts, ref_dist, ref_size = tr.obs_history[0]
+      win_dt = timestamp_s - ref_ts
 
       if raw_dist > 0.0 and prev_dist > 0.0:
-        inst_closing = (prev_dist - raw_dist) / eff_dt
-        tr.closing_rate_mps = (
-          self.config.rate_ema_alpha * inst_closing + (1.0 - self.config.rate_ema_alpha) * tr.closing_rate_mps
-        )
+        if win_dt >= 0.02 and ref_dist > 0.0:
+          inst_closing = (ref_dist - raw_dist) / win_dt
+          if tr.hits == 1:
+            tr.closing_rate_mps = inst_closing
+          else:
+            tr.closing_rate_mps = (
+              self.config.rate_ema_alpha * inst_closing + (1.0 - self.config.rate_ema_alpha) * tr.closing_rate_mps
+            )
         tr.distance_m = self.config.dist_ema_alpha * raw_dist + (1.0 - self.config.dist_ema_alpha) * prev_dist
       elif raw_dist > 0.0:
         tr.distance_m = raw_dist
 
-      if prev_size > 0.0:
-        inst_growth = (raw_size - prev_size) / max(prev_size * eff_dt, 1e-6)
-        tr.bbox_growth_rate = (
-          self.config.rate_ema_alpha * inst_growth + (1.0 - self.config.rate_ema_alpha) * tr.bbox_growth_rate
-        )
+      if win_dt >= 0.02 and ref_size > 0.0:
+        inst_growth = (raw_size - ref_size) / max(ref_size * win_dt, 1e-6)
+        if tr.hits == 1:
+          tr.bbox_growth_rate = inst_growth
+        else:
+          tr.bbox_growth_rate = (
+            self.config.rate_ema_alpha * inst_growth + (1.0 - self.config.rate_ema_alpha) * tr.bbox_growth_rate
+          )
 
       tr.bbox_px = det.bbox_px
       tr.bbox_norm = det.bbox_norm
@@ -1263,6 +1550,7 @@ class MultiFrameTracker:
         prev_box_size_px=self._box_size_px(det.cls, det.bbox_px),
         coasting_s=0.0,
         last_observed_ts=timestamp_s,
+        obs_history=[(timestamp_s, dist, self._box_size_px(det.cls, det.bbox_px))],
       )
 
     # Age, close-range FOV-exit coast, and prune unmatched tracks
@@ -1311,14 +1599,14 @@ class MultiFrameTracker:
         and v_ego >= self.config.min_speed_for_receding_filter_mps
         and tr.bbox_growth_rate < self.config.receding_growth_threshold
         and tr.closing_rate_mps < -0.5
-        and tr.cls in ("stop_sign", "traffic_light", "speed_limit_sign")
+        and tr.cls in ("stop_sign", "stop_ahead_w3_1", "traffic_light", "speed_limit_sign", "speed_limit")
       ):
         continue
 
       outputs.append(VisionDetection(
         track_id=tr.track_id,
         cls=tr.cls,
-        stop_kind=VISION_CLASS_TO_STOP_KIND.get(tr.cls, StopKind.NONE),
+        stop_kind=_resolve_stop_kind(tr.cls),
         light_state=tr.light_state,
         confidence=tr.confidence,
         light_confidence=tr.light_confidence,
@@ -1718,6 +2006,14 @@ class SignVisionPipeline:
     self.watchdog = watchdog or ComputeWatchdog()
     self._last_detections: list[VisionDetection] = []
     self._last_status: WatchdogStatus = WatchdogStatus()
+    self._last_visibility_flags: dict[str, bool] = {"snow_glare": False, "wet_glare": False}
+
+    if (
+      self.stage1.config.active_classes is None
+      and self.stage1.config.phase >= 2
+      and self.stage2.has_speed_limit_classifier
+    ):
+      self.stage1.config.include_speed_limit = True
 
     if apply_isolation:
       self.watchdog.apply_cpu_isolation()
@@ -1730,9 +2026,14 @@ class SignVisionPipeline:
   def last_status(self) -> WatchdogStatus:
     return self._last_status
 
+  @property
+  def last_visibility_flags(self) -> dict[str, bool]:
+    return dict(self._last_visibility_flags)
+
   def reset(self) -> None:
     self.tracker.reset()
     self._last_detections = []
+    self._last_visibility_flags = {"snow_glare": False, "wet_glare": False}
 
   def process_frame(
     self,
@@ -1761,6 +2062,7 @@ class SignVisionPipeline:
     self.watchdog.mark_frame_started(ts)
     t0 = time.perf_counter()
 
+    self._last_visibility_flags = estimate_frame_visibility_flags(rgb_frame)
     crop_rgb, crop_meta = self.cropper.crop(rgb_frame)
     self.cropper.frame_width = crop_meta.frame_w
     self.cropper.frame_height = crop_meta.frame_h
@@ -1892,6 +2194,27 @@ class VisionIpcRunner:
     return dets, status, (rgb if return_frame else None)
 
 
+def _is_valid_drawable_box(bbox_px: Sequence[float], frame_w: int, frame_h: int) -> bool:
+  """Return False for zero-area, non-finite, off-screen, or clamped/degenerate `(0, 0)` boxes."""
+  if len(bbox_px) < 4:
+    return False
+  x1, y1, x2, y2 = (float(bbox_px[0]), float(bbox_px[1]), float(bbox_px[2]), float(bbox_px[3]))
+  if not (math.isfinite(x1) and math.isfinite(y1) and math.isfinite(x2) and math.isfinite(y2)):
+    return False
+  if x2 <= x1 or y2 <= y1:
+    return False
+  if x2 <= 0.0 or y2 <= 0.0 or x1 >= float(frame_w) or y1 >= float(frame_h):
+    return False
+  # Guard against degenerate/clamped boxes stuck at (0, 0) (e.g., close-range FOV-exit dead-reckoning)
+  if x1 <= 1.0 and y1 <= 1.0 and x2 <= 2.0 and y2 <= 2.0:
+    return False
+  cx1 = max(0.0, min(float(frame_w), x1))
+  cy1 = max(0.0, min(float(frame_h), y1))
+  cx2 = max(0.0, min(float(frame_w), x2))
+  cy2 = max(0.0, min(float(frame_h), y2))
+  return (cx2 - cx1) >= 1.0 and (cy2 - cy1) >= 1.0
+
+
 def render_annotated_frame(
   rgb_frame: np.ndarray,
   detections: Sequence[VisionDetection],
@@ -1903,6 +2226,8 @@ def render_annotated_frame(
   h, w = out.shape[:2]
 
   def _draw_rect(x1: int, y1: int, x2: int, y2: int, color: tuple[int, int, int], thickness: int = 2) -> None:
+    if x2 <= x1 or y2 <= y1 or x2 <= 0 or y2 <= 0 or x1 >= w or y1 >= h:
+      return
     rx1 = max(0, min(w - 1, x1))
     ry1 = max(0, min(h - 1, y1))
     rx2 = max(rx1 + 1, min(w - 1, x2))
@@ -1917,8 +2242,14 @@ def render_annotated_frame(
     _draw_rect(crop_meta.roi_x1, crop_meta.roi_y1, crop_meta.roi_x2, crop_meta.roi_y2, (70, 130, 180), thickness=2)
 
   for det in detections:
+    if not _is_valid_drawable_box(det.bbox_px, w, h):
+      continue
     if det.cls == "stop_sign":
       color = (235, 55, 55)
+    elif det.cls == "stop_ahead_w3_1":
+      color = (250, 205, 30)
+    elif det.cls in ("speed_limit", "speed_limit_sign"):
+      color = (230, 240, 255)
     elif det.cls == "traffic_light":
       if det.light_state in (TrafficLightState.RED, TrafficLightState.RED_LEFT):
         color = (240, 40, 40)
@@ -1928,6 +2259,8 @@ def render_annotated_frame(
         color = (50, 220, 90)
       else:
         color = (200, 200, 200)
+    elif det.cls == "vehicle_rear" and det.brake_lights_on:
+      color = (255, 60, 80)
     else:
       color = (240, 160, 40)
     _draw_rect(int(det.bbox_px[0]), int(det.bbox_px[1]), int(det.bbox_px[2]), int(det.bbox_px[3]), color, thickness=3)

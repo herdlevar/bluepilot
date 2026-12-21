@@ -29,6 +29,8 @@ STAGE1_MUTCD_CLASSES: tuple[str, ...] = (
   "pedestrian",
   "crosswalk",
   "rr_crossing",
+  "stop_ahead_w3_1",
+  "speed_limit",
 )
 
 STAGE2_TRAFFIC_LIGHT_CLASSES: tuple[str, ...] = (
@@ -38,11 +40,17 @@ STAGE2_TRAFFIC_LIGHT_CLASSES: tuple[str, ...] = (
   "GREEN",
   "RED_LEFT",
   "GREEN_LEFT",
+  "UNKNOWN",
 )
 
 STAGE2_SPEED_LIMIT_CLASSES_MPH: tuple[int, ...] = (
-  15, 20, 25, 30, 35, 40, 45, 50, 55, 60, 65, 70, 75,
+  0, 15, 20, 25, 30, 35, 40, 45, 50, 55, 60, 65, 70, 75,
 )
+
+# Canonical Stage-2 FP32 ONNX artifact filenames (opset 12, cv2.dnn + onnxruntime compatible)
+DEFAULT_STAGE2_TL_MODEL_NAME: str = "stage2_tl_32x64_fp32.onnx"
+DEFAULT_STAGE2_SL_MODEL_NAME: str = "stage2_sl_48x48_fp32.onnx"
+DEFAULT_STAGE2_ONNX_OPSET: int = 12
 
 # Verified live Snapdragon 845 (comma four / AGNOS 16) cv2.dnn CPU presets:
 # - 192x384: ~178.9 ms on offroad Silver cores (~64 ms / 15+ Hz onroad on Gold cores)
@@ -50,13 +58,29 @@ STAGE2_SPEED_LIMIT_CLASSES_MPH: tuple[int, ...] = (
 COMMA4_STAGE1_INPUT_HW: tuple[int, int] = (192, 384)
 COMMA4_FAST_STAGE1_INPUT_HW: tuple[int, int] = (160, 320)
 DEFAULT_STAGE1_INPUT_HW: tuple[int, int] = COMMA4_STAGE1_INPUT_HW
-DEFAULT_STAGE2_TL_INPUT_HW: tuple[int, int] = (64, 64)
-DEFAULT_STAGE2_SL_INPUT_HW: tuple[int, int] = (64, 64)
+DEFAULT_STAGE2_TL_INPUT_HW: tuple[int, int] = (64, 32)
+DEFAULT_STAGE2_SL_INPUT_HW: tuple[int, int] = (48, 48)
 
 # Watchdog latency budgets matching vision_daemon.ComputeWatchdog
 BUDGET_FULL_10HZ_MS: float = 100.0
 BUDGET_THROTTLE_MS: float = 180.0
 BUDGET_DISABLE_MS: float = 250.0
+BUDGET_STAGE2_MS: float = 5.0
+
+_STAGE_ALIAS_GROUPS: tuple[frozenset[str], ...] = (
+  frozenset({"stage1", "stage1_detector"}),
+  frozenset({"stage2_tl", "stage2_traffic_light"}),
+  frozenset({"stage2_sl", "stage2_speed_limit"}),
+)
+
+
+def _stage_matches(a: str, b: str) -> bool:
+  if a == b:
+    return True
+  for group in _STAGE_ALIAS_GROUPS:
+    if a in group and b in group:
+      return True
+  return False
 
 
 @dataclass
@@ -91,7 +115,18 @@ class ModelManifest:
     for entry in self.artifacts:
       if entry.stage == stage:
         return entry
+    for entry in self.artifacts:
+      if _stage_matches(entry.stage, stage):
+        return entry
     return None
+
+  def upsert_artifact(self, entry: ModelArtifactEntry) -> None:
+    """Insert or replace the artifact matching `entry.stage` (respecting stage1/stage2_tl/stage2_sl aliases)."""
+    for idx, existing in enumerate(self.artifacts):
+      if _stage_matches(existing.stage, entry.stage):
+        self.artifacts[idx] = entry
+        return
+    self.artifacts.append(entry)
 
   def to_dict(self) -> dict[str, Any]:
     return {
@@ -169,6 +204,28 @@ class QuantizationAccuracyReport:
   max_abs_diff: float
 
 
+@dataclass
+class Stage2ValidationResult:
+  """Comprehensive compatibility report for a Stage-2 ONNX crop classifier."""
+  model_path: str
+  task: str
+  ok: bool
+  opset_version: int | None = None
+  opset_ok: bool = False
+  input_shape: list[int] = field(default_factory=list)
+  input_shape_ok: bool = False
+  output_shape: list[int] = field(default_factory=list)
+  num_classes_ok: bool = False
+  ort_ok: bool = False
+  ort_error: str = ""
+  cv2_dnn_ok: bool = False
+  cv2_dnn_error: str = ""
+  max_backend_diff: float = 0.0
+  size_bytes: int = 0
+  sha256: str = ""
+  error: str = ""
+
+
 def compute_sha256(path: Path, chunk_size: int = 1024 * 1024) -> str:
   """Compute lowercase hex SHA256 digest of a file."""
   digest = hashlib.sha256()
@@ -217,6 +274,47 @@ def create_manifest_entry(
   )
 
 
+def create_stage2_manifest_entry(
+  model_path: Path,
+  task: str,
+  *,
+  base_dir: Path | None = None,
+  architecture: str = "stage2_tinynet",
+  precision: str = "fp32",
+  expected_latency_ms_cpu: float = 0.0,
+  notes: str = "",
+) -> ModelArtifactEntry:
+  """Create a verified manifest entry for a Stage-2 traffic-light (`stage2_tl`) or speed-limit (`stage2_sl`) model."""
+  norm_task = task.strip().lower()
+  if norm_task in ("tl", "stage2_tl", "traffic_light", "stage2_traffic_light"):
+    return create_manifest_entry(
+      model_path,
+      name="maverick_stage2_tl_fp32",
+      stage="stage2_tl",
+      architecture=architecture,
+      precision=precision,
+      input_shape=[1, 3, DEFAULT_STAGE2_TL_INPUT_HW[0], DEFAULT_STAGE2_TL_INPUT_HW[1]],
+      classes=list(STAGE2_TRAFFIC_LIGHT_CLASSES),
+      base_dir=base_dir,
+      expected_latency_ms_cpu=expected_latency_ms_cpu,
+      notes=notes or "High-resolution raw crop traffic-light + turn-arrow classifier (7 classes, opset 12).",
+    )
+  if norm_task in ("sl", "stage2_sl", "speed_limit", "stage2_speed_limit"):
+    return create_manifest_entry(
+      model_path,
+      name="maverick_stage2_sl_fp32",
+      stage="stage2_sl",
+      architecture=architecture,
+      precision=precision,
+      input_shape=[1, 3, DEFAULT_STAGE2_SL_INPUT_HW[0], DEFAULT_STAGE2_SL_INPUT_HW[1]],
+      classes=["NONE" if v == 0 else f"MPH_{v}" for v in STAGE2_SPEED_LIMIT_CLASSES_MPH],
+      base_dir=base_dir,
+      expected_latency_ms_cpu=expected_latency_ms_cpu,
+      notes=notes or "High-resolution US MUTCD speed-limit sign classifier (14 classes incl. NONE, opset 12).",
+    )
+  raise ValueError(f"Unsupported Stage-2 task '{task}'. Expected 'stage2_tl' or 'stage2_sl'.")
+
+
 def default_maverick_manifest_template() -> ModelManifest:
   """Return a starter manifest schema for Maverick Anticipate Phase 1-3 models."""
   now_utc = datetime.now(tz=UTC).strftime("%Y-%m-%dT%H:%M:%SZ")
@@ -239,30 +337,30 @@ def default_maverick_manifest_template() -> ModelManifest:
         notes="US MUTCD narrow-cam horizon detector (192x384 SD845 preset; ~64 ms onroad Gold cores, ~179 ms offroad Silver).",
       ),
       ModelArtifactEntry(
-        name="maverick_stage2_tl_int8",
-        stage="stage2_traffic_light",
-        architecture="mobilenetv3_small",
-        precision="int8_static",
-        relative_path="stage2_traffic_light_64x64_int8.onnx",
+        name="maverick_stage2_tl_fp32",
+        stage="stage2_tl",
+        architecture="stage2_tinynet",
+        precision="fp32",
+        relative_path=DEFAULT_STAGE2_TL_MODEL_NAME,
         input_shape=[1, 3, DEFAULT_STAGE2_TL_INPUT_HW[0], DEFAULT_STAGE2_TL_INPUT_HW[1]],
         classes=list(STAGE2_TRAFFIC_LIGHT_CLASSES),
         sha256="",
         size_bytes=0,
-        expected_latency_ms_cpu=6.0,
-        notes="High-resolution raw crop traffic light state classifier (6 classes).",
+        expected_latency_ms_cpu=2.5,
+        notes="High-resolution raw crop traffic light & turn-arrow classifier (7 classes, 32x64 RGB, opset 12).",
       ),
       ModelArtifactEntry(
-        name="maverick_stage2_speedlimit_int8",
-        stage="stage2_speed_limit",
-        architecture="mobilenetv3_small",
-        precision="int8_static",
-        relative_path="stage2_speed_limit_64x64_int8.onnx",
+        name="maverick_stage2_sl_fp32",
+        stage="stage2_sl",
+        architecture="stage2_tinynet",
+        precision="fp32",
+        relative_path=DEFAULT_STAGE2_SL_MODEL_NAME,
         input_shape=[1, 3, DEFAULT_STAGE2_SL_INPUT_HW[0], DEFAULT_STAGE2_SL_INPUT_HW[1]],
-        classes=[f"MPH_{v}" for v in STAGE2_SPEED_LIMIT_CLASSES_MPH],
+        classes=["NONE" if v == 0 else f"MPH_{v}" for v in STAGE2_SPEED_LIMIT_CLASSES_MPH],
         sha256="",
         size_bytes=0,
-        expected_latency_ms_cpu=6.0,
-        notes="High-resolution US MUTCD white rectangular speed limit classifier (Phase 3).",
+        expected_latency_ms_cpu=2.5,
+        notes="High-resolution US MUTCD white rectangular speed limit classifier (14 classes incl. NONE, 48x48 RGB, opset 12).",
       ),
     ],
   )
@@ -679,6 +777,229 @@ def compare_fp32_vs_int8_accuracy(
   )
 
 
+def benchmark_cv2_dnn_cpu(
+  model_path: Path,
+  *,
+  input_shape: tuple[int, int, int, int] = (1, 3, DEFAULT_STAGE2_TL_INPUT_HW[0], DEFAULT_STAGE2_TL_INPUT_HW[1]),
+  warmup_runs: int = 10,
+  bench_runs: int = 50,
+  intra_threads: int = 2,
+  seed: int = 7,
+) -> BenchmarkResult:
+  """Benchmark strictly CPU OpenCV DNN (`cv2.dnn`) inference latency for comma four parity."""
+  path = Path(model_path)
+  if not path.is_file():
+    raise FileNotFoundError(f"ONNX model not found: {path}")
+
+  try:
+    import cv2  # type: ignore[import-not-found]
+  except ImportError as exc:
+    raise RuntimeError("opencv-python is not installed; cannot benchmark cv2.dnn.") from exc
+
+  if hasattr(cv2, "setNumThreads"):
+    cv2.setNumThreads(int(intra_threads))
+  net = cv2.dnn.readNetFromONNX(str(path))
+  net.setPreferableBackend(cv2.dnn.DNN_BACKEND_OPENCV)
+  net.setPreferableTarget(cv2.dnn.DNN_TARGET_CPU)
+
+  rng = np.random.default_rng(seed)
+  dummy = rng.uniform(0.0, 1.0, size=input_shape).astype(np.float32)
+
+  for _ in range(max(0, warmup_runs)):
+    net.setInput(dummy)
+    net.forward()
+
+  latencies_ms: list[float] = []
+  for _ in range(max(1, bench_runs)):
+    t0 = time.perf_counter()
+    net.setInput(dummy)
+    net.forward()
+    latencies_ms.append((time.perf_counter() - t0) * 1000.0)
+
+  arr = np.asarray(latencies_ms, dtype=np.float64)
+  mean_ms = float(np.mean(arr))
+  p95_ms = float(np.percentile(arr, 95))
+  return BenchmarkResult(
+    model_path=str(path),
+    provider="OpenCVDNN_CPU",
+    input_shape=tuple(int(x) for x in input_shape),
+    intra_threads=intra_threads,
+    inter_threads=1,
+    warmup_runs=warmup_runs,
+    bench_runs=bench_runs,
+    mean_ms=mean_ms,
+    median_ms=float(np.median(arr)),
+    p95_ms=p95_ms,
+    p99_ms=float(np.percentile(arr, 99)),
+    min_ms=float(np.min(arr)),
+    max_ms=float(np.max(arr)),
+    fps=1000.0 / max(mean_ms, 1e-6),
+    fits_10hz_budget=p95_ms <= BUDGET_FULL_10HZ_MS,
+    fits_throttle_budget=p95_ms <= BUDGET_THROTTLE_MS,
+  )
+
+
+def validate_stage2_onnx(
+  model_path: Path,
+  *,
+  task: str = "",
+  expected_input_hw: tuple[int, int] | None = None,
+  expected_num_classes: int | None = None,
+  expected_opset: int = DEFAULT_STAGE2_ONNX_OPSET,
+  require_ort: bool = True,
+  require_cv2_dnn: bool = True,
+  max_size_bytes: int = 5 * 1024 * 1024,
+  max_backend_diff_tol: float = 1e-3,
+  intra_threads: int = 2,
+  inter_threads: int = 1,
+) -> Stage2ValidationResult:
+  """Validate a Stage-2 ONNX classifier for opset 12, static `(1, 3, H, W)` shape, `onnxruntime`, and `cv2.dnn`."""
+  path = Path(model_path)
+  norm_task = task.strip().lower()
+  if not norm_task:
+    fname = path.name.lower()
+    if "sl" in fname or "speed" in fname:
+      norm_task = "stage2_sl"
+    else:
+      norm_task = "stage2_tl"
+
+  if expected_input_hw is None:
+    expected_input_hw = DEFAULT_STAGE2_SL_INPUT_HW if norm_task in ("sl", "stage2_sl", "speed_limit") else DEFAULT_STAGE2_TL_INPUT_HW
+  if expected_num_classes is None:
+    expected_num_classes = (
+      len(STAGE2_SPEED_LIMIT_CLASSES_MPH)
+      if norm_task in ("sl", "stage2_sl", "speed_limit")
+      else len(STAGE2_TRAFFIC_LIGHT_CLASSES)
+    )
+
+  exp_shape = [1, 3, int(expected_input_hw[0]), int(expected_input_hw[1])]
+  result = Stage2ValidationResult(model_path=str(path), task=norm_task, ok=False)
+
+  if not path.is_file():
+    result.error = f"Stage-2 ONNX file not found: {path}"
+    return result
+
+  result.size_bytes = path.stat().st_size
+  if result.size_bytes <= 0:
+    result.error = "Stage-2 ONNX file is empty"
+    return result
+  result.sha256 = compute_sha256(path)
+
+  errors: list[str] = []
+  if max_size_bytes > 0 and result.size_bytes > max_size_bytes:
+    errors.append(f"size_bytes={result.size_bytes} exceeds max {max_size_bytes}")
+
+  # 1. Inspect ONNX graph opset & static input tensor dimensions (when `onnx` is installed)
+  try:
+    import onnx  # type: ignore[import-not-found]
+    model_proto = onnx.load(str(path))
+    onnx.checker.check_model(model_proto)
+
+    opsets = [int(op.version) for op in model_proto.opset_import if op.domain in ("", "ai.onnx")]
+    if opsets:
+      result.opset_version = opsets[0]
+      result.opset_ok = result.opset_version == int(expected_opset)
+      if not result.opset_ok:
+        errors.append(f"opset={result.opset_version}, expected {expected_opset}")
+    else:
+      errors.append("missing ai.onnx opset_import")
+
+    if model_proto.graph.input:
+      tensor_type = model_proto.graph.input[0].type.tensor_type
+      dims: list[int] = []
+      static_ok = True
+      for d in tensor_type.shape.dim:
+        if d.dim_param or d.dim_value <= 0:
+          static_ok = False
+          dims.append(-1)
+        else:
+          dims.append(int(d.dim_value))
+      result.input_shape = dims
+      result.input_shape_ok = static_ok and dims == exp_shape
+      if not result.input_shape_ok:
+        errors.append(f"input_shape={dims}, expected static {exp_shape}")
+    else:
+      errors.append("ONNX graph has no inputs")
+  except ImportError:
+    # Allow validation on target devices without `onnx` package by inferring shape from ORT/cv2.dnn
+    result.opset_ok = True
+  except Exception as exc:
+    errors.append(f"onnx check failed: {exc}")
+
+  rng = np.random.default_rng(123)
+  dummy = rng.uniform(0.0, 1.0, size=tuple(exp_shape)).astype(np.float32)
+
+  # 2. Verify ONNX Runtime CPUExecutionProvider load & inference
+  out_ort: np.ndarray | None = None
+  try:
+    sess = create_cpu_ort_session(path, intra_threads=intra_threads, inter_threads=inter_threads)
+    in_meta = sess.get_inputs()[0]
+    ort_shape = [int(d) if isinstance(d, int) and d > 0 else -1 for d in in_meta.shape]
+    if not result.input_shape:
+      result.input_shape = ort_shape
+      result.input_shape_ok = ort_shape == exp_shape
+      if not result.input_shape_ok:
+        errors.append(f"ort input_shape={ort_shape}, expected {exp_shape}")
+    raw_ort = sess.run(None, {in_meta.name: dummy})[0]
+    out_ort = np.asarray(raw_ort, dtype=np.float32)
+    if out_ort.ndim != 2 or out_ort.shape != (1, int(expected_num_classes)) or not np.all(np.isfinite(out_ort)):
+      result.ort_error = f"unexpected ort output shape={list(out_ort.shape)} or non-finite values"
+      errors.append(result.ort_error)
+    else:
+      result.ort_ok = True
+      result.output_shape = [int(x) for x in out_ort.shape]
+      result.num_classes_ok = True
+  except Exception as exc:
+    result.ort_error = str(exc)
+    if require_ort:
+      errors.append(f"onnxruntime failed: {exc}")
+
+  # 3. Verify OpenCV DNN CPU load & inference (critical for AGNOS comma four!)
+  out_cv2: np.ndarray | None = None
+  try:
+    import cv2  # type: ignore[import-not-found]
+    if hasattr(cv2, "setNumThreads"):
+      cv2.setNumThreads(int(intra_threads))
+    net = cv2.dnn.readNetFromONNX(str(path))
+    net.setPreferableBackend(cv2.dnn.DNN_BACKEND_OPENCV)
+    net.setPreferableTarget(cv2.dnn.DNN_TARGET_CPU)
+    net.setInput(dummy)
+    raw_cv2 = net.forward()
+    out_cv2 = np.asarray(raw_cv2, dtype=np.float32)
+    if out_cv2.ndim != 2 or out_cv2.shape != (1, int(expected_num_classes)) or not np.all(np.isfinite(out_cv2)):
+      result.cv2_dnn_error = f"unexpected cv2.dnn output shape={list(out_cv2.shape)} or non-finite values"
+      errors.append(result.cv2_dnn_error)
+    else:
+      result.cv2_dnn_ok = True
+      if not result.output_shape:
+        result.output_shape = [int(x) for x in out_cv2.shape]
+        result.num_classes_ok = True
+      if not result.input_shape:
+        result.input_shape = list(exp_shape)
+        result.input_shape_ok = True
+  except Exception as exc:
+    result.cv2_dnn_error = str(exc)
+    if require_cv2_dnn:
+      errors.append(f"cv2.dnn failed: {exc}")
+
+  # 4. Cross-check numerical parity between ONNX Runtime and OpenCV DNN
+  if out_ort is not None and out_cv2 is not None and out_ort.shape == out_cv2.shape:
+    result.max_backend_diff = float(np.max(np.abs(out_ort - out_cv2)))
+    if result.max_backend_diff > float(max_backend_diff_tol):
+      errors.append(f"ort vs cv2.dnn diff {result.max_backend_diff:.6f} > tol {max_backend_diff_tol}")
+
+  result.error = "; ".join(errors)
+  result.ok = (
+    not errors
+    and result.opset_ok
+    and result.input_shape_ok
+    and result.num_classes_ok
+    and (result.ort_ok or not require_ort)
+    and (result.cv2_dnn_ok or not require_cv2_dnn)
+  )
+  return result
+
+
 def _build_arg_parser() -> argparse.ArgumentParser:
   parser = argparse.ArgumentParser(
     prog="model_tools",
@@ -719,6 +1040,11 @@ def _build_arg_parser() -> argparse.ArgumentParser:
   p_mv = sub.add_parser("manifest-verify", help="Verify SHA256 hashes of all models in model_manifest.json")
   p_mv.add_argument("--manifest", type=Path, required=True)
   p_mv.add_argument("--base-dir", type=Path, default=None)
+
+  p_v2 = sub.add_parser("validate-stage2", help="Validate a Stage-2 ONNX classifier for opset 12, static shape, ORT, and cv2.dnn")
+  p_v2.add_argument("--model", type=Path, required=True)
+  p_v2.add_argument("--task", choices=("stage2_tl", "stage2_sl", "tl", "sl"), default="stage2_tl")
+  p_v2.add_argument("--opset", type=int, default=DEFAULT_STAGE2_ONNX_OPSET)
 
   return parser
 
@@ -773,6 +1099,11 @@ def main(argv: Sequence[str] | None = None) -> int:
     report = verify_manifest(args.manifest, base_dir=args.base_dir)
     print(json.dumps(asdict(report), indent=2))
     return 0 if report.ok else 1
+
+  if args.command == "validate-stage2":
+    val = validate_stage2_onnx(args.model, task=args.task, expected_opset=args.opset)
+    print(json.dumps(asdict(val), indent=2))
+    return 0 if val.ok else 1
 
   return 1
 

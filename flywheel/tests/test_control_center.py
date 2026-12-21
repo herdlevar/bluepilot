@@ -245,6 +245,17 @@ class TestFlywheelControlCenter(unittest.TestCase):
       "/api/health",
       "voltageSvg",
       "NEVER auto-deployed",
+      "nr200 RTX 4060 Teacher",
+      "PC RTX 5080 Trainer",
+      "192.168.86.58:8095",
+      "nr200.local:8095",
+      "100.73.208.174:8095",
+      "data-train-task=\"stage1\"",
+      "data-train-task=\"stage2_tl\"",
+      "data-train-task=\"stage2_sl\"",
+      "data-train-task=\"all\"",
+      "/api/train/jobs",
+      "/api/workers",
     ):
       self.assertIn(marker, html)
 
@@ -508,6 +519,111 @@ class TestFlywheelControlCenter(unittest.TestCase):
     # Invalid split -> 400
     st, _, _ = _request(self.center.port, "GET", "/api/dataset/approved?split=bogus")
     self.assertEqual(st, 400)
+
+  def test_dual_gpu_train_jobs_and_workers_endpoints(self) -> None:
+    # 1. Worker heartbeats (RTX 4060 Teacher + RTX 5080 Trainer)
+    st_bad, _, _ = _request(self.center.port, "POST", "/api/workers/heartbeat", {"hostname": "missing-id"})
+    self.assertEqual(st_bad, 400)
+
+    st, _, raw = _request(
+      self.center.port,
+      "POST",
+      "/api/workers/heartbeat",
+      {
+        "worker_id": "nr200-rtx4060-teacher",
+        "hostname": "nr200",
+        "gpu_name": "NVIDIA GeForce RTX 4060",
+        "status": "idle",
+        "meta": {"total_labeled": 5},
+      },
+    )
+    self.assertEqual(st, 200)
+    self.assertTrue(json.loads(raw.decode("utf-8"))["ok"])
+
+    st, _, _ = _request(
+      self.center.port,
+      "POST",
+      "/api/workers/heartbeat",
+      {
+        "worker_id": "pc-rtx5080-trainer",
+        "hostname": "gaming-pc",
+        "gpu_name": "NVIDIA GeForce RTX 5080",
+        "status": "idle",
+      },
+    )
+    self.assertEqual(st, 200)
+
+    st, _, raw = _request(self.center.port, "GET", "/api/workers")
+    self.assertEqual(st, 200)
+    workers = json.loads(raw.decode("utf-8"))["workers"]
+    self.assertEqual(len(workers), 2)
+    self.assertTrue(all(w["online"] for w in workers))
+
+    # 2. Enqueue train jobs via POST /api/train/jobs
+    st_inv, _, _ = _request(self.center.port, "POST", "/api/train/jobs", {"task": "invalid"})
+    self.assertEqual(st_inv, 400)
+
+    st, _, raw = _request(
+      self.center.port,
+      "POST",
+      "/api/train/jobs",
+      {"task": "stage2_tl", "requested_by": "ui", "force_now": True},
+    )
+    self.assertEqual(st, 201)
+    created = json.loads(raw.decode("utf-8"))
+    self.assertTrue(created["ok"])
+    job_id = created["job_id"]
+
+    # List via GET /api/train/jobs
+    st, _, raw = _request(self.center.port, "GET", "/api/train/jobs")
+    self.assertEqual(st, 200)
+    jobs_list = json.loads(raw.decode("utf-8"))["jobs"]
+    self.assertEqual(len(jobs_list), 1)
+    self.assertEqual(jobs_list[0]["status"], "queued")
+
+    # Claim via GET /api/train/jobs/next
+    st, _, raw = _request(self.center.port, "GET", "/api/train/jobs/next?worker_id=pc-rtx5080-trainer")
+    self.assertEqual(st, 200)
+    claimed = json.loads(raw.decode("utf-8"))["job"]
+    self.assertIsNotNone(claimed)
+    self.assertEqual(claimed["job_id"], job_id)
+    self.assertEqual(claimed["status"], "running")
+
+    # Empty queue returns job=None
+    st, _, raw = _request(self.center.port, "GET", "/api/train/jobs/next?worker_id=pc-rtx5080-trainer")
+    self.assertEqual(st, 200)
+    self.assertIsNone(json.loads(raw.decode("utf-8"))["job"])
+
+    # Heartbeat progress update
+    st, _, raw = _request(
+      self.center.port,
+      "POST",
+      f"/api/train/jobs/{job_id}/heartbeat",
+      {"progress_pct": 55.0, "stage_label": "training_stage2_tl", "metrics": {"epoch": 5}},
+    )
+    self.assertEqual(st, 200)
+    hb = json.loads(raw.decode("utf-8"))["job"]
+    self.assertAlmostEqual(hb["progress_pct"], 55.0)
+    self.assertEqual(hb["stage_label"], "training_stage2_tl")
+
+    # Complete job
+    st, _, raw = _request(
+      self.center.port,
+      "POST",
+      f"/api/train/jobs/{job_id}/complete",
+      {"status": "succeeded", "stage_label": "completed", "metrics": {"val_acc": 0.98}},
+    )
+    self.assertEqual(st, 200)
+    done = json.loads(raw.decode("utf-8"))["job"]
+    self.assertEqual(done["status"], "succeeded")
+    self.assertEqual(done["progress_pct"], 100.0)
+    self.assertAlmostEqual(done["metrics"]["val_acc"], 0.98)
+
+    # Unknown job complete / invalid status -> 404 / 400
+    st_404, _, _ = _request(self.center.port, "POST", "/api/train/jobs/missing-id/complete", {"status": "succeeded"})
+    self.assertEqual(st_404, 404)
+    st_400, _, _ = _request(self.center.port, "POST", f"/api/train/jobs/{job_id}/complete", {"status": "bogus"})
+    self.assertEqual(st_400, 400)
 
 
 if __name__ == "__main__":

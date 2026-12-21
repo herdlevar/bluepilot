@@ -15,6 +15,7 @@ from __future__ import annotations
 import argparse
 from collections.abc import Callable
 from dataclasses import is_dataclass
+from datetime import datetime, timezone
 from http import HTTPStatus
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 import importlib
@@ -35,12 +36,16 @@ from flywheel.storage import (
   FlywheelDB,
   VALID_REVIEW_SPLITS,
   VALID_REVIEW_STATUSES,
+  VALID_TRAIN_COMPLETE_STATUSES,
+  VALID_TRAIN_JOB_STATUSES,
+  VALID_TRAIN_TASKS,
   ensure_directories,
   utc_now_iso,
 )
 
 DEFAULT_CONTROL_CENTER_HOST = "127.0.0.1"
 DEFAULT_CONTROL_CENTER_PORT = 8095
+WORKER_ONLINE_TTL_S = 180.0
 MAX_JSON_BODY_BYTES = 1_048_576  # 1 MiB
 ALLOWED_MEDIA_EXTS = frozenset({".png", ".jpg", ".jpeg", ".webp", ".bmp"})
 
@@ -479,6 +484,19 @@ th{color:var(--muted);text-transform:uppercase;font-size:11px}
   background:#1c1917;border:1px solid #b45309;color:#fde68a;border-radius:9px;
   padding:8px 12px;font-size:12px;font-weight:600;
 }
+.fleet-bar{
+  display:grid;grid-template-columns:1fr;gap:10px;
+  background:var(--panel);border:1px solid var(--border);border-radius:12px;padding:10px 14px;
+}
+@media(min-width:860px){.fleet-bar{grid-template-columns:1fr 1fr auto;align-items:center}}
+.fleet-node{display:grid;gap:4px;background:var(--panel2);border:1px solid var(--border);border-radius:9px;padding:8px 10px}
+.fleet-top{display:flex;align-items:center;justify-content:space-between;gap:8px;font-size:12px;font-weight:700}
+.url-badges{display:flex;flex-wrap:wrap;gap:6px;align-items:center}
+.url-badge{
+  background:#0c1929;color:#7dd3fc;border:1px solid #1e3a5f;border-radius:999px;
+  padding:4px 9px;font-size:11px;font-family:Consolas,monospace;cursor:pointer;font-weight:600;
+}
+.url-badge:hover{border-color:var(--accent);color:#e0f2fe}
 .toast{
   position:fixed;right:16px;bottom:16px;background:#0c2d48;color:#e0f2fe;
   border:1px solid var(--accent);border-radius:9px;padding:8px 14px;font-size:13px;
@@ -492,13 +510,37 @@ th{color:var(--muted);text-transform:uppercase;font-size:11px}
   <div class="topbar">
     <div class="brand">
       <span>Maverick Flywheel Control Center</span>
-      <small>localhost:8095 · Zero-CDN Offline UI</small>
+      <small>nr200:8095 · Dual-GPU v2 · Zero-CDN Offline UI</small>
     </div>
     <div class="status-row">
       <span id="hdrPending" class="pill p-info">Pending: --</span>
       <span id="hdrModel" class="pill">Model: --</span>
       <span id="hdrVolt" class="pill">12V: --</span>
       <span id="hdrGpu" class="pill">RTX 5080: --</span>
+    </div>
+  </div>
+
+  <!-- DUAL-GPU FLEET STATUS & ACCESS URL QUICK-COPY BAR -->
+  <div class="fleet-bar" id="fleetBar">
+    <div class="fleet-node">
+      <div class="fleet-top">
+        <span>nr200 RTX 4060 Teacher</span>
+        <span id="fleet4060Pill" class="pill">OFFLINE</span>
+      </div>
+      <div id="fleet4060Meta" class="muted" style="font-size:11px">Waiting for nr200-rtx4060-teacher heartbeat…</div>
+    </div>
+    <div class="fleet-node">
+      <div class="fleet-top">
+        <span>PC RTX 5080 Trainer</span>
+        <span id="fleet5080Pill" class="pill">OFFLINE</span>
+      </div>
+      <div id="fleet5080Meta" class="muted" style="font-size:11px">Waiting for pc-rtx5080-trainer heartbeat…</div>
+      <div class="bar-track" style="height:6px"><div id="fleet5080Bar" class="bar-fill" style="width:0%"></div></div>
+    </div>
+    <div class="url-badges" title="Click any badge to copy Control Center URL">
+      <button class="url-badge" data-copy-host="192.168.86.58:8095" type="button">192.168.86.58:8095</button>
+      <button class="url-badge" data-copy-host="nr200.local:8095" type="button">nr200.local:8095</button>
+      <button class="url-badge" data-copy-host="100.73.208.174:8095" type="button">100.73.208.174:8095</button>
     </div>
   </div>
 
@@ -562,6 +604,31 @@ th{color:var(--muted);text-transform:uppercase;font-size:11px}
 
   <!-- TAB 2: MODELS & REPLAY GATES -->
   <section id="tab-models" class="tab-panel">
+    <div class="card">
+      <div class="card-h">
+        <span>1-Click Train Now on RTX 5080 (Outbound Poll &amp; Night Owl 00:30–06:30 PT)</span>
+        <span id="trainQueuePill" class="pill p-info">Queue: 0</span>
+      </div>
+      <div class="toolbar">
+        <button class="btn btn-ok" data-train-task="stage1" type="button">Stage-1 YOLO11n</button>
+        <button class="btn btn-accent" data-train-task="stage2_tl" type="button">Stage-2 Turn Arrows</button>
+        <button class="btn btn-accent" data-train-task="stage2_sl" type="button">Stage-2 Speed Limits</button>
+        <button class="btn btn-warn" data-train-task="all" type="button">Train All</button>
+        <button id="refreshTrainJobsBtn" class="btn" type="button">Refresh Fleet</button>
+      </div>
+      <div style="overflow-x:auto">
+        <table>
+          <thead>
+            <tr>
+              <th>Job ID</th><th>Task</th><th>Status</th><th>Worker</th>
+              <th>Progress</th><th>Stage</th><th>Metrics / Error</th>
+            </tr>
+          </thead>
+          <tbody id="trainJobsBody"><tr><td colspan="7" class="muted">No RTX 5080 training jobs queued yet</td></tr></tbody>
+        </table>
+      </div>
+    </div>
+
     <div class="card">
       <div class="card-h">
         <span>Student Fine-Tuning &amp; Device Promotion</span>
@@ -668,11 +735,11 @@ th{color:var(--muted);text-transform:uppercase;font-size:11px}
           <div class="kv"><div class="k">Archived / Pruned</div><div id="hArch" class="v">0 / 0</div></div>
         </div>
         <div>
-          <div class="card-h"><span id="hotDiskLbl">Hot SSD (D:\MaverickPilot)</span><span id="hotDiskVal">--</span></div>
+          <div class="card-h"><span id="hotDiskLbl">Hot Storage (F:\MaverickPilot / Y:\MaverickPilot)</span><span id="hotDiskVal">--</span></div>
           <div class="bar-track" style="margin-top:4px"><div id="hotDiskBar" class="bar-fill" style="width:0%"></div></div>
         </div>
         <div>
-          <div class="card-h"><span id="coldDiskLbl">Cold Archive (Z:\MaverickPilot\routes)</span><span id="coldDiskVal">--</span></div>
+          <div class="card-h"><span id="coldDiskLbl">Cold Archive (E:\MaverickPilot\routes / Z:\MaverickPilot\routes)</span><span id="coldDiskVal">--</span></div>
           <div class="bar-track" style="margin-top:4px"><div id="coldDiskBar" class="bar-fill" style="width:0%"></div></div>
         </div>
       </div>
@@ -905,6 +972,107 @@ th{color:var(--muted);text-transform:uppercase;font-size:11px}
   });
   document.getElementById("refreshJobsBtn").onclick = () => loadModels();
 
+  async function enqueueTrainJob(task){
+    try {
+      const res = await api("/api/train/jobs", {
+        method: "POST",
+        headers: {"Content-Type": "application/json"},
+        body: JSON.stringify({task: task, requested_by: "ui", force_now: true})
+      });
+      showToast("Queued RTX 5080 job: " + task + " (" + res.job_id + ")");
+      await loadFleetAndTrainJobs();
+    } catch (err) {
+      showToast("Train queue error: " + err.message);
+    }
+  }
+
+  document.querySelectorAll("[data-train-task]").forEach(btn => {
+    btn.onclick = () => enqueueTrainJob(btn.dataset.trainTask);
+  });
+  document.getElementById("refreshTrainJobsBtn").onclick = () => loadFleetAndTrainJobs();
+
+  document.querySelectorAll("[data-copy-host]").forEach(btn => {
+    btn.onclick = async () => {
+      const url = window.location.protocol + "//" + btn.dataset.copyHost;
+      try {
+        await navigator.clipboard.writeText(url);
+        showToast("Copied " + url);
+      } catch (_e) {
+        showToast("URL: " + url);
+      }
+    };
+  });
+
+  function renderFleetBar(workers, trainJobs){
+    const list = workers || [];
+    const w4060 = list.find(w => (w.worker_id || "").includes("4060") || (w.worker_id || "").includes("teacher"));
+    const w5080 = list.find(w => (w.worker_id || "").includes("5080") || (w.worker_id || "").includes("trainer"));
+
+    const p4 = document.getElementById("fleet4060Pill");
+    const m4 = document.getElementById("fleet4060Meta");
+    if (w4060) {
+      const on = Boolean(w4060.online);
+      p4.textContent = on ? String(w4060.status || "ONLINE").toUpperCase() : "OFFLINE";
+      p4.className = "pill " + (on ? (w4060.status === "error" ? "p-bad" : "p-ok") : "p-warn");
+      const age = w4060.age_s != null ? Math.round(w4060.age_s) + "s ago" : w4060.last_seen_at;
+      m4.textContent = (w4060.gpu_name || "RTX 4060") + " · " + (w4060.hostname || "nr200") + " · seen " + age;
+    } else {
+      p4.textContent = "OFFLINE";
+      p4.className = "pill";
+      m4.textContent = "No nr200-rtx4060-teacher heartbeat yet";
+    }
+
+    const p5 = document.getElementById("fleet5080Pill");
+    const m5 = document.getElementById("fleet5080Meta");
+    const b5 = document.getElementById("fleet5080Bar");
+    const activeJob = (trainJobs || []).find(j => j.status === "running");
+    if (w5080) {
+      const on = Boolean(w5080.online);
+      p5.textContent = on ? String(w5080.status || "ONLINE").toUpperCase() : "OFFLINE";
+      p5.className = "pill " + (on ? (w5080.status === "error" ? "p-bad" : (w5080.status === "deferred" ? "p-warn" : "p-ok")) : "p-warn");
+      const age = w5080.age_s != null ? Math.round(w5080.age_s) + "s ago" : w5080.last_seen_at;
+      const pct = activeJob ? Number(activeJob.progress_pct || 0) : Number((w5080.meta || {}).progress_pct || 0);
+      const stage = activeJob ? (" · " + activeJob.task + " (" + activeJob.stage_label + " " + Math.round(pct) + "%)") : "";
+      m5.textContent = (w5080.gpu_name || "RTX 5080") + " · " + (w5080.hostname || "gaming-pc") + " · seen " + age + stage;
+      b5.style.width = Math.max(0, Math.min(100, pct)) + "%";
+    } else {
+      p5.textContent = "OFFLINE";
+      p5.className = "pill";
+      m5.textContent = "No pc-rtx5080-trainer heartbeat yet";
+      b5.style.width = "0%";
+    }
+  }
+
+  function renderTrainJobs(jobs){
+    const list = jobs || [];
+    const activeCnt = list.filter(j => j.status === "queued" || j.status === "running").length;
+    document.getElementById("trainQueuePill").textContent = "Active / Queued: " + activeCnt;
+    const tbody = document.getElementById("trainJobsBody");
+    if (!list.length) {
+      tbody.innerHTML = '<tr><td colspan="7" class="muted">No RTX 5080 training jobs queued yet</td></tr>';
+      return;
+    }
+    tbody.innerHTML = list.map(j => {
+      const cls = j.status === "succeeded" ? "p-ok" : j.status === "failed" ? "p-bad" : (j.status === "running" ? "p-purple" : "p-info");
+      const pct = Math.max(0, Math.min(100, Number(j.progress_pct || 0)));
+      const detail = j.error ? esc(j.error) : esc(JSON.stringify(j.metrics || {}));
+      return "<tr><td><code>" + esc(j.job_id) + "</code></td><td><strong>" + esc(j.task) + "</strong></td><td>" +
+        '<span class="pill ' + cls + '">' + esc(j.status) + "</span></td><td>" + esc(j.worker_id || "--") + "</td><td>" +
+        Math.round(pct) + '%<div class="bar-track" style="height:5px;margin-top:2px"><div class="bar-fill" style="width:' +
+        pct + '%"></div></div></td><td>' + esc(j.stage_label || "--") + "</td><td>" + detail + "</td></tr>";
+    }).join("");
+  }
+
+  async function loadFleetAndTrainJobs(){
+    try {
+      const [wData, jData] = await Promise.all([api("/api/workers"), api("/api/train/jobs")]);
+      renderFleetBar(wData.workers, jData.jobs);
+      renderTrainJobs(jData.jobs);
+    } catch (_err) {
+      // ignore transient poll errors
+    }
+  }
+
   function renderJobs(jobs){
     const tbody = document.getElementById("jobsBody");
     if (!jobs || !jobs.length) {
@@ -1085,12 +1253,14 @@ th{color:var(--muted);text-transform:uppercase;font-size:11px}
   }
 
   function refreshTab(tab){
+    loadFleetAndTrainJobs();
     if (tab === "review") loadReview();
     else if (tab === "models") loadModels();
     else if (tab === "sync") loadSync();
     else if (tab === "health") loadHealth();
   }
 
+  loadFleetAndTrainJobs();
   loadReview();
   loadModels();
   loadHealth();
@@ -1221,6 +1391,29 @@ class _ControlCenterHandler(BaseHTTPRequestHandler):
       self._send_json(HTTPStatus.OK, cc.get_models_payload())
       return
 
+    if route == "/api/train/jobs":
+      status_filter = qs.get("status", [None])[0]
+      if status_filter is not None and status_filter not in VALID_TRAIN_JOB_STATUSES:
+        self._send_json(HTTPStatus.BAD_REQUEST, {"ok": False, "error": f"invalid status: {status_filter}"})
+        return
+      try:
+        limit = max(1, min(200, int(qs.get("limit", ["50"])[0])))
+      except ValueError:
+        limit = 50
+      self._send_json(HTTPStatus.OK, cc.get_train_jobs_payload(status=status_filter, limit=limit))
+      return
+
+    if route == "/api/train/jobs/next":
+      worker_id = str(qs.get("worker_id", ["pc-rtx5080-trainer"])[0]).strip() or "pc-rtx5080-trainer"
+      raw_tasks = qs.get("tasks", [None])[0]
+      allowed_tasks = [t.strip() for t in raw_tasks.split(",") if t.strip()] if raw_tasks else None
+      self._send_json(HTTPStatus.OK, cc.claim_next_train_job_payload(worker_id=worker_id, allowed_tasks=allowed_tasks))
+      return
+
+    if route == "/api/workers":
+      self._send_json(HTTPStatus.OK, cc.get_workers_payload())
+      return
+
     if route == "/api/dataset/approved":
       split_filter = qs.get("split", [None])[0]
       if split_filter is not None and split_filter not in VALID_REVIEW_SPLITS:
@@ -1270,6 +1463,38 @@ class _ControlCenterHandler(BaseHTTPRequestHandler):
     # POST /api/models/register (remote RTX 5080 trainer registers ONNX without touching SQLite over SMB)
     if route == "/api/models/register":
       status_code, payload = cc.register_model(body)
+      self._send_json(status_code, payload)
+      return
+
+    # POST /api/train/jobs (1-click UI or Night Owl enqueue for RTX 5080 worker)
+    if route == "/api/train/jobs":
+      status_code, payload = cc.enqueue_train_job(body)
+      self._send_json(status_code, payload)
+      return
+
+    # POST /api/train/jobs/<id>/heartbeat
+    if route.startswith("/api/train/jobs/") and route.endswith("/heartbeat"):
+      job_id = unquote(route[len("/api/train/jobs/"):-len("/heartbeat")])
+      if not job_id or "/" in job_id:
+        self._send_json(HTTPStatus.BAD_REQUEST, {"ok": False, "error": "invalid job_id"})
+        return
+      status_code, payload = cc.heartbeat_train_job(job_id, body)
+      self._send_json(status_code, payload)
+      return
+
+    # POST /api/train/jobs/<id>/complete
+    if route.startswith("/api/train/jobs/") and route.endswith("/complete"):
+      job_id = unquote(route[len("/api/train/jobs/"):-len("/complete")])
+      if not job_id or "/" in job_id:
+        self._send_json(HTTPStatus.BAD_REQUEST, {"ok": False, "error": "invalid job_id"})
+        return
+      status_code, payload = cc.complete_train_job(job_id, body)
+      self._send_json(status_code, payload)
+      return
+
+    # POST /api/workers/heartbeat (Dual-GPU fleet heartbeat from nr200 RTX 4060 or PC RTX 5080)
+    if route == "/api/workers/heartbeat":
+      status_code, payload = cc.record_worker_heartbeat(body)
       self._send_json(status_code, payload)
       return
 
@@ -1419,7 +1644,127 @@ class FlywheelControlCenter:
       "ready_for_retrain": usable >= int(self.cfg.min_approved_for_retrain),
       "gpu": self.gpu_guard.get_gpu_status(),
       "jobs": self.jobs.list_jobs(limit=20),
+      "train_jobs": self.db.list_train_jobs(limit=30),
+      "workers": self._enriched_workers(),
     }
+
+  def _enriched_workers(self) -> list[dict[str, Any]]:
+    now = datetime.now(timezone.utc)
+    out: list[dict[str, Any]] = []
+    for row in self.db.list_workers(limit=50):
+      item = dict(row)
+      age_s: float | None = None
+      online = False
+      raw_ts = item.get("last_seen_at")
+      if isinstance(raw_ts, str) and raw_ts:
+        try:
+          seen_dt = datetime.fromisoformat(raw_ts.replace("Z", "+00:00"))
+          if seen_dt.tzinfo is None:
+            seen_dt = seen_dt.replace(tzinfo=timezone.utc)
+          age_s = max(0.0, round((now - seen_dt).total_seconds(), 1))
+          online = age_s <= WORKER_ONLINE_TTL_S
+        except ValueError:
+          age_s = None
+      item["age_s"] = age_s
+      item["online"] = online
+      out.append(item)
+    return out
+
+  def enqueue_train_job(self, body: dict[str, Any]) -> tuple[HTTPStatus, dict[str, Any]]:
+    task = str(body.get("task", "all")).strip()
+    if task not in VALID_TRAIN_TASKS:
+      return HTTPStatus.BAD_REQUEST, {
+        "ok": False,
+        "error": f"invalid task: {task!r} (expected one of {sorted(VALID_TRAIN_TASKS)})",
+      }
+    requested_by = str(body.get("requested_by", "ui")).strip() or "ui"
+    force_now = bool(body.get("force_now", False))
+    job = self.db.enqueue_train_job(task=task, requested_by=requested_by, force_now=force_now)
+    return HTTPStatus.CREATED, {"ok": True, "job_id": job["job_id"], "job": job}
+
+  def get_train_jobs_payload(self, *, status: str | None = None, limit: int = 50) -> dict[str, Any]:
+    return {
+      "ok": True,
+      "jobs": self.db.list_train_jobs(status=status, limit=limit),
+      "workers": self._enriched_workers(),
+    }
+
+  def claim_next_train_job_payload(
+    self,
+    *,
+    worker_id: str,
+    allowed_tasks: list[str] | None = None,
+  ) -> dict[str, Any]:
+    job = self.db.claim_next_train_job(worker_id, allowed_tasks=allowed_tasks)
+    return {"ok": True, "job": job}
+
+  def heartbeat_train_job(self, job_id: str, body: dict[str, Any]) -> tuple[HTTPStatus, dict[str, Any]]:
+    progress_raw = body.get("progress_pct")
+    progress_pct: float | None = None
+    if progress_raw is not None:
+      try:
+        progress_pct = float(progress_raw)
+      except (TypeError, ValueError):
+        return HTTPStatus.BAD_REQUEST, {"ok": False, "error": "progress_pct must be numeric"}
+    stage_label = body.get("stage_label")
+    metrics = body.get("metrics")
+    if metrics is not None and not isinstance(metrics, dict):
+      return HTTPStatus.BAD_REQUEST, {"ok": False, "error": "metrics must be a JSON object"}
+    worker_id = body.get("worker_id")
+    updated = self.db.update_train_job_progress(
+      job_id,
+      progress_pct=progress_pct,
+      stage_label=str(stage_label) if stage_label is not None else None,
+      metrics=metrics,
+      worker_id=str(worker_id) if worker_id is not None else None,
+    )
+    if updated is None:
+      return HTTPStatus.NOT_FOUND, {"ok": False, "error": f"train job not found: {job_id}"}
+    return HTTPStatus.OK, {"ok": True, "job": updated}
+
+  def complete_train_job(self, job_id: str, body: dict[str, Any]) -> tuple[HTTPStatus, dict[str, Any]]:
+    status = str(body.get("status", "succeeded")).strip()
+    if status not in VALID_TRAIN_COMPLETE_STATUSES:
+      return HTTPStatus.BAD_REQUEST, {
+        "ok": False,
+        "error": f"invalid completion status: {status!r} (expected succeeded|failed|cancelled)",
+      }
+    metrics = body.get("metrics")
+    if metrics is not None and not isinstance(metrics, dict):
+      return HTTPStatus.BAD_REQUEST, {"ok": False, "error": "metrics must be a JSON object"}
+    error = body.get("error")
+    stage_label = body.get("stage_label")
+    updated = self.db.complete_train_job(
+      job_id,
+      status=status,
+      metrics=metrics,
+      error=str(error) if error is not None else None,
+      stage_label=str(stage_label) if stage_label is not None else None,
+    )
+    if updated is None:
+      return HTTPStatus.NOT_FOUND, {"ok": False, "error": f"train job not found: {job_id}"}
+    return HTTPStatus.OK, {"ok": True, "job": updated}
+
+  def record_worker_heartbeat(self, body: dict[str, Any]) -> tuple[HTTPStatus, dict[str, Any]]:
+    worker_id = body.get("worker_id")
+    if not isinstance(worker_id, str) or not worker_id.strip():
+      return HTTPStatus.BAD_REQUEST, {"ok": False, "error": "worker_id must be a non-empty string"}
+    meta = body.get("meta")
+    if meta is not None and not isinstance(meta, dict):
+      return HTTPStatus.BAD_REQUEST, {"ok": False, "error": "meta must be a JSON object"}
+    current_job_id = body.get("current_job_id")
+    worker = self.db.upsert_worker_heartbeat(
+      worker_id.strip(),
+      hostname=str(body.get("hostname", "")),
+      gpu_name=str(body.get("gpu_name", "")),
+      status=str(body.get("status", "idle")),
+      current_job_id=str(current_job_id) if current_job_id is not None else None,
+      meta=meta,
+    )
+    return HTTPStatus.OK, {"ok": True, "worker": worker}
+
+  def get_workers_payload(self) -> dict[str, Any]:
+    return {"ok": True, "workers": self._enriched_workers()}
 
   def register_model(self, body: dict[str, Any]) -> tuple[HTTPStatus, dict[str, Any]]:
     """Validate and register a newly trained ONNX model version over HTTP (no SMB SQLite)."""
@@ -1531,6 +1876,8 @@ class FlywheelControlCenter:
         "cold": self._disk_usage_fn(self.cfg.cold_routes_root),
       },
       "gpu": self.gpu_guard.get_gpu_status(),
+      "workers": self._enriched_workers(),
+      "train_jobs": self.db.list_train_jobs(limit=20),
       "config": {
         "comma_ip": self.cfg.comma_ip,
         "min_pull_voltage_v": self.cfg.min_pull_voltage_v,
@@ -1538,6 +1885,9 @@ class FlywheelControlCenter:
         "hot_root": str(self.cfg.hot_root),
         "cold_routes_root": str(self.cfg.cold_routes_root),
         "control_center_port": self.port,
+        "nr200_url": self.cfg.nr200_url,
+        "nr200_mdns_url": self.cfg.nr200_mdns_url,
+        "nr200_meshnet_url": self.cfg.nr200_meshnet_url,
       },
       "jobs": self.jobs.list_jobs(limit=20),
     }
@@ -1589,7 +1939,7 @@ def main(argv: list[str] | None = None) -> int:
   parser = argparse.ArgumentParser(description="Maverick Flywheel Local Web Control Center (:8095)")
   parser.add_argument("--host", default=DEFAULT_CONTROL_CENTER_HOST, help="Bind address (default 127.0.0.1)")
   parser.add_argument("--port", type=int, default=None, help="HTTP port (default cfg.control_center_port=8095)")
-  parser.add_argument("--hot-root", type=Path, default=None, help="Override hot SSD root (default D:\\MaverickPilot)")
+  parser.add_argument("--hot-root", type=Path, default=None, help="Override hot storage root (default Y:\\MaverickPilot)")
   parser.add_argument("--init-dirs", action="store_true", help="Create Flywheel hot/cold directories before launch")
   args = parser.parse_args(argv)
 

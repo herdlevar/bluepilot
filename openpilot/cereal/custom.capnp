@@ -731,6 +731,14 @@ struct AnticipateState @0xa4f1eb3323f5f582 {
   reason @21 :Text;
   curveVTargetMps @22 :Float32;
   curveActive @23 :Bool;
+  weatherTier @24 :UInt8;
+  weatherShadowLatched @25 :Bool;
+  regenHeadroom @26 :Float32;
+  hvSocPerc @27 :Float32;
+  speedLimitMph @28 :UInt16;
+  speedLimitTargetMps @29 :Float32;
+  greenLightReady @30 :Bool;
+  queueLoomingActive @31 :Bool;
 
   enum State {
     clear @0;
@@ -749,6 +757,8 @@ struct AnticipateState @0xa4f1eb3323f5f582 {
     railwayCrossing @4;
     pedestrianCrossing @5;
     stoppedVehicle @6;
+    stopAhead @7;
+    speedLimit @8;
   }
 
   enum TrafficLightState {
@@ -773,6 +783,7 @@ struct AnticipateState @0xa4f1eb3323f5f582 {
     holdChime @2;
     yellowCommitWarn @3;
     watchdogDegraded @4;
+    greenLightChime @5;
   }
 }
 # End BluePilot

@@ -30,8 +30,11 @@ from flywheel.hard_case_miner import (
   REASON_BORDERLINE_HARD_NEG,
   REASON_GAS_OVERRIDE,
   REASON_OSM_HIT_VISION_MISS,
+  REASON_REGEN_CEILING_FRICTION,
   REASON_UNMAPPED_VISION_HIT,
+  REASON_WEATHER_SLIP_EVENT,
   REASON_YELLOW_TRANSITION,
+  VALID_MINE_REASONS,
   _write_minimal_png,
   resolve_osm_index_path,
   resolve_stage1_model_path,
@@ -564,6 +567,65 @@ class TestHardCaseMiner(unittest.TestCase):
         self.assertGreaterEqual(summary.reason_counts.get(REASON_OSM_HIT_VISION_MISS, 0), 1)
         self.assertTrue((cfg.cold_routes_root / seg_id / "telemetry.jsonl").is_file())
         self.assertFalse(seg_dir.exists())
+
+  def test_mines_regen_ceiling_friction_and_weather_slip_events(self) -> None:
+    self.assertIn(REASON_REGEN_CEILING_FRICTION, VALID_MINE_REASONS)
+    self.assertIn(REASON_WEATHER_SLIP_EVENT, VALID_MINE_REASONS)
+    with tempfile.TemporaryDirectory() as td:
+      tmp = Path(td)
+      cfg = _make_cfg(tmp)
+      ensure_directories(cfg, include_cold=True)
+      seg_id = "0000037b--v2-triggers--0"
+      seg_dir = cfg.inbox_dir / seg_id
+      seg_dir.mkdir(parents=True, exist_ok=True)
+      (seg_dir / "rlog.zst").write_bytes(b"stub")
+
+      f_regen = ReplayFrame(
+        frame_idx=0,
+        timestamp_s=0.0,
+        rgb_frame=np.full((32, 48, 3), 120, dtype=np.uint8),
+        ego=EgoState(
+          v_ego_mps=16.0,
+          a_ego_mps2=-2.0,
+          lat=_lat_north(0.0),
+          lon=_REF_LON,
+          brake_pressed=True,
+          hv_soc_perc=74.5,
+          hv_amps_actual=-28.0,
+          hv_power_flow_mode="HYBRID_REGEN",
+          timestamp_s=0.0,
+        ),
+        health=HealthSnapshot(cpu_temp_c=55.0, timestamp_s=0.0),
+      )
+      f_slip = ReplayFrame(
+        frame_idx=1,
+        timestamp_s=5.0,
+        rgb_frame=np.full((32, 48, 3), 120, dtype=np.uint8),
+        ego=EgoState(
+          v_ego_mps=12.0,
+          a_ego_mps2=-1.1,
+          lat=_lat_north(50.0),
+          lon=_REF_LON,
+          esp_active=False,
+          wheel_slip_mps=1.8,
+          timestamp_s=5.0,
+        ),
+        map_anchors=[MapAnchor(node_id=88, lat=_lat_north(120.0), lon=_REF_LON, kind=StopKind.STOP_SIGN, d_map_m=70.0)],
+        health=HealthSnapshot(cpu_temp_c=55.0, timestamp_s=5.0),
+      )
+
+      with FlywheelDB(cfg.db_path) as db:
+        miner = HardCaseMiner(
+          db,
+          cfg,
+          miner_cfg=MinerConfig(clip_cooldown_s=1.0, prune_inbox=True),
+          pipeline=_ScriptedPipeline({}),  # type: ignore[arg-type]
+          frame_loader_fn=lambda _: iter([f_regen, f_slip]),
+        )
+        summary = miner.mine_segment(seg_dir, voltage_mv=12540)
+        self.assertEqual(summary.status, "archived")
+        self.assertGreaterEqual(summary.reason_counts.get(REASON_REGEN_CEILING_FRICTION, 0), 1)
+        self.assertGreaterEqual(summary.reason_counts.get(REASON_WEATHER_SLIP_EVENT, 0), 1)
 
 
 if __name__ == "__main__":

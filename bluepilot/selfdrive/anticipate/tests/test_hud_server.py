@@ -25,6 +25,7 @@ from bluepilot.selfdrive.anticipate.types import (
   VisionDetection,
   WatchdogMode,
   WatchdogStatus,
+  WeatherTier,
 )
 
 
@@ -89,6 +90,13 @@ class TestAnticipateHudServer(unittest.TestCase):
       "OSM vs Vision Distance",
       "Active Detections",
       "Maverick 12V Smart Power",
+      "weatherBadge",
+      "SNOW SHADOW",
+      "HV SOC",
+      "Headroom",
+      "slBadge",
+      "greenReadyBadge",
+      "QUEUE LOOMING",
     ):
       self.assertIn(marker, html)
 
@@ -200,6 +208,59 @@ class TestAnticipateHudServer(unittest.TestCase):
     self.assertEqual(data["detections"][0]["track_id"], 7)
     self.assertEqual(data["map_anchor"]["node_id"], 987654321)
     self.assertAlmostEqual(data["ego"]["v_ego_mps"], 13.5, places=2)
+
+  def test_api_state_exposes_v2_weather_hv_speed_limit_green_and_queue_fields(self) -> None:
+    decision = AnticipateDecision(
+      valid=True,
+      enabled=True,
+      shadow_mode=True,
+      actuate=False,
+      state=AnticipateStateCode.MAP_PRE_COAST,
+      stop_kind=StopKind.STOPPED_VEHICLE,
+      weather_tier=WeatherTier.SNOW_SHADOW,
+      weather_shadow_latched=True,
+      regen_headroom=0.58,
+      hv_soc_perc=74.5,
+      speed_limit_mph=35,
+      speed_limit_target_mps=40.0 * 0.44704,
+      green_light_ready=True,
+      queue_looming_active=True,
+      audio_cue=AudioCue.GREEN_LIGHT_CHIME,
+    )
+    ego = EgoState(
+      v_ego_mps=16.0,
+      hv_soc_perc=74.5,
+      hv_volt_actual=216.0,
+      hv_amps_actual=-28.5,
+      hv_power_flow_mode="REGEN",
+      speed_limit_offset_mph=5,
+    )
+    det = VisionDetection(
+      track_id=12,
+      cls="speed_limit",
+      stop_kind=StopKind.SPEED_LIMIT,
+      confidence=0.92,
+      distance_m=48.0,
+      speed_limit_mph=35,
+    )
+    self.server.update_state(decision=decision, detections=[det], ego=ego)
+
+    status, _, body = _http_get(self.server.port, "/api/state")
+    self.assertEqual(status, 200)
+    data = json.loads(body.decode("utf-8"))
+    ant = data["anticipate"]
+    self.assertEqual(ant["weather_tier"], int(WeatherTier.SNOW_SHADOW))
+    self.assertEqual(ant["weather_tier_name"], "SNOW_SHADOW")
+    self.assertTrue(ant["weather_shadow_latched"])
+    self.assertAlmostEqual(ant["regen_headroom"], 0.58, places=2)
+    self.assertAlmostEqual(ant["hv_soc_perc"], 74.5, places=1)
+    self.assertEqual(ant["speed_limit_mph"], 35)
+    self.assertAlmostEqual(ant["speed_limit_target_mps"], 40.0 * 0.44704, places=3)
+    self.assertTrue(ant["green_light_ready"])
+    self.assertTrue(ant["queue_looming_active"])
+    self.assertEqual(ant["audio_cue_name"], "GREEN_LIGHT_CHIME")
+    self.assertEqual(data["detections"][0]["speed_limit_mph"], 35)
+    self.assertAlmostEqual(data["ego"]["hv_volt_actual"], 216.0, places=1)
 
   def test_zero_client_idle_gate_skips_jpeg_encoding(self) -> None:
     self.assertFalse(self.server.has_clients())

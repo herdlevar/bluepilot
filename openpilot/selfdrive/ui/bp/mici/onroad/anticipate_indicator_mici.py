@@ -21,6 +21,7 @@ from bluepilot.selfdrive.anticipate.types import (
   StopKind,
   TrafficLightState,
   WatchdogMode,
+  WeatherTier,
 )
 
 if TYPE_CHECKING:
@@ -70,6 +71,18 @@ COLOR_WHITE = (255, 255, 255, 245)
 COLOR_DARK = (15, 20, 28, 240)
 COLOR_SHADOW_BG = (79, 70, 229, 220)
 COLOR_SHADOW_TEXT = (238, 242, 255, 255)
+COLOR_WET_BG = (2, 132, 199, 232)
+COLOR_WET_TEXT = (224, 242, 254, 255)
+COLOR_SNOW_BG = (194, 65, 12, 240)
+COLOR_SNOW_TEXT = (254, 226, 226, 255)
+COLOR_SL_BG = (248, 250, 252, 240)
+COLOR_SL_TEXT = (15, 23, 42, 255)
+COLOR_GO_BG = (22, 163, 74, 242)
+COLOR_GO_TEXT = (240, 253, 244, 255)
+COLOR_QUEUE_BG = (234, 88, 12, 236)
+COLOR_QUEUE_TEXT = (255, 247, 237, 255)
+
+MAX_MICRO_BADGES = 2
 
 OCTAGON_STOP_KINDS = frozenset({
   StopKind.STOP_SIGN,
@@ -103,6 +116,9 @@ AUDIO_CUE_SPECS: dict[AudioCue, AudioCueSpec] = {
   AudioCue.WATCHDOG_DEGRADED: AudioCueSpec(
     AudioCue.WATCHDOG_DEGRADED, "warningSoft", "Vision watchdog degraded/disabled tone", 10.0, 0.80,
   ),
+  AudioCue.GREEN_LIGHT_CHIME: AudioCueSpec(
+    AudioCue.GREEN_LIGHT_CHIME, "promptSingleHigh", "Smart green-light ready chime", 8.0, 0.80,
+  ),
 }
 
 
@@ -113,12 +129,16 @@ class AnticipateAudioCueMapper:
     self._emit_in_shadow = bool(emit_in_shadow)
     self._prev_state: AnticipateStateCode = AnticipateStateCode.CLEAR
     self._prev_watchdog: WatchdogMode = WatchdogMode.FULL_10HZ
+    self._prev_green_ready: bool = False
+    self._prev_weather_shadow_latched: bool = False
     self._last_cue_time: dict[AudioCue, float] = {}
     self._initialized = False
 
   def reset(self) -> None:
     self._prev_state = AnticipateStateCode.CLEAR
     self._prev_watchdog = WatchdogMode.FULL_10HZ
+    self._prev_green_ready = False
+    self._prev_weather_shadow_latched = False
     self._last_cue_time.clear()
     self._initialized = False
 
@@ -148,6 +168,9 @@ class AnticipateAudioCueMapper:
     enabled: bool = True,
     shadow_mode: bool = False,
     timestamp_s: float | None = None,
+    green_light_ready: bool = False,
+    weather_shadow_latched: bool = False,
+    audio_cue: AudioCue | int = AudioCue.NONE,
   ) -> AudioCue:
     """Return the AudioCue to emit for this transition, or AudioCue.NONE."""
     if not enabled:
@@ -157,25 +180,38 @@ class AnticipateAudioCueMapper:
     now_s = time.monotonic() if timestamp_s is None else float(timestamp_s)
     cur_state = _coerce_state(state)
     cur_watchdog = _coerce_watchdog(watchdog_mode)
+    cur_green_ready = bool(green_light_ready)
+    cur_snow_latched = bool(weather_shadow_latched)
+    cur_explicit_cue = _coerce_audio_cue(audio_cue)
 
     if not self._initialized:
       self._initialized = True
       prev_state = AnticipateStateCode.CLEAR
       prev_watchdog = WatchdogMode.FULL_10HZ
+      prev_green_ready = False
+      prev_snow_latched = False
     else:
       prev_state = self._prev_state
       prev_watchdog = self._prev_watchdog
+      prev_green_ready = self._prev_green_ready
+      prev_snow_latched = self._prev_weather_shadow_latched
 
     self._prev_state = cur_state
     self._prev_watchdog = cur_watchdog
+    self._prev_green_ready = cur_green_ready
+    self._prev_weather_shadow_latched = cur_snow_latched
 
     if shadow_mode and not self._emit_in_shadow:
       return AudioCue.NONE
 
     candidate = AudioCue.NONE
-    # Highest priority: vision watchdog dropped to DISABLED.
+    # Highest priority: vision watchdog dropped to DISABLED or weather SNOW_SHADOW latched.
     if cur_watchdog == WatchdogMode.DISABLED and prev_watchdog != WatchdogMode.DISABLED:
       candidate = AudioCue.WATCHDOG_DEGRADED
+    elif cur_snow_latched and not prev_snow_latched:
+      candidate = AudioCue.WATCHDOG_DEGRADED
+    elif (cur_green_ready and not prev_green_ready) or cur_explicit_cue == AudioCue.GREEN_LIGHT_CHIME:
+      candidate = AudioCue.GREEN_LIGHT_CHIME
     elif cur_state != prev_state:
       if cur_state == AnticipateStateCode.YELLOW_COMMIT:
         candidate = AudioCue.YELLOW_COMMIT_WARN
@@ -210,6 +246,9 @@ class AnticipateAudioCueMapper:
       enabled=snap.enabled,
       shadow_mode=snap.shadow_mode,
       timestamp_s=ts if ts > 0.0 else None,
+      green_light_ready=snap.green_light_ready,
+      weather_shadow_latched=snap.weather_shadow_latched,
+      audio_cue=snap.audio_cue,
     )
 
 
@@ -230,9 +269,41 @@ class AnticipateSnapshot:
   confidence: float = 0.0
   a_target_mps2: float = 0.0
   watchdog_mode: WatchdogMode = WatchdogMode.FULL_10HZ
+  audio_cue: AudioCue = AudioCue.NONE
   curve_active: bool = False
   curve_v_target_mps: float = -1.0
   timestamp_s: float = 0.0
+  weather_tier: WeatherTier = WeatherTier.DRY
+  weather_shadow_latched: bool = False
+  regen_headroom: float = 1.0
+  hv_soc_perc: float = -1.0
+  speed_limit_mph: int = 0
+  speed_limit_target_mps: float = -1.0
+  green_light_ready: bool = False
+  queue_looming_active: bool = False
+
+
+@dataclass(frozen=True, slots=True)
+class MicroBadge:
+  """Compact high-contrast micro-badge pill for the 1.9-inch 300 PPI OLED."""
+
+  kind: str  # "go", "snow_shadow", "queue", "wet", "speed_limit"
+  text: str  # "GO!", "SNOW SHADOW", "QUEUE", "WET", "SL 35"
+  bg_rgba: tuple[int, int, int, int]
+  text_rgba: tuple[int, int, int, int]
+  pulse_hz: float = 0.0
+
+
+@dataclass(frozen=True, slots=True)
+class MicroBadgeRect:
+  """Pixel rectangle for a rendered micro-badge pill."""
+
+  badge: MicroBadge
+  x: float
+  y: float
+  w: float
+  h: float
+  font_size: int
 
 
 @dataclass(frozen=True, slots=True)
@@ -241,7 +312,7 @@ class AnticipateVisualState:
 
   visible: bool = False
   mode_tag: str = "HIDDEN"
-  icon_shape: str = "none"  # "octagon", "circle", "proceed_arrow", "yellow_pass", "curve"
+  icon_shape: str = "none"  # "octagon", "circle", "diamond", "speed_limit", "proceed_arrow", "yellow_pass", "curve"
   accent_rgba: tuple[int, int, int, int] = COLOR_AMBER
   primary_text: str = ""
   progress_ratio: float = 0.0
@@ -249,6 +320,8 @@ class AnticipateVisualState:
   show_shadow_badge: bool = False
   distance_m: float = -1.0
   state: AnticipateStateCode = AnticipateStateCode.CLEAR
+  show_card: bool = False
+  micro_badges: tuple[MicroBadge, ...] = ()
 
 
 @dataclass(frozen=True, slots=True)
@@ -287,6 +360,8 @@ _STATE_BY_KEY = {_normalize_enum_key(m.name): m for m in AnticipateStateCode}
 _STOP_KIND_BY_KEY = {_normalize_enum_key(m.name): m for m in StopKind}
 _LIGHT_BY_KEY = {_normalize_enum_key(m.name): m for m in TrafficLightState}
 _WATCHDOG_BY_KEY = {_normalize_enum_key(m.name): m for m in WatchdogMode}
+_AUDIO_CUE_BY_KEY = {_normalize_enum_key(m.name): m for m in AudioCue}
+_WEATHER_TIER_BY_KEY = {_normalize_enum_key(m.name): m for m in WeatherTier}
 
 
 def _coerce_enum(value: Any, enum_cls: Any, by_key: dict[str, Any], default: Any) -> Any:
@@ -314,6 +389,14 @@ def _coerce_light_state(value: Any) -> TrafficLightState:
 
 def _coerce_watchdog(value: Any) -> WatchdogMode:
   return _coerce_enum(value, WatchdogMode, _WATCHDOG_BY_KEY, WatchdogMode.FULL_10HZ)
+
+
+def _coerce_audio_cue(value: Any) -> AudioCue:
+  return _coerce_enum(value, AudioCue, _AUDIO_CUE_BY_KEY, AudioCue.NONE)
+
+
+def _coerce_weather_tier(value: Any) -> WeatherTier:
+  return _coerce_enum(value, WeatherTier, _WEATHER_TIER_BY_KEY, WeatherTier.DRY)
 
 
 def _get_field(obj: Any, snake: str, camel: str, default: Any) -> Any:
@@ -349,9 +432,18 @@ def _extract_snapshot(msg: Any) -> AnticipateSnapshot:
     confidence=float(_get_field(msg, "confidence", "confidence", 0.0)),
     a_target_mps2=float(_get_field(msg, "a_target_mps2", "aTargetMps2", 0.0)),
     watchdog_mode=_coerce_watchdog(_get_field(msg, "watchdog_mode", "watchdogMode", WatchdogMode.FULL_10HZ)),
+    audio_cue=_coerce_audio_cue(_get_field(msg, "audio_cue", "audioCue", AudioCue.NONE)),
     curve_active=bool(_get_field(msg, "curve_active", "curveActive", False)),
     curve_v_target_mps=float(_get_field(msg, "curve_v_target_mps", "curveVTargetMps", -1.0)),
     timestamp_s=float(_get_field(msg, "timestamp_s", "timestampS", 0.0)),
+    weather_tier=_coerce_weather_tier(_get_field(msg, "weather_tier", "weatherTier", WeatherTier.DRY)),
+    weather_shadow_latched=bool(_get_field(msg, "weather_shadow_latched", "weatherShadowLatched", False)),
+    regen_headroom=float(_get_field(msg, "regen_headroom", "regenHeadroom", 1.0)),
+    hv_soc_perc=float(_get_field(msg, "hv_soc_perc", "hvSocPerc", -1.0)),
+    speed_limit_mph=int(_get_field(msg, "speed_limit_mph", "speedLimitMph", 0) or 0),
+    speed_limit_target_mps=float(_get_field(msg, "speed_limit_target_mps", "speedLimitTargetMps", -1.0)),
+    green_light_ready=bool(_get_field(msg, "green_light_ready", "greenLightReady", False)),
+    queue_looming_active=bool(_get_field(msg, "queue_looming_active", "queueLoomingActive", False)),
   )
 
 
@@ -386,6 +478,41 @@ def _distance_progress(distance_m: float) -> float:
   return max(0.0, min(1.0, 1.0 - (distance_m / MAX_PROGRESS_DIST_M)))
 
 
+def _build_micro_badges(
+  snapshot: AnticipateSnapshot,
+  *,
+  exclude_kinds: frozenset[str] = frozenset(),
+  max_badges: int = MAX_MICRO_BADGES,
+) -> tuple[MicroBadge, ...]:
+  """Select up to `max_badges` compact priority-ordered OLED micro-badges (zero clutter)."""
+  badges: list[MicroBadge] = []
+  if snapshot.green_light_ready and "go" not in exclude_kinds:
+    badges.append(MicroBadge("go", "GO!", COLOR_GO_BG, COLOR_GO_TEXT, pulse_hz=3.0))
+  if (snapshot.weather_shadow_latched or snapshot.weather_tier == WeatherTier.SNOW_SHADOW) and "snow_shadow" not in exclude_kinds:
+    badges.append(MicroBadge("snow_shadow", "SNOW SHADOW", COLOR_SNOW_BG, COLOR_SNOW_TEXT))
+  if snapshot.queue_looming_active and "queue" not in exclude_kinds:
+    badges.append(MicroBadge("queue", "QUEUE", COLOR_QUEUE_BG, COLOR_QUEUE_TEXT))
+  if (
+    not snapshot.weather_shadow_latched
+    and snapshot.weather_tier == WeatherTier.WET
+    and "wet" not in exclude_kinds
+  ):
+    badges.append(MicroBadge("wet", "WET", COLOR_WET_BG, COLOR_WET_TEXT))
+  if snapshot.speed_limit_mph > 0 and "speed_limit" not in exclude_kinds:
+    badges.append(MicroBadge("speed_limit", f"SL {int(snapshot.speed_limit_mph)}", COLOR_SL_BG, COLOR_SL_TEXT))
+  return tuple(badges[:max(0, int(max_badges))])
+
+
+def _resolve_stop_icon_shape(stop_kind: StopKind) -> str:
+  if stop_kind == StopKind.STOP_AHEAD:
+    return "diamond"
+  if stop_kind == StopKind.SPEED_LIMIT:
+    return "speed_limit"
+  if stop_kind in OCTAGON_STOP_KINDS:
+    return "octagon"
+  return "circle"
+
+
 def compute_indicator_visual(
   snapshot: AnticipateSnapshot,
   *,
@@ -398,86 +525,164 @@ def compute_indicator_visual(
   shadow = snapshot.shadow_mode if shadow_override is None else (shadow_override or snapshot.shadow_mode)
 
   if not enabled or not snapshot.valid:
-    return AnticipateVisualState(visible=False, mode_tag="HIDDEN", state=AnticipateStateCode.CLEAR)
+    return AnticipateVisualState(visible=False, show_card=False, mode_tag="HIDDEN", state=AnticipateStateCode.CLEAR)
 
   state = snapshot.state
   dist_m = _resolve_distance_m(snapshot)
+  effective_shadow = bool(shadow or snapshot.weather_shadow_latched)
+  badges = _build_micro_badges(snapshot)
 
   if state == AnticipateStateCode.MAP_PRE_COAST:
-    shape = "octagon" if snapshot.stop_kind in OCTAGON_STOP_KINDS else "circle"
+    shape = _resolve_stop_icon_shape(snapshot.stop_kind)
+    primary = (
+      f"SL {int(snapshot.speed_limit_mph)}"
+      if snapshot.stop_kind == StopKind.SPEED_LIMIT and snapshot.speed_limit_mph > 0
+      else format_distance_label(dist_m, metric=metric)
+    )
+    exclude = frozenset({"speed_limit"}) if snapshot.stop_kind == StopKind.SPEED_LIMIT else frozenset()
     return AnticipateVisualState(
       visible=True,
+      show_card=True,
       mode_tag="MAP_PRE_COAST",
       icon_shape=shape,
       accent_rgba=COLOR_AMBER,
-      primary_text=format_distance_label(dist_m, metric=metric),
-      progress_ratio=_distance_progress(dist_m),
+      primary_text=primary,
+      progress_ratio=_distance_progress(dist_m) if dist_m >= 0.0 else max(0.15, min(1.0, abs(snapshot.a_target_mps2) / 1.2)),
       pulse_hz=0.0,
-      show_shadow_badge=shadow,
+      show_shadow_badge=effective_shadow,
       distance_m=dist_m,
       state=state,
+      micro_badges=_build_micro_badges(snapshot, exclude_kinds=exclude),
     )
 
   if state == AnticipateStateCode.VISION_CONFIRMED_BRAKING:
-    shape = "octagon" if snapshot.stop_kind in OCTAGON_STOP_KINDS else "circle"
+    shape = _resolve_stop_icon_shape(snapshot.stop_kind)
     return AnticipateVisualState(
       visible=True,
+      show_card=True,
       mode_tag="VISION_CONFIRMED_BRAKING",
       icon_shape=shape,
       accent_rgba=COLOR_RED,
       primary_text=format_distance_label(dist_m, metric=metric),
       progress_ratio=_distance_progress(dist_m),
       pulse_hz=0.0,
-      show_shadow_badge=shadow,
+      show_shadow_badge=effective_shadow,
       distance_m=dist_m,
       state=state,
+      micro_badges=badges,
     )
 
   if state == AnticipateStateCode.STOPPED_HOLD:
+    if snapshot.green_light_ready:
+      return AnticipateVisualState(
+        visible=True,
+        show_card=True,
+        mode_tag="GREEN_LIGHT_READY",
+        icon_shape="proceed_arrow",
+        accent_rgba=COLOR_GREEN,
+        primary_text="GO!",
+        progress_ratio=1.0,
+        pulse_hz=3.0,
+        show_shadow_badge=effective_shadow,
+        distance_m=0.0,
+        state=state,
+        micro_badges=_build_micro_badges(snapshot, exclude_kinds=frozenset({"go"})),
+      )
     return AnticipateVisualState(
       visible=True,
+      show_card=True,
       mode_tag="STOPPED_HOLD",
       icon_shape="proceed_arrow",
       accent_rgba=COLOR_GREEN,
       primary_text="GO / RES",
       progress_ratio=1.0,
       pulse_hz=1.6,
-      show_shadow_badge=shadow,
+      show_shadow_badge=effective_shadow,
       distance_m=0.0,
       state=state,
+      micro_badges=badges,
     )
 
   if state == AnticipateStateCode.YELLOW_COMMIT:
     return AnticipateVisualState(
       visible=True,
+      show_card=True,
       mode_tag="YELLOW_COMMIT",
       icon_shape="yellow_pass",
       accent_rgba=COLOR_YELLOW_FLASH,
       primary_text="PASS",
       progress_ratio=1.0,
       pulse_hz=4.0,
-      show_shadow_badge=shadow,
+      show_shadow_badge=effective_shadow,
       distance_m=dist_m,
       state=state,
+      micro_badges=badges,
     )
 
   # Optional compact curve-regen indicator when road is CLEAR of stops/signals
   if state == AnticipateStateCode.CLEAR and snapshot.curve_active:
     return AnticipateVisualState(
       visible=True,
+      show_card=True,
       mode_tag="CURVE_REGEN",
       icon_shape="curve",
       accent_rgba=COLOR_TEAL,
       primary_text=format_curve_speed_label(snapshot.curve_v_target_mps, metric=metric),
       progress_ratio=max(0.15, min(1.0, abs(snapshot.a_target_mps2) / 1.5)),
       pulse_hz=0.0,
-      show_shadow_badge=shadow,
+      show_shadow_badge=effective_shadow,
       distance_m=-1.0,
       state=state,
+      micro_badges=badges,
+    )
+
+  # Surface compact v2 micro-badges (WET, SNOW SHADOW, SL <mph>, GO!, QUEUE) cleanly without an empty card
+  if badges:
+    top = badges[0]
+    return AnticipateVisualState(
+      visible=True,
+      show_card=False,
+      mode_tag="MICRO_BADGES",
+      icon_shape="none",
+      accent_rgba=top.bg_rgba,
+      primary_text=top.text,
+      progress_ratio=0.0,
+      pulse_hz=top.pulse_hz,
+      show_shadow_badge=False,
+      distance_m=-1.0,
+      state=state,
+      micro_badges=badges,
     )
 
   # CLEAR and DRIVER_RELEASED_LATCHOUT stay completely hidden (zero clutter)
-  return AnticipateVisualState(visible=False, mode_tag="HIDDEN", state=state)
+  return AnticipateVisualState(visible=False, show_card=False, mode_tag="HIDDEN", state=state)
+
+
+def compute_micro_badge_rects(
+  layout: IndicatorLayout,
+  badges: tuple[MicroBadge, ...],
+  *,
+  show_card: bool,
+) -> tuple[MicroBadgeRect, ...]:
+  """Right-align up to 2 compact micro-badges below the card (or top-right when card hidden)."""
+  if not badges:
+    return ()
+  font_size = 12 if layout.compact else 13
+  pill_h = 18.0 if layout.compact else 20.0
+  pad_x = 6.0 if layout.compact else 7.0
+  gap = 5.0
+  y = (layout.card_y + layout.card_h + 5.0) if show_card else layout.card_y
+  right_edge = layout.card_x + layout.card_w
+
+  rects: list[MicroBadgeRect] = []
+  cursor_right = right_edge
+  for badge in badges:
+    est_text_w = max(18.0, len(badge.text) * font_size * 0.60)
+    pill_w = round(est_text_w + pad_x * 2.0, 1)
+    x = round(cursor_right - pill_w, 1)
+    rects.append(MicroBadgeRect(badge=badge, x=x, y=y, w=pill_w, h=pill_h, font_size=font_size))
+    cursor_right = x - gap
+  return tuple(rects)
 
 
 def compute_indicator_layout(
@@ -611,6 +816,9 @@ class AnticipateIndicatorMici(Widget):
       enabled=snap.enabled,
       shadow_mode=snap.shadow_mode,
       timestamp_s=snap.timestamp_s if snap.timestamp_s > 0.0 else None,
+      green_light_ready=snap.green_light_ready,
+      weather_shadow_latched=snap.weather_shadow_latched,
+      audio_cue=snap.audio_cue,
     )
     return self._visual
 
@@ -677,6 +885,9 @@ class AnticipateIndicatorMici(Widget):
       enabled=effective_enabled,
       shadow_mode=effective_shadow,
       timestamp_s=snap.timestamp_s if snap.timestamp_s > 0.0 else None,
+      green_light_ready=snap.green_light_ready,
+      weather_shadow_latched=snap.weather_shadow_latched,
+      audio_cue=snap.audio_cue,
     )
 
   def _draw_icon(self, layout: IndicatorLayout, visual: AnticipateVisualState, accent_alpha: int) -> None:
@@ -688,6 +899,17 @@ class AnticipateIndicatorMici(Widget):
       # 8-sided stop sign octagon (rotated 22.5 deg so top/bottom edges are horizontal)
       rl.draw_poly(rl.Vector2(cx, cy), 8, r, 22.5, accent)
       rl.draw_poly_lines_ex(rl.Vector2(cx, cy), 8, r - 1.5, 22.5, 2.0, white)
+    elif visual.icon_shape == "diamond":
+      # US MUTCD W3-1 STOP AHEAD warning diamond
+      rl.draw_poly(rl.Vector2(cx, cy), 4, r, 45.0, accent)
+      dark = _rl_color(COLOR_DARK, accent_alpha)
+      rl.draw_poly_lines_ex(rl.Vector2(cx, cy), 4, r - 1.5, 45.0, 2.0, dark)
+      rl.draw_poly(rl.Vector2(cx, cy), 8, r * 0.42, 22.5, _rl_color(COLOR_RED, accent_alpha))
+    elif visual.icon_shape == "speed_limit":
+      # Compact US MUTCD white/black speed limit plate
+      plate = rl.Rectangle(cx - r * 0.85, cy - r * 0.95, r * 1.7, r * 1.9)
+      rl.draw_rectangle_rounded(plate, 0.22, 4, _rl_color(COLOR_SL_BG, accent_alpha))
+      rl.draw_rectangle_rounded_lines_ex(plate, 0.22, 4, 2.0, _rl_color(COLOR_SL_TEXT, accent_alpha))
     elif visual.icon_shape == "circle":
       rl.draw_circle(int(cx), int(cy), r, accent)
       rl.draw_circle_lines(int(cx), int(cy), r, white)
@@ -711,8 +933,24 @@ class AnticipateIndicatorMici(Widget):
       rl.draw_line_ex(rl.Vector2(cx - r * 0.35, cy + r * 0.45), rl.Vector2(cx - r * 0.10, cy - r * 0.10), 3.0, white)
       rl.draw_line_ex(rl.Vector2(cx - r * 0.10, cy - r * 0.10), rl.Vector2(cx + r * 0.38, cy - r * 0.40), 3.0, white)
 
+  def _draw_micro_badges(self, layout: IndicatorLayout, visual: AnticipateVisualState, now_s: float) -> None:
+    if not visual.micro_badges:
+      return
+    badge_rects = compute_micro_badge_rects(layout, visual.micro_badges, show_card=visual.show_card)
+    font = self._font_semi_bold or self._font_bold
+    for brect in badge_rects:
+      badge = brect.badge
+      bg_alpha = _pulse_alpha(badge.bg_rgba[3], badge.pulse_hz, now_s)
+      pill_rect = rl.Rectangle(brect.x, brect.y, brect.w, brect.h)
+      rl.draw_rectangle_rounded(pill_rect, 0.45, 4, _rl_color(badge.bg_rgba, bg_alpha))
+      if font is not None:
+        dims = measure_text_cached(font, badge.text, brect.font_size)
+        tx = brect.x + (brect.w - dims.x) * 0.5
+        ty = brect.y + (brect.h - dims.y) * 0.5
+        rl.draw_text_ex(font, badge.text, rl.Vector2(tx, ty), brect.font_size, 0, _rl_color(badge.text_rgba))
+
   def _render(self, rect: rl.Rectangle) -> None:
-    """Render the glanceable indicator card (ZERO param/file/USB reads)."""
+    """Render the glanceable indicator card & micro-badges (ZERO param/file/USB reads)."""
     visual = self._visual
     if not visual.visible or rl is None:
       return
@@ -725,47 +963,51 @@ class AnticipateIndicatorMici(Widget):
       primary_text=visual.primary_text,
     )
     now_s = float(rl.get_time()) if hasattr(rl, "get_time") else time.monotonic()
-    accent_alpha = _pulse_alpha(visual.accent_rgba[3], visual.pulse_hz, now_s)
 
-    card_rect = rl.Rectangle(layout.card_x, layout.card_y, layout.card_w, layout.card_h)
-    rl.draw_rectangle_rounded(card_rect, 0.28, 8, _rl_color(COLOR_CARD_BG))
-    rl.draw_rectangle_rounded_lines_ex(card_rect, 0.28, 8, 2.0, _rl_color(visual.accent_rgba, min(200, accent_alpha)))
+    if visual.show_card:
+      accent_alpha = _pulse_alpha(visual.accent_rgba[3], visual.pulse_hz, now_s)
 
-    self._draw_icon(layout, visual, accent_alpha)
+      card_rect = rl.Rectangle(layout.card_x, layout.card_y, layout.card_w, layout.card_h)
+      rl.draw_rectangle_rounded(card_rect, 0.28, 8, _rl_color(COLOR_CARD_BG))
+      rl.draw_rectangle_rounded_lines_ex(card_rect, 0.28, 8, 2.0, _rl_color(visual.accent_rgba, min(200, accent_alpha)))
 
-    if self._font_bold is not None and visual.primary_text:
-      text_dims = measure_text_cached(self._font_bold, visual.primary_text, layout.font_size)
-      tx = layout.text_x + max(0.0, (layout.text_max_w - text_dims.x) * 0.5)
-      ty = layout.text_cy - text_dims.y * 0.5
-      text_color = _rl_color(COLOR_WHITE, accent_alpha if visual.pulse_hz > 0.0 else 245)
-      rl.draw_text_ex(self._font_bold, visual.primary_text, rl.Vector2(tx, ty), layout.font_size, 0, text_color)
+      self._draw_icon(layout, visual, accent_alpha)
 
-    # Compact distance / progress bar along the bottom edge of the card
-    track_rect = rl.Rectangle(layout.bar_x, layout.bar_y, layout.bar_w, layout.bar_h)
-    rl.draw_rectangle_rounded(track_rect, 0.5, 4, _rl_color(COLOR_BAR_TRACK))
-    fill_w = layout.bar_w * max(0.0, min(1.0, visual.progress_ratio))
-    if fill_w >= 2.0:
-      fill_rect = rl.Rectangle(layout.bar_x, layout.bar_y, fill_w, layout.bar_h)
-      rl.draw_rectangle_rounded(fill_rect, 0.5, 4, _rl_color(visual.accent_rgba, accent_alpha))
+      if self._font_bold is not None and visual.primary_text:
+        text_dims = measure_text_cached(self._font_bold, visual.primary_text, layout.font_size)
+        tx = layout.text_x + max(0.0, (layout.text_max_w - text_dims.x) * 0.5)
+        ty = layout.text_cy - text_dims.y * 0.5
+        text_color = _rl_color(COLOR_WHITE, accent_alpha if visual.pulse_hz > 0.0 else 245)
+        rl.draw_text_ex(self._font_bold, visual.primary_text, rl.Vector2(tx, ty), layout.font_size, 0, text_color)
 
-    # Subtle tiny `SHD` pill in top-right corner when Shadow Mode is active
-    if visual.show_shadow_badge:
-      pill_rect = rl.Rectangle(
-        layout.shadow_pill_x,
-        layout.shadow_pill_y,
-        layout.shadow_pill_w,
-        layout.shadow_pill_h,
-      )
-      rl.draw_rectangle_rounded(pill_rect, 0.45, 4, _rl_color(COLOR_SHADOW_BG))
-      if self._font_semi_bold is not None:
-        shd_dims = measure_text_cached(self._font_semi_bold, "SHD", layout.shadow_font_size)
-        sx = layout.shadow_pill_x + (layout.shadow_pill_w - shd_dims.x) * 0.5
-        sy = layout.shadow_pill_y + (layout.shadow_pill_h - shd_dims.y) * 0.5
-        rl.draw_text_ex(
-          self._font_semi_bold,
-          "SHD",
-          rl.Vector2(sx, sy),
-          layout.shadow_font_size,
-          0,
-          _rl_color(COLOR_SHADOW_TEXT),
+      # Compact distance / progress bar along the bottom edge of the card
+      track_rect = rl.Rectangle(layout.bar_x, layout.bar_y, layout.bar_w, layout.bar_h)
+      rl.draw_rectangle_rounded(track_rect, 0.5, 4, _rl_color(COLOR_BAR_TRACK))
+      fill_w = layout.bar_w * max(0.0, min(1.0, visual.progress_ratio))
+      if fill_w >= 2.0:
+        fill_rect = rl.Rectangle(layout.bar_x, layout.bar_y, fill_w, layout.bar_h)
+        rl.draw_rectangle_rounded(fill_rect, 0.5, 4, _rl_color(visual.accent_rgba, accent_alpha))
+
+      # Subtle tiny `SHD` pill in top-right corner when Shadow Mode is active
+      if visual.show_shadow_badge:
+        pill_rect = rl.Rectangle(
+          layout.shadow_pill_x,
+          layout.shadow_pill_y,
+          layout.shadow_pill_w,
+          layout.shadow_pill_h,
         )
+        rl.draw_rectangle_rounded(pill_rect, 0.45, 4, _rl_color(COLOR_SHADOW_BG))
+        if self._font_semi_bold is not None:
+          shd_dims = measure_text_cached(self._font_semi_bold, "SHD", layout.shadow_font_size)
+          sx = layout.shadow_pill_x + (layout.shadow_pill_w - shd_dims.x) * 0.5
+          sy = layout.shadow_pill_y + (layout.shadow_pill_h - shd_dims.y) * 0.5
+          rl.draw_text_ex(
+            self._font_semi_bold,
+            "SHD",
+            rl.Vector2(sx, sy),
+            layout.shadow_font_size,
+            0,
+            _rl_color(COLOR_SHADOW_TEXT),
+          )
+
+    self._draw_micro_badges(layout, visual, now_s)

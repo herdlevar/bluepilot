@@ -1,14 +1,25 @@
-# Maverick Continuous Self-Improving Flywheel — Always-On Server Stack (nr200)
+# Maverick Continuous Self-Improving Flywheel v2 — Always-On Dual-GPU Stack (nr200)
 #
-# Architectural invariant: nr200 is the SOLE owner of /data/maverick/flywheel.sqlite
-# (mapped from E:\MaverickPilot). Remote GPU hosts (e.g. RTX 5080 gaming PC) NEVER
-# open SQLite over SMB — they read static exported datasets and register trained
-# models over HTTP via POST http://nr200:8095/api/models/register.
+# Reboot-Proof Split Storage Architecture:
+#   - Hot active volume:  F:/MaverickPilot -> /data/maverick (Internal Storage Spaces, SMB Y:\MaverickPilot)
+#     Hosts flywheel.sqlite, app/, models/, osm/, inbox/, mined/, dataset/, golden/.
+#     100% immune to the USB E: Docker Desktop boot race.
+#   - Cold route archive: E:/MaverickPilot/routes -> /data/cold_routes (USB HDD, SMB Z:\MaverickPilot\routes)
+#     Mounted only by route-watcher for archived raw routes (with hot routes_pending_archive/ fallback
+#     and a 30-second Windows startup watchdog on nr200).
+#
+# Architectural invariant: nr200 is the SOLE owner of /data/maverick/flywheel.sqlite.
+# The RTX 5080 gaming PC NEVER opens SQLite over SMB — it communicates strictly over HTTP
+# via http://192.168.86.58:8095 (also http://nr200.local:8095 & http://100.73.208.174:8095).
+#
+# Core 4 always-on containers:
+#   1. maverick-control-center  (:8095 Web UI + REST API)
+#   2. maverick-route-watcher   (CPU LAN pull + pycapnp rlog.zst hard-case miner)
+#   3. maverick-sync-scheduler  (Weekly BluePilot sync + monthly WA OSM refresh)
+#   4. maverick-teacher-gpu     (nr200 RTX 4060 continuous YOLO11x auto-labeler)
 #
 # Usage:
 #   docker compose -f docker/docker-compose.flywheel.yml up -d --build
-#   # Optional NVIDIA GPU host profile:
-#   docker compose -f docker/docker-compose.flywheel.yml --profile gpu up -d --build
 
 x-flywheel-common: &flywheel-common
   build:
@@ -20,11 +31,11 @@ x-flywheel-common: &flywheel-common
     TZ: America/Los_Angeles
     PYTHONPATH: /app
     MAVERICK_FLYWHEEL_HOT_ROOT: /data/maverick
-    MAVERICK_FLYWHEEL_COLD_ROOT: /data/maverick/routes
+    MAVERICK_FLYWHEEL_COLD_ROOT: /data/cold_routes
     MAVERICK_COMMA_IP: ${MAVERICK_COMMA_IP:-192.168.86.128}
     MAVERICK_FLYWHEEL_PORT: "8095"
   volumes:
-    - ${MAVERICK_DATA_DIR:-E:/MaverickPilot}:/data/maverick
+    - ${MAVERICK_DATA_DIR:-F:/MaverickPilot}:/data/maverick
     - ${MAVERICK_SSH_KEY:-C:/Users/freez/.ssh/maverick_id_ed25519}:/run/maverick_ssh/id_ed25519:ro
 
 services:
@@ -57,6 +68,10 @@ services:
     depends_on:
       control-center:
         condition: service_healthy
+    volumes:
+      - ${MAVERICK_DATA_DIR:-F:/MaverickPilot}:/data/maverick
+      - ${MAVERICK_COLD_DIR:-E:/MaverickPilot/routes}:/data/cold_routes
+      - ${MAVERICK_SSH_KEY:-C:/Users/freez/.ssh/maverick_id_ed25519}:/run/maverick_ssh/id_ed25519:ro
     command:
       - python
       - -m
@@ -68,7 +83,7 @@ services:
       - --hot-root
       - /data/maverick
       - --cold-root
-      - /data/maverick/routes
+      - /data/cold_routes
 
   sync-scheduler:
     <<: *flywheel-common
@@ -87,7 +102,45 @@ services:
       - --comma-ip
       - ${MAVERICK_COMMA_IP:-192.168.86.128}
 
-  # Optional NVIDIA GPU trainer service (enable via `--profile gpu` on GPU hosts)
+  teacher-gpu:
+    build:
+      context: ..
+      dockerfile: docker/Dockerfile.flywheel-gpu
+    image: maverick-flywheel-gpu:latest
+    container_name: maverick-teacher-gpu
+    restart: unless-stopped
+    depends_on:
+      control-center:
+        condition: service_healthy
+    environment:
+      TZ: America/Los_Angeles
+      PYTHONPATH: /app
+      MAVERICK_FLYWHEEL_HOT_ROOT: /data/maverick
+      MAVERICK_FLYWHEEL_COLD_ROOT: /data/cold_routes
+      NVIDIA_VISIBLE_DEVICES: all
+      NVIDIA_DRIVER_CAPABILITIES: compute,utility
+    volumes:
+      - ${MAVERICK_DATA_DIR:-F:/MaverickPilot}:/data/maverick
+      - ${MAVERICK_SSH_KEY:-C:/Users/freez/.ssh/maverick_id_ed25519}:/run/maverick_ssh/id_ed25519:ro
+    command:
+      - python
+      - -m
+      - flywheel.teacher_daemon
+      - --hot-root
+      - /data/maverick
+      - --interval
+      - "60"
+      - --worker-id
+      - nr200-rtx4060-teacher
+    deploy:
+      resources:
+        reservations:
+          devices:
+            - driver: nvidia
+              count: 1
+              capabilities: [gpu]
+
+  # Optional local GPU Night Owl trainer profile (heavy training normally runs outbound on PC RTX 5080)
   night-owl-trainer:
     <<: *flywheel-common
     container_name: maverick-night-owl-trainer

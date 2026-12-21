@@ -27,6 +27,7 @@ from bluepilot.selfdrive.anticipate.types import (
   AnticipateStateCode,
   WatchdogMode,
   WatchdogStatus,
+  WeatherTier,
 )
 
 DEFAULT_HUD_HOST = "0.0.0.0"
@@ -81,6 +82,15 @@ def _normalize_anticipate_dict(raw: dict[str, Any]) -> dict[str, Any]:
   base = AnticipateDecision().to_dict()
   base.setdefault("curve_active", False)
   base.setdefault("curve_v_target_mps", -1.0)
+  base.setdefault("weather_tier", 0)
+  base.setdefault("weather_tier_name", "DRY")
+  base.setdefault("weather_shadow_latched", False)
+  base.setdefault("regen_headroom", 1.0)
+  base.setdefault("hv_soc_perc", -1.0)
+  base.setdefault("speed_limit_mph", 0)
+  base.setdefault("speed_limit_target_mps", -1.0)
+  base.setdefault("green_light_ready", False)
+  base.setdefault("queue_looming_active", False)
   base.update(raw)
   # Derive state_name if caller passed numeric state without state_name
   if "state" in raw and "state_name" not in raw:
@@ -93,6 +103,11 @@ def _normalize_anticipate_dict(raw: dict[str, Any]) -> dict[str, Any]:
       base["watchdog_mode_name"] = WatchdogMode(int(base["watchdog_mode"])).name
     except (ValueError, TypeError):
       base["watchdog_mode_name"] = str(base["watchdog_mode"])
+  if "weather_tier" in raw and "weather_tier_name" not in raw:
+    try:
+      base["weather_tier_name"] = WeatherTier(int(base["weather_tier"])).name
+    except (ValueError, TypeError):
+      base["weather_tier_name"] = str(base["weather_tier"])
   return base
 
 
@@ -185,6 +200,13 @@ body{
 .pill-shadow{background:#312e81;color:#c7d2fe;border-color:#6366f1}
 .pill-live{background:#052e16;color:#86efac;border-color:#15803d}
 .pill-curve{background:#042f2e;color:#5eead4;border-color:#0d9488}
+.pill-dry{background:#1f2937;color:#cbd5e1;border-color:#334155}
+.pill-wet{background:#0c4a6e;color:#7dd3fc;border-color:#0284c7}
+.pill-snow{background:#7c2d12;color:#fecaca;border-color:#ef4444}
+.pill-sl{background:#f8fafc;color:#0f172a;border-color:#94a3b8;font-weight:800}
+.pill-queue{background:#451a03;color:#fdba74;border-color:#f97316}
+.pill-go{background:#052e16;color:#4ade80;border-color:#22c55e;animation:pulseGo .85s infinite}
+@keyframes pulseGo{0%,100%{opacity:1;box-shadow:0 0 10px rgba(34,197,94,.75)}50%{opacity:.55;box-shadow:0 0 2px rgba(34,197,94,.25)}}
 .pill-ok{background:#052e16;color:#86efac;border-color:#166534}
 .pill-warn{background:#451a03;color:#fcd34d;border-color:#b45309}
 .pill-bad{background:#450a0a;color:#fca5a5;border-color:#b91c1c}
@@ -214,6 +236,12 @@ body{
 .fill-osm{background:linear-gradient(90deg,#f59e0b,#fbbf24)}
 .fill-vis{background:linear-gradient(90deg,#ef4444,#f87171)}
 .fill-fus{background:linear-gradient(90deg,#38bdf8,#22c55e)}
+.fill-soc{background:linear-gradient(90deg,#38bdf8,#818cf8)}
+.fill-headroom{background:linear-gradient(90deg,#22c55e,#14b8a6)}
+.fill-headroom-warn{background:linear-gradient(90deg,#f59e0b,#fb923c)}
+.fill-headroom-low{background:linear-gradient(90deg,#ef4444,#f97316)}
+.hv-box{background:var(--card2);border:1px solid var(--border);border-radius:8px;padding:8px;display:grid;gap:6px}
+.hv-head{display:flex;align-items:center;justify-content:space-between;font-size:11px;color:var(--muted);text-transform:uppercase;font-weight:700}
 .decel-wrap{display:grid;gap:6px}
 .decel-bar{position:relative;height:20px;border-radius:10px;overflow:hidden;border:1px solid var(--border);display:flex}
 .z-coast{width:25%;background:#1e3a4c}
@@ -236,6 +264,10 @@ th{color:var(--muted);font-weight:600;text-transform:uppercase;font-size:11px}
       <span>Maverick Anticipate HUD</span>
       <span id="stateBadge" class="pill st-clear">CLEAR</span>
       <span id="modeBadge" class="pill pill-shadow">SHADOW</span>
+      <span id="weatherBadge" class="pill pill-dry">DRY</span>
+      <span id="slBadge" class="pill pill-sl" style="display:none">SL --</span>
+      <span id="greenReadyBadge" class="pill pill-go" style="display:none">GREEN READY · GO!</span>
+      <span id="queueBadge" class="pill pill-queue" style="display:none">QUEUE LOOMING</span>
       <span id="curveBadge" class="pill pill-curve" style="display:none">CURVE REGEN</span>
     </div>
     <div class="badges">
@@ -312,6 +344,24 @@ th{color:var(--muted);font-weight:600;text-transform:uppercase;font-size:11px}
           <div class="kv"><div class="k">Virtual Stop</div><div id="vStopTxt" class="v">--</div></div>
           <div class="kv"><div class="k">Curve Cap</div><div id="curveTxt" class="v">--</div></div>
         </div>
+        <div class="hv-box">
+          <div class="hv-head">
+            <span>Maverick Hybrid HV SOC &amp; Regen Headroom</span>
+            <span id="hvMeta" class="muted">--</span>
+          </div>
+          <div class="meter">
+            <div class="meter-row">
+              <span class="muted">HV SOC</span>
+              <div class="track"><div id="barHvSoc" class="fill fill-soc" style="width:0%"></div></div>
+              <span id="txtHvSoc">-- %</span>
+            </div>
+            <div class="meter-row">
+              <span class="muted">Headroom</span>
+              <div class="track"><div id="barRegenHr" class="fill fill-headroom" style="width:100%"></div></div>
+              <span id="txtRegenHr">100%</span>
+            </div>
+          </div>
+        </div>
       </div>
     </div>
   </div>
@@ -385,6 +435,7 @@ th{color:var(--muted);font-weight:600;text-transform:uppercase;font-size:11px}
     const a = data.anticipate || {};
     const w = data.watchdog || {};
     const p = data.power || {};
+    const e = data.ego || {};
     const dets = data.detections || [];
 
     const stName = a.state_name || "CLEAR";
@@ -397,6 +448,9 @@ th{color:var(--muted);font-weight:600;text-transform:uppercase;font-size:11px}
     if (!a.enabled) {
       modeEl.textContent = "DISABLED";
       modeEl.className = "pill st-clear";
+    } else if (a.weather_shadow_latched) {
+      modeEl.textContent = "SHADOW (WEATHER)";
+      modeEl.className = "pill pill-snow";
     } else if (a.shadow_mode) {
       modeEl.textContent = "SHADOW";
       modeEl.className = "pill pill-shadow";
@@ -404,6 +458,40 @@ th{color:var(--muted);font-weight:600;text-transform:uppercase;font-size:11px}
       modeEl.textContent = "ACTIVE";
       modeEl.className = "pill pill-live";
     }
+
+    const weatherEl = document.getElementById("weatherBadge");
+    const wTier = a.weather_tier_name || (a.weather_tier === 2 ? "SNOW_SHADOW" : a.weather_tier === 1 ? "WET" : "DRY");
+    if (a.weather_shadow_latched || wTier === "SNOW_SHADOW") {
+      weatherEl.textContent = "SNOW SHADOW";
+      weatherEl.className = "pill pill-snow";
+    } else if (wTier === "WET") {
+      weatherEl.textContent = "WET";
+      weatherEl.className = "pill pill-wet";
+    } else {
+      weatherEl.textContent = "DRY";
+      weatherEl.className = "pill pill-dry";
+    }
+
+    const slEl = document.getElementById("slBadge");
+    const slMph = typeof a.speed_limit_mph === "number" ? a.speed_limit_mph : 0;
+    if (slMph > 0) {
+      let off = 0;
+      if (typeof a.speed_limit_target_mps === "number" && a.speed_limit_target_mps > 0) {
+        off = Math.round(a.speed_limit_target_mps * 2.23694 - slMph);
+      } else if (typeof e.speed_limit_offset_mph === "number") {
+        off = Math.round(e.speed_limit_offset_mph);
+      }
+      slEl.textContent = off > 0 ? ("SL " + slMph + " (+" + off + ")") : ("SL " + slMph);
+      slEl.style.display = "inline-flex";
+    } else {
+      slEl.style.display = "none";
+    }
+
+    const goEl = document.getElementById("greenReadyBadge");
+    goEl.style.display = a.green_light_ready ? "inline-flex" : "none";
+
+    const qEl = document.getElementById("queueBadge");
+    qEl.style.display = a.queue_looming_active ? "inline-flex" : "none";
 
     const curveEl = document.getElementById("curveBadge");
     if (a.curve_active) {
@@ -444,6 +532,23 @@ th{color:var(--muted);font-weight:600;text-transform:uppercase;font-size:11px}
     document.getElementById("vStopTxt").textContent = fmtDist(a.x_virtual_stop_m);
     document.getElementById("curveTxt").textContent = a.curve_active ? fmtSpeed(a.curve_v_target_mps) : "--";
 
+    const soc = typeof a.hv_soc_perc === "number" && a.hv_soc_perc >= 0
+      ? a.hv_soc_perc
+      : (typeof e.hv_soc_perc === "number" && e.hv_soc_perc >= 0 ? e.hv_soc_perc : -1);
+    const hr = typeof a.regen_headroom === "number" ? Math.max(0, Math.min(1, a.regen_headroom)) : 1;
+    const hrPct = Math.round(hr * 100);
+    document.getElementById("txtHvSoc").textContent = soc >= 0 ? soc.toFixed(0) + "%" : "-- %";
+    document.getElementById("barHvSoc").style.width = (soc >= 0 ? Math.max(0, Math.min(100, soc)) : 0) + "%";
+    document.getElementById("txtRegenHr").textContent = hrPct + "%";
+    const hrBar = document.getElementById("barRegenHr");
+    hrBar.style.width = hrPct + "%";
+    hrBar.className = "fill " + (hr < 0.60 ? "fill-headroom-low" : hr < 0.85 ? "fill-headroom-warn" : "fill-headroom");
+    const hvParts = [];
+    if (typeof e.hv_volt_actual === "number" && e.hv_volt_actual > 0) hvParts.push(e.hv_volt_actual.toFixed(0) + "V");
+    if (typeof e.hv_amps_actual === "number" && Math.abs(e.hv_amps_actual) > 0.1) hvParts.push(e.hv_amps_actual.toFixed(1) + "A");
+    if (e.hv_power_flow_mode) hvParts.push(String(e.hv_power_flow_mode));
+    document.getElementById("hvMeta").textContent = hvParts.length ? hvParts.join(" · ") : (soc >= 0 ? "Live HV" : "No HV telemetry");
+
     document.getElementById("detCount").textContent = dets.length + " track" + (dets.length === 1 ? "" : "s");
     const tbody = document.getElementById("detBody");
     if (!dets.length) {
@@ -454,6 +559,7 @@ th{color:var(--muted);font-weight:600;text-transform:uppercase;font-size:11px}
         if (d.in_forward_cone) flags.push('<span class="tag">CONE</span>');
         if (d.right_of_path) flags.push('<span class="tag">R-PATH</span>');
         if (d.brake_lights_on) flags.push('<span class="tag">BRAKE</span>');
+        if (d.speed_limit_mph > 0) flags.push('<span class="tag">SL ' + d.speed_limit_mph + '</span>');
         return "<tr><td>#" + (d.track_id ?? 0) + "</td><td>" + (d.cls || d.stop_kind_name || "--") + "</td><td>" +
           (d.light_state_name || "--") + "</td><td>" + fmtDist(d.distance_m) + "</td><td>" +
           Math.round((d.confidence || 0) * 100) + "%</td><td>" + (d.hits ?? 0) + "</td><td>" +

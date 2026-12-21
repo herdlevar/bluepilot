@@ -10,9 +10,11 @@ Safety invariants enforced on every 20 Hz planner tick:
 2. Real radar/vision leads (`leadOne`) and SCC curves ALWAYS retain top safety
    priority: `final_a = min(output_a_target, a_virtual_stop)`.
 3. Anticipate NEVER commands positive acceleration (`a_virtual <= 0.0`).
-4. Map-only `MAP_PRE_COAST` is hard-capped at `-0.75 m/s^2` (or `-0.80 m/s^2`
-   for Phase 2 distant stopped-vehicle looming cues).
-5. `YELLOW_COMMIT` and `DRIVER_RELEASED_LATCHOUT` ALWAYS pass through unchanged.
+4. Map-only `MAP_PRE_COAST` is hard-capped at `-0.75 m/s^2` (`-0.65 m/s^2` for
+   `STOP_AHEAD`, `-1.00 m/s^2` for distant stopped-queue looming, `-1.20 m/s^2`
+   for speed-limit early-regen transitions).
+5. `YELLOW_COMMIT`, `DRIVER_RELEASED_LATCHOUT`, and `weatherShadowLatched`
+   ALWAYS pass through unchanged.
 """
 
 from __future__ import annotations
@@ -23,7 +25,9 @@ from typing import Any
 from .types import AnticipateDecision, AnticipateStateCode, StopKind
 
 _MAP_ONLY_HARD_CAP_MPS2 = -0.75
-_STOPPED_VEHICLE_CAP_MPS2 = -0.80
+_STOP_AHEAD_CAP_MPS2 = -0.65
+_STOPPED_VEHICLE_CAP_MPS2 = -1.00
+_SPEED_LIMIT_REGEN_CAP_MPS2 = -1.20
 _CURVE_REGEN_HARD_CAP_MPS2 = -2.60
 
 
@@ -99,9 +103,10 @@ def combine_anticipate_decision(
   valid = bool(_read_attr(decision_msg, "valid", "valid", False))
   enabled = bool(_read_attr(decision_msg, "enabled", "enabled", False))
   shadow_mode = bool(_read_attr(decision_msg, "shadowMode", "shadow_mode", True))
+  weather_shadow_latched = bool(_read_attr(decision_msg, "weatherShadowLatched", "weather_shadow_latched", False))
   actuate = bool(_read_attr(decision_msg, "actuate", "actuate", False))
 
-  if not valid or not enabled or shadow_mode or not actuate:
+  if not valid or not enabled or shadow_mode or weather_shadow_latched or not actuate:
     return output_a_target, output_should_stop
 
   raw_state = _read_attr(decision_msg, "state", "state", int(AnticipateStateCode.CLEAR))
@@ -110,11 +115,19 @@ def combine_anticipate_decision(
     return output_a_target, output_should_stop
 
   curve_active = bool(_read_attr(decision_msg, "curveActive", "curve_active", False))
+  raw_kind = _read_attr(decision_msg, "stopKind", "stop_kind", int(StopKind.NONE))
+  stop_kind = _parse_int_enum(raw_kind, StopKind, StopKind.NONE)
+  sl_target_mps = float(_read_attr(decision_msg, "speedLimitTargetMps", "speed_limit_target_mps", -1.0))
+  speed_limit_active = (
+    stop_kind == StopKind.SPEED_LIMIT
+    and math.isfinite(sl_target_mps)
+    and sl_target_mps > 0.0
+  )
 
-  # Never actuate during yellow commit, driver latchout, or clear without active curve
+  # Never actuate during yellow commit, driver latchout, or clear without active curve/speed-limit regen
   if state in (AnticipateStateCode.YELLOW_COMMIT, AnticipateStateCode.DRIVER_RELEASED_LATCHOUT):
     return output_a_target, output_should_stop
-  if state == AnticipateStateCode.CLEAR and not curve_active:
+  if state == AnticipateStateCode.CLEAR and not curve_active and not speed_limit_active:
     return output_a_target, output_should_stop
 
   a_virtual = float(_read_attr(decision_msg, "aTargetMps2", "a_target_mps2", 0.0))
@@ -124,15 +137,24 @@ def combine_anticipate_decision(
   # Anticipate can only decelerate (never accelerate past ACC/cruise)
   a_virtual = min(a_virtual, 0.0)
 
-  raw_kind = _read_attr(decision_msg, "stopKind", "stop_kind", int(StopKind.NONE))
-  stop_kind = _parse_int_enum(raw_kind, StopKind, StopKind.NONE)
-
-  # Belt-and-suspenders deceleration floor per state
+  # Belt-and-suspenders deceleration floor per state & stop_kind
   if state == AnticipateStateCode.MAP_PRE_COAST and not curve_active:
-    floor = _STOPPED_VEHICLE_CAP_MPS2 if stop_kind == StopKind.STOPPED_VEHICLE else _MAP_ONLY_HARD_CAP_MPS2
+    if stop_kind == StopKind.STOP_AHEAD:
+      floor = _STOP_AHEAD_CAP_MPS2
+    elif stop_kind == StopKind.STOPPED_VEHICLE:
+      floor = _STOPPED_VEHICLE_CAP_MPS2
+    elif stop_kind == StopKind.SPEED_LIMIT:
+      floor = _SPEED_LIMIT_REGEN_CAP_MPS2
+    elif math.isfinite(sl_target_mps) and sl_target_mps > 0.0 and v_ego > sl_target_mps + 0.5:
+      floor = _SPEED_LIMIT_REGEN_CAP_MPS2
+    else:
+      floor = _MAP_ONLY_HARD_CAP_MPS2
     a_virtual = max(a_virtual, floor)
-  elif state == AnticipateStateCode.CLEAR and curve_active:
-    a_virtual = max(a_virtual, _CURVE_REGEN_HARD_CAP_MPS2)
+  elif state == AnticipateStateCode.CLEAR:
+    if curve_active:
+      a_virtual = max(a_virtual, _CURVE_REGEN_HARD_CAP_MPS2)
+    elif speed_limit_active:
+      a_virtual = max(a_virtual, _SPEED_LIMIT_REGEN_CAP_MPS2)
 
   # Top safety priority: real leadOne / SCC curve / forceDecel always win via min(...)
   final_a = min(float(output_a_target), a_virtual)
@@ -140,7 +162,8 @@ def combine_anticipate_decision(
 
   x_virtual_stop = float(_read_attr(decision_msg, "xVirtualStopM", "x_virtual_stop_m", -1.0))
   msg_should_stop = bool(_read_attr(decision_msg, "shouldStop", "should_stop", False))
-  anticipate_should_stop = (
+  non_stopping_kind = stop_kind in (StopKind.STOP_AHEAD, StopKind.SPEED_LIMIT)
+  anticipate_should_stop = (not non_stopping_kind) and (
     state == AnticipateStateCode.STOPPED_HOLD
     or msg_should_stop
     or (

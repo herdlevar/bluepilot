@@ -73,6 +73,31 @@ class TestReplayBenchSyntheticSuite(unittest.TestCase):
     self.assertIn("DRIVER_RELEASED_LATCHOUT", by_name["gas_pedal_override"].states_visited)
     self.assertEqual(by_name["gas_pedal_override"].relatch_events, 0)
     self.assertGreater(by_name["thermal_watchdog_and_fp_cruise"].watchdog_disabled_frames, 0)
+    # v2 synthetic scenarios all present and passing
+    v2_names = (
+      "snow_shadow_esp_latch",
+      "wet_road_decel_softening",
+      "high_soc_regen_ceiling_glide",
+      "stop_ahead_w3_1_rural_night",
+      "red_left_straight_through_clear",
+      "speed_limit_55_to_35_early_regen",
+      "smart_green_chime_blocked_vs_clear",
+      "distant_stopped_queue_looming",
+    )
+    for name in v2_names:
+      with self.subTest(v2_scenario=name):
+        self.assertIn(name, by_name)
+        self.assertTrue(by_name[name].passed, f"v2 scenario {name} failed: {by_name[name].notes}")
+
+    # Verify key v2 telemetry invariants on recorded traces
+    self.assertTrue(traces["snow_shadow_esp_latch"][-1].weather_shadow_latched)
+    self.assertLessEqual(by_name["wet_road_decel_softening"].peak_decel_mps2, 1.40)
+    self.assertLess(min(r.regen_headroom for r in traces["high_soc_regen_ceiling_glide"]), 0.75)
+    self.assertNotIn("STOPPED_HOLD", by_name["stop_ahead_w3_1_rural_night"].states_visited)
+    self.assertEqual(by_name["red_left_straight_through_clear"].false_braking_events, 0)
+    self.assertTrue(any(r.speed_limit_mph == 35 for r in traces["speed_limit_55_to_35_early_regen"]))
+    self.assertTrue(any(r.green_light_ready for r in traces["smart_green_chime_blocked_vs_clear"]))
+    self.assertTrue(any(r.queue_looming_active for r in traces["distant_stopped_queue_looming"]))
     self.assertEqual(len(traces), len(report.scenarios))
 
     # Verify JSON report export round-trip

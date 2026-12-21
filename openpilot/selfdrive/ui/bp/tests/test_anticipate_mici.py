@@ -21,6 +21,7 @@ from bluepilot.selfdrive.anticipate.types import (
   StopKind,
   TrafficLightState,
   WatchdogMode,
+  WeatherTier,
 )
 from openpilot.selfdrive.ui.bp.mici.onroad.anticipate_indicator_mici import (
   AnticipateAudioCueMapper,
@@ -30,8 +31,10 @@ from openpilot.selfdrive.ui.bp.mici.onroad.anticipate_indicator_mici import (
   COLOR_RED,
   COLOR_TEAL,
   COLOR_YELLOW_FLASH,
+  MAX_MICRO_BADGES,
   compute_indicator_layout,
   compute_indicator_visual,
+  compute_micro_badge_rects,
   format_distance_label,
 )
 
@@ -44,6 +47,10 @@ class _FakeParams:
     "AnticipateShadowMode": True,
     "AnticipateRegenProfile": 0,
     "AnticipateVisionPhase": 1,
+    "AnticipateWeatherMode": 0,
+    "AnticipateSpeedLimitMode": 1,
+    "AnticipateSpeedLimitOffsetMph": 5,
+    "AnticipateGreenChimeEnabled": True,
     "AnticipateHudEnabled": False,
     "MaverickSmartPower": False,
     "MaverickPowerHomeWindowMin": 12,
@@ -374,6 +381,90 @@ class TestAnticipateVisualState(unittest.TestCase):
     self.assertEqual(str_snap.light_state, TrafficLightState.GREEN_LEFT)
     self.assertEqual(str_snap.watchdog_mode, WatchdogMode.FULL_10HZ)
 
+  def test_v2_micro_badges_weather_speed_limit_go_queue_and_clutter_cap(self) -> None:
+    # WET micro-badge in CLEAR renders without a bulky card
+    wet = AnticipateSnapshot(
+      valid=True,
+      enabled=True,
+      shadow_mode=False,
+      state=AnticipateStateCode.CLEAR,
+      weather_tier=WeatherTier.WET,
+    )
+    wvis = compute_indicator_visual(wet)
+    self.assertTrue(wvis.visible)
+    self.assertFalse(wvis.show_card)
+    self.assertEqual([b.text for b in wvis.micro_badges], ["WET"])
+
+    # SNOW SHADOW overrides WET and forces shadow badge when card is active
+    snow = AnticipateSnapshot(
+      valid=True,
+      enabled=True,
+      shadow_mode=False,
+      state=AnticipateStateCode.MAP_PRE_COAST,
+      stop_kind=StopKind.STOP_AHEAD,
+      map_dist_m=140.0,
+      weather_tier=WeatherTier.SNOW_SHADOW,
+      weather_shadow_latched=True,
+      speed_limit_mph=35,
+    )
+    svis = compute_indicator_visual(snow)
+    self.assertTrue(svis.visible)
+    self.assertTrue(svis.show_card)
+    self.assertEqual(svis.icon_shape, "diamond")
+    self.assertTrue(svis.show_shadow_badge)
+    self.assertEqual([b.text for b in svis.micro_badges], ["SNOW SHADOW", "SL 35"])
+
+    # GO! green-light ready during STOPPED_HOLD switches primary text to GO!
+    go_hold = AnticipateSnapshot(
+      valid=True,
+      enabled=True,
+      shadow_mode=False,
+      state=AnticipateStateCode.STOPPED_HOLD,
+      stop_kind=StopKind.TRAFFIC_SIGNAL,
+      green_light_ready=True,
+    )
+    gvis = compute_indicator_visual(go_hold)
+    self.assertEqual(gvis.mode_tag, "GREEN_LIGHT_READY")
+    self.assertEqual(gvis.primary_text, "GO!")
+    self.assertGreaterEqual(gvis.pulse_hz, 2.5)
+
+    # QUEUE + SL + WET + SNOW + GO capped strictly to MAX_MICRO_BADGES (2) to avoid OLED clutter
+    crowded = AnticipateSnapshot(
+      valid=True,
+      enabled=True,
+      shadow_mode=False,
+      state=AnticipateStateCode.CLEAR,
+      weather_tier=WeatherTier.SNOW_SHADOW,
+      weather_shadow_latched=True,
+      speed_limit_mph=45,
+      green_light_ready=True,
+      queue_looming_active=True,
+    )
+    cvis = compute_indicator_visual(crowded)
+    self.assertEqual(len(cvis.micro_badges), MAX_MICRO_BADGES)
+    self.assertEqual([b.text for b in cvis.micro_badges], ["GO!", "SNOW SHADOW"])
+
+    # QUEUE standalone micro-badge in CLEAR
+    qsnap = AnticipateSnapshot(
+      valid=True,
+      enabled=True,
+      shadow_mode=False,
+      state=AnticipateStateCode.CLEAR,
+      queue_looming_active=True,
+      speed_limit_mph=55,
+    )
+    qvis = compute_indicator_visual(qsnap)
+    self.assertEqual([b.text for b in qvis.micro_badges], ["QUEUE", "SL 55"])
+
+    # Micro-badge pixel layout stays inside 476x240 bounds and below card when card shown
+    layout = compute_indicator_layout(0.0, 0.0, 476.0, 240.0, primary_text="140m")
+    rects = compute_micro_badge_rects(layout, svis.micro_badges, show_card=True)
+    self.assertEqual(len(rects), 2)
+    for r in rects:
+      self.assertGreaterEqual(r.y, layout.card_y + layout.card_h)
+      self.assertLessEqual(r.x + r.w, 476.0)
+      self.assertLess(r.y + r.h, 130.0)
+
 
 class TestAnticipateLayoutMath(unittest.TestCase):
   def test_standard_mici_onroad_rect_geometry(self) -> None:
@@ -459,6 +550,36 @@ class TestAnticipateAudioCueMapper(unittest.TestCase):
       quiet_shadow.update(AnticipateStateCode.MAP_PRE_COAST, enabled=True, shadow_mode=False, timestamp_s=10.0),
       AudioCue.SOFT_LOCK_TICK,
     )
+
+  def test_green_light_chime_and_snow_shadow_audio_cues(self) -> None:
+    mapper = AnticipateAudioCueMapper(emit_in_shadow=True)
+    self.assertEqual(mapper.update(AnticipateStateCode.STOPPED_HOLD, timestamp_s=1.0), AudioCue.HOLD_CHIME)
+    cue_go = mapper.update(
+      AnticipateStateCode.STOPPED_HOLD,
+      green_light_ready=True,
+      audio_cue=AudioCue.GREEN_LIGHT_CHIME,
+      timestamp_s=2.0,
+    )
+    self.assertEqual(cue_go, AudioCue.GREEN_LIGHT_CHIME)
+    self.assertEqual(mapper.to_audible_alert_name(cue_go), "promptSingleHigh")
+    # 8s cooldown prevents chatter
+    self.assertEqual(
+      mapper.update(
+        AnticipateStateCode.STOPPED_HOLD,
+        green_light_ready=True,
+        audio_cue=AudioCue.GREEN_LIGHT_CHIME,
+        timestamp_s=5.0,
+      ),
+      AudioCue.NONE,
+    )
+    # Snow-shadow latch emits warningSoft
+    cue_snow = mapper.update(
+      AnticipateStateCode.CLEAR,
+      weather_shadow_latched=True,
+      timestamp_s=15.0,
+    )
+    self.assertEqual(cue_snow, AudioCue.WATCHDOG_DEGRADED)
+    self.assertEqual(mapper.to_audible_alert_name(cue_snow), "warningSoft")
 
 
 class TestAnticipateIndicatorMiciWidget(unittest.TestCase):
@@ -573,6 +694,41 @@ class TestAnticipateIndicatorMiciWidget(unittest.TestCase):
           self.assertIn("SHD", texts)
         else:
           self.assertNotIn("SHD", texts)
+
+      # 5) V2 micro-badges (WET, SNOW SHADOW, SL <mph>, GO!, QUEUE) render strictly from anticipateState with 0 param reads
+      reads_before_v2 = fake_params.read_count
+      for dec, expected_badges in (
+        (
+          AnticipateDecision(
+            valid=True, enabled=True, shadow_mode=False,
+            state=AnticipateStateCode.CLEAR, weather_tier=WeatherTier.WET, speed_limit_mph=35,
+          ),
+          ("WET", "SL 35"),
+        ),
+        (
+          AnticipateDecision(
+            valid=True, enabled=True, shadow_mode=False,
+            state=AnticipateStateCode.CLEAR, weather_tier=WeatherTier.SNOW_SHADOW,
+            weather_shadow_latched=True, queue_looming_active=True,
+          ),
+          ("SNOW SHADOW", "QUEUE"),
+        ),
+        (
+          AnticipateDecision(
+            valid=True, enabled=True, shadow_mode=False,
+            state=AnticipateStateCode.STOPPED_HOLD, stop_kind=StopKind.TRAFFIC_SIGNAL,
+            green_light_ready=True,
+          ),
+          ("GO!",),
+        ),
+      ):
+        fake_rl.calls.clear()
+        widget.set_decision(dec, metric=True)
+        widget._render(rect)
+        texts = [args[1] for name, args in fake_rl.calls if name == "draw_text_ex"]
+        for badge_txt in expected_badges:
+          self.assertIn(badge_txt, texts)
+      self.assertEqual(fake_params.read_count, reads_before_v2)
 
 
 def _build_mici_settings_stubs(fake_params: _FakeParams, fake_ui: _FakeUIState) -> dict[str, types.ModuleType]:
@@ -759,8 +915,8 @@ class TestAnticipateSettingsMici(unittest.TestCase):
         back_cb = mock.Mock()
         panel = settings_mod.AnticipateSettingsMici(back_callback=back_cb)
 
-        # Verify all 10 controls mounted on the scroller.
-        self.assertEqual(len(panel._scroller.items), 10)
+        # Verify all 14 controls mounted on the scroller (10 v1 + 4 v2 controls).
+        self.assertEqual(len(panel._scroller.items), 14)
         self.assertEqual(panel._back_callback, back_cb)
         self.assertIn(panel._update_toggles, fake_ui.offroad_callbacks)
 
@@ -770,12 +926,39 @@ class TestAnticipateSettingsMici(unittest.TestCase):
         self.assertEqual(panel.shadow_mode.value, "Log & HUD only, no braking")
         self.assertEqual(panel.regen_profile.value, "Early Glide Hybrid")
         self.assertEqual(panel.vision_phase.value, "P2: + Traffic Lights")
+        self.assertEqual(panel.weather_mode.value, "Auto")
+        self.assertEqual(panel.speed_limit_mode.value, "Display Only")
+        self.assertEqual(panel.speed_limit_offset_mph.value, "5")
+        self.assertTrue(panel.green_chime_enabled._checked)
         self.assertFalse(panel.hud_enabled._checked)
         self.assertFalse(panel.smart_power._checked)
         self.assertFalse(panel.home_window_min.enabled)
         self.assertFalse(panel.away_window_sec.enabled)
         self.assertFalse(panel.min_voltage.enabled)
         self.assertFalse(panel.dev_stay_awake.enabled)
+
+        # Cycle Weather Auto-Guard through all 4 options
+        for expected_opt in ("Dry", "Wet", "Snow-Shadow", "Auto"):
+          panel.weather_mode._handle_mouse_release()
+          self.assertEqual(panel.weather_mode.value, expected_opt)
+
+        # Cycle Speed Limit Assist through all 3 options
+        for expected_opt in ("Early Regen", "Off", "Display Only"):
+          panel.speed_limit_mode._handle_mouse_release()
+          self.assertEqual(panel.speed_limit_mode.value, expected_opt)
+
+        # Verify Speed Limit Offset (+mph) clamping 0..10
+        panel.speed_limit_offset_mph.set_param(-3)
+        self.assertEqual(fake_params.store["AnticipateSpeedLimitOffsetMph"], 0)
+        panel.speed_limit_offset_mph.set_param(25)
+        self.assertEqual(fake_params.store["AnticipateSpeedLimitOffsetMph"], 10)
+        panel.speed_limit_offset_mph.set_param(5)
+        self.assertEqual(fake_params.store["AnticipateSpeedLimitOffsetMph"], 5)
+
+        # Toggle Green-Light Chime
+        panel.green_chime_enabled._handle_mouse_release()
+        self.assertFalse(panel.green_chime_enabled._checked)
+        self.assertFalse(fake_params.store["AnticipateGreenChimeEnabled"])
 
         # Toggle Anticipate ON + Shadow Mode OFF -> clear active warning subtitle.
         panel.anticipate_enabled._handle_mouse_release()
@@ -818,10 +1001,16 @@ class TestAnticipateSettingsMici(unittest.TestCase):
 
         # Verify show_event() syncs external param changes.
         fake_params.store["AnticipateShadowMode"] = True
+        fake_params.store["AnticipateWeatherMode"] = 3
+        fake_params.store["AnticipateSpeedLimitMode"] = 2
+        fake_params.store["AnticipateGreenChimeEnabled"] = True
         fake_params.store["MaverickSmartPower"] = False
         panel.show_event()
         self.assertTrue(panel.shadow_mode._checked)
         self.assertEqual(panel.shadow_mode.value, "Log & HUD only, no braking")
+        self.assertEqual(panel.weather_mode.value, "Snow-Shadow")
+        self.assertEqual(panel.speed_limit_mode.value, "Early Regen")
+        self.assertTrue(panel.green_chime_enabled._checked)
         self.assertFalse(panel.home_window_min.enabled)
     finally:
       sys.modules.pop(mod_name, None)

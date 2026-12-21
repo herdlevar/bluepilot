@@ -7,11 +7,15 @@ from pathlib import Path
 import sqlite3
 import threading
 from typing import Any
+import uuid
 
 from flywheel.config import FlywheelConfig
 
 VALID_REVIEW_STATUSES = frozenset({"pending", "approved", "rejected", "hard_negative"})
 VALID_REVIEW_SPLITS = frozenset({"train", "val", "golden"})
+VALID_TRAIN_TASKS = frozenset({"stage1", "stage2_tl", "stage2_sl", "all"})
+VALID_TRAIN_JOB_STATUSES = frozenset({"queued", "running", "succeeded", "failed", "cancelled"})
+VALID_TRAIN_COMPLETE_STATUSES = frozenset({"succeeded", "failed", "cancelled"})
 
 SCHEMA_SQL = """
 CREATE TABLE IF NOT EXISTS segments (
@@ -92,6 +96,32 @@ CREATE TABLE IF NOT EXISTS osm_runs (
   status TEXT NOT NULL DEFAULT 'pending'
 );
 
+CREATE TABLE IF NOT EXISTS train_jobs (
+  job_id TEXT PRIMARY KEY,
+  task TEXT NOT NULL DEFAULT 'all',
+  status TEXT NOT NULL DEFAULT 'queued',
+  requested_by TEXT NOT NULL DEFAULT 'ui',
+  worker_id TEXT,
+  created_at TEXT NOT NULL,
+  started_at TEXT,
+  finished_at TEXT,
+  progress_pct REAL NOT NULL DEFAULT 0.0,
+  stage_label TEXT NOT NULL DEFAULT '',
+  metrics_json TEXT NOT NULL DEFAULT '{}',
+  error TEXT,
+  force_now INTEGER NOT NULL DEFAULT 0
+);
+
+CREATE TABLE IF NOT EXISTS workers (
+  worker_id TEXT PRIMARY KEY,
+  hostname TEXT NOT NULL DEFAULT '',
+  gpu_name TEXT NOT NULL DEFAULT '',
+  status TEXT NOT NULL DEFAULT 'idle',
+  last_seen_at TEXT NOT NULL,
+  current_job_id TEXT,
+  meta_json TEXT NOT NULL DEFAULT '{}'
+);
+
 CREATE INDEX IF NOT EXISTS idx_segments_status ON segments(status);
 CREATE INDEX IF NOT EXISTS idx_voltage_log_ts ON voltage_log(ts);
 CREATE INDEX IF NOT EXISTS idx_mined_clips_segment ON mined_clips(segment_id);
@@ -99,6 +129,8 @@ CREATE INDEX IF NOT EXISTS idx_review_items_status_split ON review_items(status,
 CREATE INDEX IF NOT EXISTS idx_model_versions_active ON model_versions(active_on_device);
 CREATE INDEX IF NOT EXISTS idx_sync_runs_created ON sync_runs(created_at);
 CREATE INDEX IF NOT EXISTS idx_osm_runs_created ON osm_runs(created_at);
+CREATE INDEX IF NOT EXISTS idx_train_jobs_status_created ON train_jobs(status, created_at);
+CREATE INDEX IF NOT EXISTS idx_workers_last_seen ON workers(last_seen_at);
 """
 
 
@@ -265,6 +297,24 @@ class FlywheelDB:
       return None
     d = dict(row)
     d["pushed_to_device"] = bool(d["pushed_to_device"])
+    return d
+
+  @staticmethod
+  def _hydrate_train_job(row: sqlite3.Row | None) -> dict[str, Any] | None:
+    if row is None:
+      return None
+    d = dict(row)
+    d["progress_pct"] = float(d.get("progress_pct") or 0.0)
+    d["metrics"] = _parse_json(d.get("metrics_json"), {})
+    d["force_now"] = bool(d.get("force_now", 0))
+    return d
+
+  @staticmethod
+  def _hydrate_worker(row: sqlite3.Row | None) -> dict[str, Any] | None:
+    if row is None:
+      return None
+    d = dict(row)
+    d["meta"] = _parse_json(d.get("meta_json"), {})
     return d
 
   # --- segments ---
@@ -802,6 +852,250 @@ class FlywheelDB:
     runs = self.list_osm_runs(limit=1)
     return runs[0] if runs else None
 
+  # --- train_jobs (Dual-GPU outbound RTX 5080 training queue) ---
+
+  def enqueue_train_job(
+    self,
+    task: str = "all",
+    *,
+    requested_by: str = "ui",
+    force_now: bool = False,
+    job_id: str | None = None,
+    stage_label: str = "queued",
+    metrics: dict[str, Any] | str | None = None,
+    created_at: str | None = None,
+  ) -> dict[str, Any]:
+    task_clean = str(task).strip()
+    if task_clean not in VALID_TRAIN_TASKS:
+      raise ValueError(f"Invalid train task: {task!r} (expected one of {sorted(VALID_TRAIN_TASKS)})")
+    jid = job_id or f"train-{task_clean}-{uuid.uuid4().hex[:8]}"
+    ts = created_at or utc_now_iso()
+    metrics_json = _to_json_str(metrics, "{}")
+    with self._lock:
+      self._conn.execute(
+        """
+        INSERT INTO train_jobs (
+          job_id, task, status, requested_by, worker_id, created_at,
+          started_at, finished_at, progress_pct, stage_label, metrics_json,
+          error, force_now
+        ) VALUES (?, ?, 'queued', ?, NULL, ?, NULL, NULL, 0.0, ?, ?, NULL, ?)
+        """,
+        (
+          jid,
+          task_clean,
+          str(requested_by or "ui"),
+          ts,
+          str(stage_label or "queued"),
+          metrics_json,
+          int(bool(force_now)),
+        ),
+      )
+      self._conn.commit()
+      row = self._conn.execute("SELECT * FROM train_jobs WHERE job_id = ?", (jid,)).fetchone()
+      return self._hydrate_train_job(row) or {}
+
+  def get_train_job(self, job_id: str) -> dict[str, Any] | None:
+    with self._lock:
+      row = self._conn.execute("SELECT * FROM train_jobs WHERE job_id = ?", (job_id,)).fetchone()
+      return self._hydrate_train_job(row)
+
+  def claim_next_train_job(
+    self,
+    worker_id: str,
+    *,
+    allowed_tasks: tuple[str, ...] | list[str] | set[str] | None = None,
+    started_at: str | None = None,
+  ) -> dict[str, Any] | None:
+    wid = str(worker_id or "").strip()
+    if not wid:
+      raise ValueError("worker_id must be non-empty")
+    ts = started_at or utc_now_iso()
+    with self._lock:
+      if allowed_tasks:
+        valid_filter = [str(t).strip() for t in allowed_tasks if str(t).strip() in VALID_TRAIN_TASKS]
+        if not valid_filter:
+          return None
+        placeholders = ", ".join("?" for _ in valid_filter)
+        row = self._conn.execute(
+          f"""
+          SELECT * FROM train_jobs
+          WHERE status = 'queued' AND task IN ({placeholders})
+          ORDER BY force_now DESC, created_at ASC, rowid ASC
+          LIMIT 1
+          """,
+          tuple(valid_filter),
+        ).fetchone()
+      else:
+        row = self._conn.execute(
+          """
+          SELECT * FROM train_jobs
+          WHERE status = 'queued'
+          ORDER BY force_now DESC, created_at ASC, rowid ASC
+          LIMIT 1
+          """
+        ).fetchone()
+      if row is None:
+        return None
+      jid = str(row["job_id"])
+      self._conn.execute(
+        """
+        UPDATE train_jobs
+        SET status = 'running', worker_id = ?, started_at = ?, stage_label = 'claimed'
+        WHERE job_id = ? AND status = 'queued'
+        """,
+        (wid, ts, jid),
+      )
+      self._conn.commit()
+      claimed = self._conn.execute("SELECT * FROM train_jobs WHERE job_id = ?", (jid,)).fetchone()
+      return self._hydrate_train_job(claimed)
+
+  def update_train_job_progress(
+    self,
+    job_id: str,
+    *,
+    progress_pct: float | None = None,
+    stage_label: str | None = None,
+    metrics: dict[str, Any] | str | None = None,
+    status: str | None = None,
+    worker_id: str | None = None,
+  ) -> dict[str, Any] | None:
+    if status is not None and status not in VALID_TRAIN_JOB_STATUSES:
+      raise ValueError(f"Invalid train job status: {status!r}")
+    with self._lock:
+      existing = self._conn.execute("SELECT * FROM train_jobs WHERE job_id = ?", (job_id,)).fetchone()
+      if existing is None:
+        return None
+      updates: list[str] = []
+      params: list[Any] = []
+      if progress_pct is not None:
+        clamped = max(0.0, min(100.0, float(progress_pct)))
+        updates.append("progress_pct = ?")
+        params.append(round(clamped, 2))
+      if stage_label is not None:
+        updates.append("stage_label = ?")
+        params.append(str(stage_label))
+      if metrics is not None:
+        updates.append("metrics_json = ?")
+        params.append(_to_json_str(metrics, "{}"))
+      if status is not None:
+        updates.append("status = ?")
+        params.append(status)
+      if worker_id is not None:
+        updates.append("worker_id = ?")
+        params.append(str(worker_id))
+      if updates:
+        params.append(job_id)
+        self._conn.execute(f"UPDATE train_jobs SET {', '.join(updates)} WHERE job_id = ?", tuple(params))
+        self._conn.commit()
+      row = self._conn.execute("SELECT * FROM train_jobs WHERE job_id = ?", (job_id,)).fetchone()
+      return self._hydrate_train_job(row)
+
+  def complete_train_job(
+    self,
+    job_id: str,
+    *,
+    status: str = "succeeded",
+    metrics: dict[str, Any] | str | None = None,
+    error: str | None = None,
+    stage_label: str | None = None,
+    finished_at: str | None = None,
+  ) -> dict[str, Any] | None:
+    st = str(status).strip()
+    if st not in VALID_TRAIN_COMPLETE_STATUSES:
+      raise ValueError(f"Invalid completion status: {status!r} (expected succeeded|failed|cancelled)")
+    ts = finished_at or utc_now_iso()
+    with self._lock:
+      existing = self._conn.execute("SELECT * FROM train_jobs WHERE job_id = ?", (job_id,)).fetchone()
+      if existing is None:
+        return None
+      metrics_json = _to_json_str(metrics, "{}") if metrics is not None else existing["metrics_json"]
+      pct = 100.0 if st == "succeeded" else float(existing["progress_pct"] or 0.0)
+      label = stage_label if stage_label is not None else ("completed" if st == "succeeded" else st)
+      self._conn.execute(
+        """
+        UPDATE train_jobs
+        SET status = ?, finished_at = ?, progress_pct = ?, stage_label = ?,
+            metrics_json = ?, error = ?
+        WHERE job_id = ?
+        """,
+        (st, ts, pct, str(label), metrics_json, error, job_id),
+      )
+      self._conn.commit()
+      row = self._conn.execute("SELECT * FROM train_jobs WHERE job_id = ?", (job_id,)).fetchone()
+      return self._hydrate_train_job(row)
+
+  def list_train_jobs(
+    self,
+    *,
+    status: str | None = None,
+    limit: int = 50,
+  ) -> list[dict[str, Any]]:
+    if status is not None and status not in VALID_TRAIN_JOB_STATUSES:
+      raise ValueError(f"Invalid train job status: {status!r}")
+    with self._lock:
+      if status is not None:
+        rows = self._conn.execute(
+          "SELECT * FROM train_jobs WHERE status = ? ORDER BY created_at DESC, rowid DESC LIMIT ?",
+          (status, int(limit)),
+        ).fetchall()
+      else:
+        rows = self._conn.execute(
+          "SELECT * FROM train_jobs ORDER BY created_at DESC, rowid DESC LIMIT ?",
+          (int(limit),),
+        ).fetchall()
+      return [self._hydrate_train_job(r) for r in rows if r is not None]
+
+  # --- workers (Dual-GPU fleet heartbeats: nr200 RTX 4060 + PC RTX 5080) ---
+
+  def upsert_worker_heartbeat(
+    self,
+    worker_id: str,
+    *,
+    hostname: str = "",
+    gpu_name: str = "",
+    status: str = "idle",
+    current_job_id: str | None = None,
+    meta: dict[str, Any] | str | None = None,
+    last_seen_at: str | None = None,
+  ) -> dict[str, Any]:
+    wid = str(worker_id or "").strip()
+    if not wid:
+      raise ValueError("worker_id must be non-empty")
+    ts = last_seen_at or utc_now_iso()
+    meta_json = _to_json_str(meta, "{}")
+    with self._lock:
+      self._conn.execute(
+        """
+        INSERT INTO workers (
+          worker_id, hostname, gpu_name, status, last_seen_at, current_job_id, meta_json
+        ) VALUES (?, ?, ?, ?, ?, ?, ?)
+        ON CONFLICT(worker_id) DO UPDATE SET
+          hostname = excluded.hostname,
+          gpu_name = excluded.gpu_name,
+          status = excluded.status,
+          last_seen_at = excluded.last_seen_at,
+          current_job_id = excluded.current_job_id,
+          meta_json = excluded.meta_json
+        """,
+        (wid, str(hostname or ""), str(gpu_name or ""), str(status or "idle"), ts, current_job_id, meta_json),
+      )
+      self._conn.commit()
+      row = self._conn.execute("SELECT * FROM workers WHERE worker_id = ?", (wid,)).fetchone()
+      return self._hydrate_worker(row) or {}
+
+  def get_worker(self, worker_id: str) -> dict[str, Any] | None:
+    with self._lock:
+      row = self._conn.execute("SELECT * FROM workers WHERE worker_id = ?", (worker_id,)).fetchone()
+      return self._hydrate_worker(row)
+
+  def list_workers(self, *, limit: int = 50) -> list[dict[str, Any]]:
+    with self._lock:
+      rows = self._conn.execute(
+        "SELECT * FROM workers ORDER BY last_seen_at DESC, worker_id ASC LIMIT ?",
+        (int(limit),),
+      ).fetchall()
+      return [self._hydrate_worker(r) for r in rows if r is not None]
+
   # --- Dashboard summary ---
 
   def get_health_summary(self) -> dict[str, Any]:
@@ -830,4 +1124,6 @@ class FlywheelDB:
       "active_model": self.get_active_model_version(),
       "latest_sync_run": self.get_latest_sync_run(),
       "latest_osm_run": self.get_latest_osm_run(),
+      "workers": self.list_workers(limit=20),
+      "recent_train_jobs": self.list_train_jobs(limit=10),
     }

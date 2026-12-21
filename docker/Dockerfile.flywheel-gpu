@@ -1,0 +1,61 @@
+# Maverick Flywheel GPU Teacher Auto-Labeler container for nr200 RTX 4060 (8 GB)
+# Build from repository root:
+#   docker build -f docker/Dockerfile.flywheel-gpu -t maverick-flywheel-gpu:latest .
+FROM pytorch/pytorch:2.5.1-cuda12.4-cudnn9-runtime
+
+ENV DEBIAN_FRONTEND=noninteractive \
+    PYTHONUNBUFFERED=1 \
+    PYTHONDONTWRITEBYTECODE=1 \
+    PYTHONPATH=/app \
+    TZ=America/Los_Angeles \
+    NVIDIA_VISIBLE_DEVICES=all \
+    NVIDIA_DRIVER_CAPABILITIES=compute,utility \
+    MAVERICK_FLYWHEEL_HOT_ROOT=/data/maverick \
+    MAVERICK_FLYWHEEL_COLD_ROOT=/data/cold_routes
+
+RUN apt-get update && apt-get install -y --no-install-recommends \
+      build-essential \
+      ca-certificates \
+      capnproto \
+      cmake \
+      curl \
+      git \
+      libcapnp-dev \
+      libgl1 \
+      libglib2.0-0 \
+      openssh-client \
+      pkg-config \
+      tzdata \
+    && rm -rf /var/lib/apt/lists/*
+
+RUN pip install --no-cache-dir --upgrade pip \
+    && pip install --no-cache-dir \
+      ultralytics \
+      pycapnp \
+      zstandard \
+      opencv-python-headless \
+      onnxruntime \
+      pillow \
+      numpy
+
+# Configure non-interactive SSH client & private key staging permissions
+RUN mkdir -p /root/.ssh /run/maverick_ssh && chmod 700 /root/.ssh \
+    && git config --global --add safe.directory '*' \
+    && printf '%s\n' \
+      'Host *' \
+      '  StrictHostKeyChecking accept-new' \
+      '  UserKnownHostsFile /root/.ssh/known_hosts' \
+      '  IdentityFile /root/.ssh/id_ed25519' \
+      '  ServerAliveInterval 15' \
+      '  ConnectTimeout 10' \
+      '  BatchMode yes' \
+      > /root/.ssh/config \
+    && chmod 600 /root/.ssh/config
+
+WORKDIR /app
+COPY . /app
+RUN tr -d '\r' < /app/docker/entrypoint.sh > /usr/local/bin/flywheel-entrypoint.sh \
+    && chmod +x /usr/local/bin/flywheel-entrypoint.sh
+
+ENTRYPOINT ["/usr/local/bin/flywheel-entrypoint.sh"]
+CMD ["python", "-m", "flywheel.teacher_daemon", "--hot-root", "/data/maverick", "--interval", "60"]

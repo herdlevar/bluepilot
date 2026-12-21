@@ -15,7 +15,13 @@ from bluepilot.selfdrive.anticipate.model_tools import (
   COMMA4_FAST_STAGE1_INPUT_HW,
   COMMA4_STAGE1_INPUT_HW,
   DEFAULT_STAGE1_INPUT_HW,
+  DEFAULT_STAGE2_SL_INPUT_HW,
+  DEFAULT_STAGE2_SL_MODEL_NAME,
+  DEFAULT_STAGE2_TL_INPUT_HW,
+  DEFAULT_STAGE2_TL_MODEL_NAME,
   STAGE1_MUTCD_CLASSES,
+  STAGE2_SPEED_LIMIT_CLASSES_MPH,
+  STAGE2_TRAFFIC_LIGHT_CLASSES,
   ModelManifest,
   compute_sha256,
   create_manifest_entry,
@@ -26,7 +32,7 @@ from bluepilot.selfdrive.anticipate.model_tools import (
   save_manifest,
   verify_manifest,
 )
-from bluepilot.selfdrive.anticipate.types import StopKind, TrafficLightState, WatchdogMode
+from bluepilot.selfdrive.anticipate.types import StopKind, TrafficLightState, VisionDetection, WatchdogMode
 from bluepilot.selfdrive.anticipate.vision_daemon import (
   COCO80_TO_MUTCD_CLASS_MAP,
   COMMA4_FOCAL_LENGTH_PX,
@@ -36,6 +42,8 @@ from bluepilot.selfdrive.anticipate.vision_daemon import (
   DEFAULT_FRAME_HEIGHT,
   DEFAULT_FRAME_WIDTH,
   MUTCD_STOP_SIGN_SIZE_M,
+  PHASE_ACTIVE_CLASSES,
+  TYPICAL_VEHICLE_REAR_WIDTH_M,
   ComputeWatchdog,
   HealthSnapshot,
   HorizonCropMeta,
@@ -45,12 +53,17 @@ from bluepilot.selfdrive.anticipate.vision_daemon import (
   SignVisionPipeline,
   Stage1Config,
   Stage1Detector,
+  Stage2Config,
   Stage2CropClassifier,
   TrackerConfig,
   VisionIpcRunner,
   WatchdogConfig,
   analyze_traffic_light_hsv,
+  analyze_vehicle_brake_lights,
   detect_brake_lights_hsv,
+  detect_vehicle_brake_lights,
+  discover_stage2_models,
+  estimate_frame_visibility_flags,
   infer_focal_length_px,
   nv12_to_rgb,
   render_annotated_frame,
@@ -427,18 +440,18 @@ class TestOpenCvDnnCpuBackend(unittest.TestCase):
         self.assertEqual(len(cv2_rec["loaded_paths"]), 1)  # type: ignore[arg-type]
 
   def test_stage2_cv2_dnn_cpu_fallback_for_tl_and_speed_limit(self) -> None:
-    # Traffic light logits: index 2 = YELLOW ("OFF", "RED", "YELLOW", "GREEN", ...)
-    tl_logits = np.array([[0.1, 0.2, 4.5, 0.1, 0.0, 0.0]], dtype=np.float32)
+    # 7-class Traffic Light logits: index 2 = YELLOW ("OFF", "RED", "YELLOW", "GREEN", "RED_LEFT", "GREEN_LEFT", "UNKNOWN")
+    tl_logits = np.array([[0.1, 0.2, 4.5, 0.1, 0.0, 0.0, 0.0]], dtype=np.float32)
     fake_cv2_tl, rec_tl = _make_fake_cv2(forward_output=tl_logits)
 
     with tempfile.TemporaryDirectory() as tmp:
-      tl_path = Path(tmp) / "stage2_tl.onnx"
+      tl_path = Path(tmp) / DEFAULT_STAGE2_TL_MODEL_NAME
       tl_path.write_bytes(b"FAKE_TL")
-      sl_path = Path(tmp) / "stage2_sl.onnx"
+      sl_path = Path(tmp) / DEFAULT_STAGE2_SL_MODEL_NAME
       sl_path.write_bytes(b"FAKE_SL")
 
       with mock.patch.dict(sys.modules, {"onnxruntime": None, "cv2": fake_cv2_tl}):
-        clf = Stage2CropClassifier(tl_model_path=tl_path, intra_op_threads=2)
+        clf = Stage2CropClassifier(tl_model_path=tl_path, auto_discover=False, intra_op_threads=2)
         self.assertEqual(clf.tl_backend_name, "opencv_dnn")
         self.assertEqual(rec_tl["threads"], [2])
         self.assertEqual(rec_tl["backends"], [fake_cv2_tl.dnn.DNN_BACKEND_OPENCV])  # type: ignore[attr-defined]
@@ -450,19 +463,33 @@ class TestOpenCvDnnCpuBackend(unittest.TestCase):
         self.assertGreater(conf, 0.90)
         blob_calls = rec_tl["blob_calls"]
         assert isinstance(blob_calls, list) and len(blob_calls) == 1
-        self.assertEqual(blob_calls[0]["size"], (64, 64))
+        # DEFAULT_STAGE2_TL_INPUT_HW = (64, 32) -> cv2 blobFromImage size=(W, H)=(32, 64)
+        self.assertEqual(blob_calls[0]["size"], (DEFAULT_STAGE2_TL_INPUT_HW[1], DEFAULT_STAGE2_TL_INPUT_HW[0]))
 
-      # Speed limit logits: index 6 -> 45 mph (15,20,25,30,35,40,45,...)
-      sl_logits = np.zeros((1, 13), dtype=np.float32)
-      sl_logits[0, 6] = 5.0
+      # 14-class Speed Limit logits: index 7 -> 45 mph (0, 15, 20, 25, 30, 35, 40, 45, ...)
+      sl_logits = np.zeros((1, len(STAGE2_SPEED_LIMIT_CLASSES_MPH)), dtype=np.float32)
+      sl_logits[0, 7] = 5.0
       fake_cv2_sl, rec_sl = _make_fake_cv2(forward_output=sl_logits)
       with mock.patch.dict(sys.modules, {"onnxruntime": None, "cv2": fake_cv2_sl}):
-        clf_sl = Stage2CropClassifier(sl_model_path=sl_path, intra_op_threads=2)
+        clf_sl = Stage2CropClassifier(sl_model_path=sl_path, auto_discover=False, intra_op_threads=2)
         self.assertEqual(clf_sl.sl_backend_name, "opencv_dnn")
         mph, conf_sl = clf_sl.classify_speed_limit(np.full((48, 36, 3), 230, dtype=np.uint8))
         self.assertEqual(mph, 45)
         self.assertGreater(conf_sl, 0.90)
         self.assertEqual(rec_sl["threads"], [2])
+        sl_blobs = rec_sl["blob_calls"]
+        assert isinstance(sl_blobs, list) and len(sl_blobs) == 1
+        self.assertEqual(sl_blobs[0]["size"], (DEFAULT_STAGE2_SL_INPUT_HW[1], DEFAULT_STAGE2_SL_INPUT_HW[0]))
+
+      # Legacy 13-class speed limit output (15..75 without leading 0) still decodes gracefully
+      legacy_sl_logits = np.zeros((1, 13), dtype=np.float32)
+      legacy_sl_logits[0, 6] = 5.0  # 45 mph in legacy 13-class indexing
+      fake_cv2_legacy, _ = _make_fake_cv2(forward_output=legacy_sl_logits)
+      with mock.patch.dict(sys.modules, {"onnxruntime": None, "cv2": fake_cv2_legacy}):
+        clf_legacy = Stage2CropClassifier(sl_model_path=sl_path, auto_discover=False)
+        mph_leg, conf_leg = clf_legacy.classify_speed_limit(np.full((48, 36, 3), 230, dtype=np.uint8))
+        self.assertEqual(mph_leg, 45)
+        self.assertGreater(conf_leg, 0.90)
 
   def test_cv2_dnn_load_error_degrades_gracefully(self) -> None:
     fake_cv2_bad, _ = _make_fake_cv2(raise_on_load=True)
@@ -525,10 +552,117 @@ class TestStage2CropClassifier(unittest.TestCase):
   def test_vehicle_brake_light_hsv_detection(self) -> None:
     car_crop = np.full((40, 80, 3), 50, dtype=np.uint8)
     self.assertFalse(detect_brake_lights_hsv(car_crop))
+    self.assertFalse(detect_vehicle_brake_lights(car_crop))
     # Illuminate left and right brake lights
     car_crop[14:26, 2:16] = (245, 20, 20)
     car_crop[14:26, 64:78] = (245, 20, 20)
     self.assertTrue(detect_brake_lights_hsv(car_crop))
+    self.assertTrue(detect_vehicle_brake_lights(car_crop))
+    active, score = analyze_vehicle_brake_lights(car_crop)
+    self.assertTrue(active)
+    self.assertGreater(score, 0.25)
+
+    # Distant 160m rear crop (10x14 px) with lit brake lights
+    far_car = np.full((10, 14, 3), 42, dtype=np.uint8)
+    far_car[3:7, 0:3] = (250, 25, 25)
+    far_car[3:7, 11:14] = (250, 25, 25)
+    self.assertTrue(detect_vehicle_brake_lights(far_car))
+
+    # Uniform red-painted car WITHOUT lit brake lights must NOT false-trigger
+    red_car = np.full((40, 80, 3), (185, 32, 32), dtype=np.uint8)
+    self.assertFalse(detect_vehicle_brake_lights(red_car))
+
+    # Red-painted car WITH bright glowing brake lights MUST trigger
+    red_car_braking = np.full((40, 80, 3), (155, 28, 28), dtype=np.uint8)
+    red_car_braking[14:26, 2:16] = (255, 50, 42)
+    red_car_braking[14:26, 64:78] = (255, 50, 42)
+    self.assertTrue(detect_vehicle_brake_lights(red_car_braking))
+
+  def test_horizontal_wa_housing_and_stage2_low_conf_hsv_fallback(self) -> None:
+    # Horizontal 3-lens WA housing: left=RED, mid=YELLOW, right=GREEN
+    for lit_name, expected in (("RED", TrafficLightState.RED), ("YELLOW", TrafficLightState.YELLOW), ("GREEN", TrafficLightState.GREEN)):
+      h_crop = np.full((18, 54, 3), 24, dtype=np.uint8)
+      if lit_name == "RED":
+        h_crop[4:14, 3:15] = (250, 22, 22)
+      elif lit_name == "YELLOW":
+        h_crop[4:14, 21:33] = (250, 210, 20)
+      else:
+        h_crop[4:14, 39:51] = (25, 240, 120)
+      st, conf, _ = analyze_traffic_light_hsv(h_crop)
+      self.assertEqual(st, expected)
+      self.assertGreater(conf, 0.45)
+
+    # Low-confidence (< 0.55) ONNX logits must fall back cleanly to HSV
+    flat_logits = np.array([[0.1, 0.0, 0.0, 0.8, 0.0, 0.0, 0.0]], dtype=np.float32)  # top softmax ~0.27 < 0.55
+    fake_ort_low, _ = _make_fake_ort(output=flat_logits)
+    with tempfile.TemporaryDirectory() as tmp:
+      tl_path = Path(tmp) / DEFAULT_STAGE2_TL_MODEL_NAME
+      tl_path.write_bytes(b"FAKE_TL")
+      with mock.patch.dict(sys.modules, {"onnxruntime": fake_ort_low}):
+        clf = Stage2CropClassifier(config=Stage2Config(models_dir=tmp, preferred_backend="onnxruntime"))
+        self.assertEqual(clf.tl_backend_name, "onnxruntime")
+        red_crop = _make_traffic_light_crop("RED")
+        state, conf = clf.classify_traffic_light(red_crop)
+        self.assertEqual(state, TrafficLightState.RED)
+        self.assertGreater(conf, 0.50)
+
+      # High-confidence RED_LEFT and GREEN_LEFT arrow logits map cleanly
+      arrow_logits = np.zeros((1, len(STAGE2_TRAFFIC_LIGHT_CLASSES)), dtype=np.float32)
+      arrow_logits[0, STAGE2_TRAFFIC_LIGHT_CLASSES.index("RED_LEFT")] = 5.0
+      fake_ort_arrow, _ = _make_fake_ort(output=arrow_logits)
+      with mock.patch.dict(sys.modules, {"onnxruntime": fake_ort_arrow}):
+        clf_arrow = Stage2CropClassifier(config=Stage2Config(tl_model_path=tl_path, auto_discover=False))
+        st_arr, conf_arr = clf_arrow.classify_traffic_light(_make_traffic_light_crop("RED"))
+        self.assertEqual(st_arr, TrafficLightState.RED_LEFT)
+        self.assertGreater(conf_arr, 0.90)
+
+  def test_speed_limit_threshold_and_missing_auto_discover(self) -> None:
+    with tempfile.TemporaryDirectory() as tmp:
+      # Missing models directory -> clean no-op without crash
+      disc_empty = discover_stage2_models(tmp)
+      self.assertIsNone(disc_empty["tl"])
+      self.assertIsNone(disc_empty["sl"])
+      clf_empty = Stage2CropClassifier(config=Stage2Config(models_dir=tmp))
+      self.assertEqual(clf_empty.tl_backend_name, "hsv_fallback")
+      self.assertEqual(clf_empty.sl_backend_name, "none")
+
+      # Speed limit probability < 0.65 rejected; >= 0.65 accepted; class 0 (NONE) returns 0
+      sl_path = Path(tmp) / DEFAULT_STAGE2_SL_MODEL_NAME
+      sl_path.write_bytes(b"FAKE_SL")
+      full_frame = np.full((760, 1344, 3), 220, dtype=np.uint8)
+      det_sl = RawDetection(
+        cls="speed_limit",
+        confidence=0.88,
+        bbox_px=(600.0, 300.0, 648.0, 360.0),
+        bbox_norm=(600.0 / 1344.0, 300.0 / 760.0, 648.0 / 1344.0, 360.0 / 760.0),
+      )
+
+      # Low-confidence (< 0.65) logit peak -> must NOT populate speed_limit_mph
+      low_sl = np.zeros((1, 14), dtype=np.float32)
+      low_sl[0, 5] = 1.5  # softmax ~0.25 < 0.65
+      fake_ort_low, _ = _make_fake_ort(output=low_sl)
+      with mock.patch.dict(sys.modules, {"onnxruntime": fake_ort_low}):
+        clf_low = Stage2CropClassifier(config=Stage2Config(models_dir=tmp))
+        refined = clf_low.refine_detections(full_frame, [det_sl])
+        self.assertEqual(refined[0].speed_limit_mph, 0)
+
+      # Class 0 (NONE) with high confidence -> stays 0
+      none_sl = np.zeros((1, 14), dtype=np.float32)
+      none_sl[0, 0] = 6.0
+      fake_ort_none, _ = _make_fake_ort(output=none_sl)
+      with mock.patch.dict(sys.modules, {"onnxruntime": fake_ort_none}):
+        clf_none = Stage2CropClassifier(config=Stage2Config(models_dir=tmp))
+        refined_none = clf_none.refine_detections(full_frame, [det_sl])
+        self.assertEqual(refined_none[0].speed_limit_mph, 0)
+
+      # Class index 5 (35 mph) with high confidence (>= 0.65) -> sets 35
+      hi_sl = np.zeros((1, 14), dtype=np.float32)
+      hi_sl[0, 5] = 6.0
+      fake_ort_hi, _ = _make_fake_ort(output=hi_sl)
+      with mock.patch.dict(sys.modules, {"onnxruntime": fake_ort_hi}):
+        clf_hi = Stage2CropClassifier(config=Stage2Config(models_dir=tmp))
+        refined_hi = clf_hi.refine_detections(full_frame, [det_sl])
+        self.assertEqual(refined_hi[0].speed_limit_mph, 35)
 
 
 class TestMultiFrameTracker(unittest.TestCase):
@@ -683,6 +817,83 @@ class TestMultiFrameTracker(unittest.TestCase):
     tracker2.update(far_raw, v_ego=18.0, yaw_rate=0.0, timestamp_s=1.0)
     tracker2.update(far_raw, v_ego=18.0, yaw_rate=0.0, timestamp_s=1.1)
     self.assertEqual(tracker2.update([], v_ego=18.0, yaw_rate=0.0, timestamp_s=1.2), [])
+
+  def test_distant_stopped_queue_looming_closing_rate_and_growth_accuracy(self) -> None:
+    """Verify exact closing_rate_mps and bbox_growth_rate for 95..220 m in-lane stopped queue (no EMA overshoot)."""
+    tracker = MultiFrameTracker(TrackerConfig(frame_width=COMMA4_FRAME_WIDTH, frame_height=COMMA4_FRAME_HEIGHT))
+    v_closing = 24.0  # ~54 mph approaching stopped highway queue
+    dt = 0.1
+    dist = 175.0
+    lat_m = 0.45
+    last_dets: list[VisionDetection] = []
+
+    for i in range(6):
+      ts = 50.0 + i * dt
+      bw = (TYPICAL_VEHICLE_REAR_WIDTH_M * COMMA4_FOCAL_LENGTH_PX) / dist
+      bh = bw * 0.72
+      cx = (COMMA4_FRAME_WIDTH * 0.5) + (lat_m / dist) * COMMA4_FOCAL_LENGTH_PX
+      cy = COMMA4_FRAME_HEIGHT * 0.50
+      box = (cx - 0.5 * bw, cy - 0.5 * bh, cx + 0.5 * bw, cy + 0.5 * bh)
+      raw = [RawDetection(
+        cls="vehicle_rear",
+        confidence=0.86,
+        bbox_px=box,
+        bbox_norm=HorizonCropper.full_px_to_norm(box, COMMA4_FRAME_WIDTH, COMMA4_FRAME_HEIGHT),
+        brake_lights_on=True,
+      )]
+      last_dets = tracker.update(raw, v_ego=v_closing, yaw_rate=0.0, timestamp_s=ts)
+      dist -= v_closing * dt
+
+    self.assertEqual(len(last_dets), 1)
+    det = last_dets[0]
+    self.assertEqual(det.cls, "vehicle_rear")
+    self.assertTrue(det.brake_lights_on)
+    self.assertGreaterEqual(det.distance_m, 95.0)
+    self.assertLessEqual(det.distance_m, 220.0)
+    self.assertLessEqual(abs(det.lateral_offset_m), 2.2)
+    # Exact closing rate (~24.0 m/s), NOT inflated 2.2x (~53 m/s) by lagged EMA subtraction
+    self.assertAlmostEqual(det.closing_rate_mps, v_closing, delta=1.5)
+    self.assertGreaterEqual(det.bbox_growth_rate, 0.08)
+
+  def test_stop_ahead_w3_1_and_speed_limit_phase_gating_and_tracking(self) -> None:
+    self.assertIn("stop_ahead_w3_1", PHASE_ACTIVE_CLASSES[2])
+    self.assertIn("stop_ahead_w3_1", PHASE_ACTIVE_CLASSES[3])
+    self.assertIn("speed_limit", PHASE_ACTIVE_CLASSES[3])
+
+    # Stage-2 SL enabled in Phase 2 automatically activates "speed_limit" in SignVisionPipeline
+    box_w3 = _make_stop_sign_box(85.0, lateral_m=3.2, frame_w=COMMA4_FRAME_WIDTH, frame_h=COMMA4_FRAME_HEIGHT, focal_px=COMMA4_FOCAL_LENGTH_PX)
+    box_sl = (900.0, 340.0, 926.0, 374.0)
+
+    def _mock_s1(_crop: np.ndarray, _meta: HorizonCropMeta) -> list[RawDetection]:
+      return [
+        RawDetection(
+          cls="stop_ahead_w3_1",
+          confidence=0.88,
+          bbox_px=box_w3,
+          bbox_norm=HorizonCropper.full_px_to_norm(box_w3, COMMA4_FRAME_WIDTH, COMMA4_FRAME_HEIGHT),
+        ),
+        RawDetection(
+          cls="speed_limit",
+          confidence=0.85,
+          bbox_px=box_sl,
+          bbox_norm=HorizonCropper.full_px_to_norm(box_sl, COMMA4_FRAME_WIDTH, COMMA4_FRAME_HEIGHT),
+        ),
+      ]
+
+    pipe = SignVisionPipeline(
+      stage1=Stage1Detector(Stage1Config(phase=2), backend=_mock_s1),
+      stage2=Stage2CropClassifier(sl_backend=lambda _c: (35, 0.92), auto_discover=False),
+    )
+    frame = np.full((COMMA4_FRAME_HEIGHT, COMMA4_FRAME_WIDTH, 3), 80, dtype=np.uint8)
+    dets, _ = pipe.process_frame(frame, v_ego=18.0, timestamp=1.0, force_run=True)
+    by_cls = {d.cls: d for d in dets}
+    self.assertIn("stop_ahead_w3_1", by_cls)
+    self.assertIn("speed_limit", by_cls)
+    self.assertAlmostEqual(by_cls["stop_ahead_w3_1"].distance_m, 86.1, delta=2.5)
+    self.assertEqual(by_cls["stop_ahead_w3_1"].stop_kind, getattr(StopKind, "STOP_AHEAD", StopKind.NONE))
+    self.assertEqual(by_cls["speed_limit"].stop_kind, getattr(StopKind, "SPEED_LIMIT", StopKind.NONE))
+    self.assertEqual(by_cls["speed_limit"].speed_limit_mph, 35)
+    self.assertGreater(by_cls["speed_limit"].distance_m, 10.0)
 
 
 class TestComputeWatchdog(unittest.TestCase):
@@ -844,6 +1055,69 @@ class TestSignVisionPipelineAndRunner(unittest.TestCase):
 
     annotated = render_annotated_frame(frame, dets, st)
     self.assertEqual(annotated.shape, frame.shape)
+
+  def test_render_annotated_frame_skips_zero_zero_and_degenerate_boxes(self) -> None:
+    """Close-range FOV-exit dead-reckoned `(0, 0, 0, 0)` and degenerate boxes must NOT draw at `(0, 0)`."""
+    frame = np.full((240, 320, 3), 40, dtype=np.uint8)
+    st = SignVisionPipeline().last_status
+
+    bad_dets = [
+      VisionDetection(track_id=1, cls="stop_sign", bbox_px=(0.0, 0.0, 0.0, 0.0)),
+      VisionDetection(track_id=2, cls="stop_sign", bbox_px=(0.0, 0.0, 1.0, 1.0)),
+      VisionDetection(track_id=3, cls="traffic_light", bbox_px=(100.0, 80.0, 100.0, 120.0)),
+      VisionDetection(track_id=4, cls="vehicle_rear", bbox_px=(140.0, 120.0, 100.0, 80.0)),
+      VisionDetection(track_id=5, cls="stop_sign", bbox_px=(-20.0, -20.0, 0.0, 0.0)),
+      VisionDetection(track_id=6, cls="stop_sign", bbox_px=(float("nan"), 0.0, 20.0, 20.0)),
+    ]
+    out = render_annotated_frame(frame, bad_dets, st)
+    # Corner pixels (0..6, 0..6) outside the watchdog bar [8:22, 8:88] must remain completely untouched
+    self.assertTrue(np.all(out[0:7, 0:7] == 40))
+
+    # Meanwhile a valid box still renders cleanly
+    good_det = VisionDetection(track_id=7, cls="stop_sign", bbox_px=(120.0, 100.0, 180.0, 160.0))
+    out_good = render_annotated_frame(frame, [bad_dets[0], good_det], st)
+    self.assertTrue(np.all(out_good[0:7, 0:7] == 40))
+    self.assertEqual(tuple(int(c) for c in out_good[100, 130]), (235, 55, 55))
+
+  def test_estimate_frame_visibility_flags_and_pipeline_exposure(self) -> None:
+    # 1. Dry daylight frame: bright blue sky + dark gray road -> both False
+    dry_day = np.zeros((380, 672, 3), dtype=np.uint8)
+    dry_day[:160, :] = (135, 175, 225)
+    dry_day[160:, :] = (78, 80, 84)
+    self.assertEqual(estimate_frame_visibility_flags(dry_day), {"snow_glare": False, "wet_glare": False})
+
+    # 2. Dry night frame: dark sky + dark asphalt -> both False
+    dry_night = np.full((380, 672, 3), 22, dtype=np.uint8)
+    self.assertEqual(estimate_frame_visibility_flags(dry_night), {"snow_glare": False, "wet_glare": False})
+
+    # 3. Snow-covered WA road / snow glare: flat high-luminance white road -> snow_glare=True
+    snow_frame = np.zeros((380, 672, 3), dtype=np.uint8)
+    snow_frame[:160, :] = (185, 192, 200)
+    snow_frame[160:, :] = (218, 222, 226)
+    snow_flags = estimate_frame_visibility_flags(snow_frame)
+    self.assertTrue(snow_flags["snow_glare"])
+    self.assertFalse(snow_flags["wet_glare"])
+
+    # 4. Night / overcast wet road with specular reflection streaks -> wet_glare=True
+    wet_frame = np.zeros((380, 672, 3), dtype=np.uint8)
+    wet_frame[:160, :] = (25, 28, 35)       # dark sky
+    wet_frame[160:, :] = (42, 44, 48)       # dark wet asphalt
+    # Bright vertical specular reflection streaks on lower road (~14% of road area)
+    wet_frame[220:355, 180:220] = (235, 232, 225)
+    wet_frame[230:355, 420:465] = (240, 235, 220)
+    wet_flags = estimate_frame_visibility_flags(wet_frame)
+    self.assertFalse(wet_flags["snow_glare"])
+    self.assertTrue(wet_flags["wet_glare"])
+
+    # Pipeline exposes last_visibility_flags and resets cleanly
+    pipe = SignVisionPipeline(stage2=Stage2CropClassifier(auto_discover=False))
+    self.assertEqual(pipe.last_visibility_flags, {"snow_glare": False, "wet_glare": False})
+    pipe.process_frame(snow_frame, v_ego=15.0, timestamp=1.0, force_run=True)
+    self.assertEqual(pipe.last_visibility_flags, {"snow_glare": True, "wet_glare": False})
+    pipe.process_frame(wet_frame, v_ego=15.0, timestamp=1.5, force_run=True)
+    self.assertEqual(pipe.last_visibility_flags, {"snow_glare": False, "wet_glare": True})
+    pipe.reset()
+    self.assertEqual(pipe.last_visibility_flags, {"snow_glare": False, "wet_glare": False})
 
   def test_visionipc_runner_graceful_fallback(self) -> None:
     stream = resolve_narrow_road_stream_type()

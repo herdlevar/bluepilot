@@ -1,12 +1,12 @@
 """Unit tests for flywheel/teacher_trainer.py (Teacher QA, YOLO dataset export, 4-gate promotion, hot-push/rollback)."""
 from __future__ import annotations
 
-from datetime import datetime
+from datetime import datetime, timedelta, timezone
 import json
 from pathlib import Path
 import tempfile
 import unittest
-from zoneinfo import ZoneInfo
+from zoneinfo import ZoneInfo, ZoneInfoNotFoundError
 
 import numpy as np
 
@@ -53,7 +53,10 @@ def _make_test_cfg(root: Path, **overrides: object) -> FlywheelConfig:
 
 
 def _make_guard(cfg: FlywheelConfig, *, hour_pt: int = 2, running_procs: tuple[str, ...] = ()) -> PoliteGpuGuard:
-  tz = ZoneInfo("America/Los_Angeles")
+  try:
+    tz = ZoneInfo("America/Los_Angeles")
+  except (ZoneInfoNotFoundError, KeyError, OSError):
+    tz = timezone(timedelta(hours=-8))
   fixed_now = datetime(2026, 12, 20, hour_pt, 30, 0, tzinfo=tz)
   return PoliteGpuGuard(
     cfg,

@@ -11,6 +11,7 @@ import unittest
 from bluepilot.selfdrive.anticipate.long_hook import apply_anticipate_longitudinal, combine_anticipate_decision
 from bluepilot.selfdrive.anticipate.planner import (
   AnticipatePlanner,
+  compute_hybrid_regen_headroom,
   compute_pscm_curve_speed,
   compute_yellow_dilemma_decel,
 )
@@ -22,11 +23,14 @@ from bluepilot.selfdrive.anticipate.types import (
   HybridRegenConfig,
   MapAnchor,
   RegenProfile,
+  SpeedLimitMode,
   StopKind,
   TrafficLightState,
   VisionDetection,
   WatchdogMode,
   WatchdogStatus,
+  WeatherMode,
+  WeatherTier,
 )
 
 _BASE_LAT = 45.500000
@@ -659,6 +663,585 @@ class TestShadowModeAndLongHookSafety(unittest.TestCase):
     a_capnp, stop_capnp = apply_anticipate_longitudinal(self._make_sm(msg_capnp), cp_on, 16.0, 0.5, False)
     self.assertAlmostEqual(a_capnp, -1.35)
     self.assertFalse(stop_capnp)
+
+    # v2 belt-and-suspenders: weatherShadowLatched forces pass-through even if shadowMode=False & actuate=True
+    msg_snow_latched = SimpleNamespace(
+      valid=True, enabled=True, shadowMode=False, weatherShadowLatched=True, actuate=True,
+      state=int(AnticipateStateCode.VISION_CONFIRMED_BRAKING),
+      stopKind=int(StopKind.STOP_SIGN), aTargetMps2=-1.5, xVirtualStopM=35.0,
+    )
+    self.assertEqual(apply_anticipate_longitudinal(self._make_sm(msg_snow_latched), cp_on, 16.0, 0.4, False), (0.4, False))
+
+    # v2 belt-and-suspenders: STOP_AHEAD cap at -0.65 and never should_stop
+    msg_stop_ahead = SimpleNamespace(
+      valid=True, enabled=True, shadowMode=False, actuate=True,
+      state=int(AnticipateStateCode.MAP_PRE_COAST),
+      stopKind=int(StopKind.STOP_AHEAD), aTargetMps2=-1.8, xVirtualStopM=-1.0, shouldStop=True,
+    )
+    a_sa, stop_sa = apply_anticipate_longitudinal(self._make_sm(msg_stop_ahead), cp_on, 16.0, 0.3, False)
+    self.assertAlmostEqual(a_sa, -0.65)
+    self.assertFalse(stop_sa)
+
+    # v2 belt-and-suspenders: distant STOPPED_VEHICLE queue looming cap at -1.00
+    msg_queue = SimpleNamespace(
+      valid=True, enabled=True, shadowMode=False, actuate=True,
+      state=int(AnticipateStateCode.MAP_PRE_COAST),
+      stopKind=int(StopKind.STOPPED_VEHICLE), aTargetMps2=-2.2, xVirtualStopM=120.0,
+    )
+    a_q, stop_q = apply_anticipate_longitudinal(self._make_sm(msg_queue), cp_on, 22.0, 0.3, False)
+    self.assertAlmostEqual(a_q, -1.00)
+    self.assertFalse(stop_q)
+
+    # v2 belt-and-suspenders: SPEED_LIMIT early-regen in CLEAR capped cleanly at -1.20 and never should_stop
+    msg_sl = SimpleNamespace(
+      valid=True, enabled=True, shadowMode=False, actuate=True,
+      state=int(AnticipateStateCode.CLEAR),
+      stopKind=int(StopKind.SPEED_LIMIT),
+      speedLimitMph=35,
+      speedLimitTargetMps=17.88,
+      aTargetMps2=-2.5,
+      xVirtualStopM=-1.0,
+      shouldStop=True,
+    )
+    a_sl, stop_sl = apply_anticipate_longitudinal(self._make_sm(msg_sl), cp_on, 24.5, 0.4, False)
+    self.assertAlmostEqual(a_sl, -1.20)
+    self.assertFalse(stop_sl)
+
+
+class TestMaverickV2PlannerFeatures(unittest.TestCase):
+  def test_weather_snow_shadow_latch_and_wet_decel_softening(self) -> None:
+    # 1. Snow-shadow latch via esp_active forces effective shadow mode / actuate=False
+    planner = AnticipatePlanner()
+    anchor = _make_anchor(100.0, StopKind.STOP_SIGN, node_id=9101)
+    det = _make_stop_det(100.0, closing_rate_mps=18.0)
+
+    dec_esp = planner.update(
+      EgoState(v_ego_mps=18.0, esp_active=True, timestamp_s=0.0),
+      anchor,
+      [det],
+      enabled=True,
+      shadow_mode=False,
+      dt=0.1,
+    )
+    self.assertEqual(dec_esp.weather_tier, WeatherTier.SNOW_SHADOW)
+    self.assertTrue(dec_esp.weather_shadow_latched)
+    self.assertTrue(dec_esp.shadow_mode)
+    self.assertFalse(dec_esp.actuate)
+
+    # Persists on next frame even after esp_active clears
+    dec_persist = planner.update(
+      EgoState(v_ego_mps=18.0, esp_active=False, timestamp_s=0.5),
+      anchor,
+      [det],
+      enabled=True,
+      shadow_mode=False,
+      dt=0.1,
+    )
+    self.assertEqual(dec_persist.weather_tier, WeatherTier.SNOW_SHADOW)
+    self.assertTrue(dec_persist.weather_shadow_latched)
+    self.assertFalse(dec_persist.actuate)
+
+    # Manual DRY override clears latch and restores actuation
+    dec_dry = planner.update(
+      EgoState(v_ego_mps=18.0, weather_mode=int(WeatherMode.DRY), timestamp_s=1.0),
+      anchor,
+      [det],
+      enabled=True,
+      shadow_mode=False,
+      dt=0.1,
+    )
+    self.assertEqual(dec_dry.weather_tier, WeatherTier.DRY)
+    self.assertFalse(dec_dry.weather_shadow_latched)
+    self.assertFalse(dec_dry.shadow_mode)
+    self.assertTrue(dec_dry.actuate)
+
+    # 2. WET tier softens comfort decel (-2.0 -> -1.2), extends pre-coast (180 -> 225 m),
+    #    and softens yellow dilemma commit (2.2 -> 1.5 m/s^2)
+    dry_planner = AnticipatePlanner()
+    wet_planner = AnticipatePlanner()
+    for i in range(30):
+      d_dry = dry_planner.update(
+        EgoState(v_ego_mps=18.0, timestamp_s=i * 0.1),
+        _make_anchor(100.0, StopKind.STOP_SIGN, node_id=9102),
+        [_make_stop_det(100.0, closing_rate_mps=18.0)],
+        enabled=True,
+        shadow_mode=False,
+        dt=0.1,
+      )
+      d_wet = wet_planner.update(
+        EgoState(v_ego_mps=18.0, wipers_on=True, ambient_temp_c=9.0, timestamp_s=i * 0.1),
+        _make_anchor(100.0, StopKind.STOP_SIGN, node_id=9102),
+        [_make_stop_det(100.0, closing_rate_mps=18.0)],
+        enabled=True,
+        shadow_mode=False,
+        dt=0.1,
+      )
+    self.assertEqual(d_wet.weather_tier, WeatherTier.WET)
+    self.assertTrue(d_wet.actuate)
+    self.assertLess(d_dry.a_target_mps2, -1.5)
+    self.assertGreaterEqual(d_wet.a_target_mps2, -1.20 - 1e-6)
+    self.assertAlmostEqual(d_wet.a_target_mps2, -1.20, places=2)
+
+    # Extended pre-coast at 210 m: DRY is CLEAR, WET starts MAP_PRE_COAST
+    far_anchor = _make_anchor(210.0, StopKind.STOP_SIGN, node_id=9103)
+    self.assertEqual(
+      AnticipatePlanner().update(EgoState(v_ego_mps=20.0), far_anchor, [], enabled=True, shadow_mode=False).state,
+      AnticipateStateCode.CLEAR,
+    )
+    self.assertEqual(
+      AnticipatePlanner().update(EgoState(v_ego_mps=20.0, wipers_on=True), far_anchor, [], enabled=True, shadow_mode=False).state,
+      AnticipateStateCode.MAP_PRE_COAST,
+    )
+
+    # Yellow dilemma at v=15 m/s, d=60 m (a_req=1.97): DRY stops, WET commits (threshold 1.5)
+    y_anchor = _make_anchor(60.0, StopKind.TRAFFIC_SIGNAL, node_id=9104)
+    y_det = _make_light_det(60.0, TrafficLightState.YELLOW)
+    self.assertEqual(
+      AnticipatePlanner().update(EgoState(v_ego_mps=15.0), y_anchor, [y_det], enabled=True, shadow_mode=False).state,
+      AnticipateStateCode.VISION_CONFIRMED_BRAKING,
+    )
+    self.assertEqual(
+      AnticipatePlanner().update(EgoState(v_ego_mps=15.0, wipers_on=True), y_anchor, [y_det], enabled=True, shadow_mode=False).state,
+      AnticipateStateCode.YELLOW_COMMIT,
+    )
+
+  def test_maverick_hybrid_regen_ceiling_soc_and_voltage_scaling(self) -> None:
+    # Unavailable or nominal SOC -> headroom 1.0
+    self.assertAlmostEqual(compute_hybrid_regen_headroom(EgoState()), 1.0)
+    self.assertAlmostEqual(compute_hybrid_regen_headroom(EgoState(hv_soc_perc=65.0, hv_soc_max_perc=78.0)), 1.0)
+    self.assertAlmostEqual(compute_hybrid_regen_headroom(EgoState(hv_soc_perc=70.0, hv_soc_max_perc=78.0)), 1.0)
+    # Midpoint & ceiling ramp
+    self.assertAlmostEqual(compute_hybrid_regen_headroom(EgoState(hv_soc_perc=74.0, hv_soc_max_perc=78.0)), 0.725, places=3)
+    self.assertAlmostEqual(compute_hybrid_regen_headroom(EgoState(hv_soc_perc=78.0, hv_soc_max_perc=78.0)), 0.45, places=3)
+    self.assertAlmostEqual(compute_hybrid_regen_headroom(EgoState(hv_soc_perc=84.0, hv_soc_max_perc=78.0)), 0.45, places=3)
+    # Unset soc_max (0.0) uses 68%..78% default ramp
+    self.assertAlmostEqual(compute_hybrid_regen_headroom(EgoState(hv_soc_perc=68.0, hv_soc_max_perc=0.0)), 1.0, places=3)
+    self.assertAlmostEqual(compute_hybrid_regen_headroom(EgoState(hv_soc_perc=73.0, hv_soc_max_perc=0.0)), 0.725, places=3)
+    # Voltage ceiling within 6 V of hv_volt_high_limit
+    self.assertAlmostEqual(
+      compute_hybrid_regen_headroom(EgoState(hv_soc_perc=50.0, hv_volt_actual=297.0, hv_volt_high_limit=300.0)),
+      0.725,
+      places=3,
+    )
+    self.assertAlmostEqual(
+      compute_hybrid_regen_headroom(EgoState(hv_soc_perc=50.0, hv_volt_actual=300.0, hv_volt_high_limit=300.0)),
+      0.45,
+      places=3,
+    )
+
+    # Planner scales regen_sweet_max_mps2 and extends map_pre_coast_start_m smoothly up to 240 m
+    planner = AnticipatePlanner()
+    far_anchor = _make_anchor(230.0, StopKind.STOP_SIGN, node_id=9201)
+    dec_low_soc = planner.update(EgoState(v_ego_mps=20.0, hv_soc_perc=55.0), far_anchor, [], enabled=True, shadow_mode=False)
+    self.assertEqual(dec_low_soc.state, AnticipateStateCode.CLEAR)
+    self.assertAlmostEqual(dec_low_soc.regen_headroom, 1.0)
+
+    dec_hi_soc = planner.update(
+      EgoState(v_ego_mps=20.0, hv_soc_perc=78.0, hv_soc_max_perc=78.0, timestamp_s=0.2),
+      far_anchor,
+      [],
+      enabled=True,
+      shadow_mode=False,
+    )
+    self.assertEqual(dec_hi_soc.state, AnticipateStateCode.MAP_PRE_COAST)
+    self.assertAlmostEqual(dec_hi_soc.regen_headroom, 0.45, places=3)
+    self.assertAlmostEqual(dec_hi_soc.hv_soc_perc, 78.0)
+    self.assertAlmostEqual(planner.last_effective_config.map_pre_coast_start_m, 240.0, places=2)
+    self.assertAlmostEqual(planner.last_effective_config.regen_sweet_max_mps2, 1.50 * 0.45, places=3)
+
+  def test_stop_ahead_w3_1_pre_coast_never_full_stops_and_primes_stop_sign(self) -> None:
+    planner = AnticipatePlanner()
+    sa_det = VisionDetection(
+      track_id=501,
+      cls="stop_ahead_w3_1",
+      confidence=0.80,
+      distance_m=90.0,
+      in_forward_cone=True,
+      right_of_path=True,
+      hits=3,
+      closing_rate_mps=16.0,
+    )
+    self.assertEqual(sa_det.resolved_stop_kind, StopKind.STOP_AHEAD)
+
+    # Confirming unmapped STOP_AHEAD initiates gentle MAP_PRE_COAST (<= 0.65 m/s^2, never full stop)
+    for i in range(15):
+      dec = planner.update(
+        EgoState(v_ego_mps=18.0, timestamp_s=i * 0.1),
+        None,
+        [sa_det] if i == 0 else [],
+        enabled=True,
+        shadow_mode=False,
+        dt=0.1,
+      )
+      self.assertEqual(dec.state, AnticipateStateCode.MAP_PRE_COAST)
+      self.assertEqual(dec.stop_kind, StopKind.STOP_AHEAD)
+      self.assertGreaterEqual(dec.a_target_mps2, -0.65 - 1e-6)
+      self.assertFalse(dec.should_stop)
+      self.assertEqual(dec.x_virtual_stop_m, -1.0)
+    self.assertLess(dec.a_target_mps2, -0.30)
+
+    # At low speed (<= 4.5 m/s), STOP_AHEAD NEVER stops the vehicle or enters STOPPED_HOLD
+    for i in range(15, 30):
+      dec_slow = planner.update(
+        EgoState(v_ego_mps=4.0, timestamp_s=i * 0.1),
+        None,
+        [],
+        enabled=True,
+        shadow_mode=False,
+        dt=0.1,
+      )
+      self.assertNotEqual(dec_slow.state, AnticipateStateCode.STOPPED_HOLD)
+      self.assertFalse(dec_slow.should_stop)
+    self.assertAlmostEqual(dec_slow.a_target_mps2, 0.0, places=3)
+    self.assertFalse(dec_slow.actuate)
+
+    # While primed, unmapped STOP_SIGN confirms at lowered threshold (3 frames, conf 0.48)
+    weak_stop = _make_stop_det(70.0, hits=3, confidence=0.48, closing_rate_mps=14.0)
+    # Without STOP_AHEAD priming, fresh planner stays CLEAR
+    self.assertEqual(
+      AnticipatePlanner().update(EgoState(v_ego_mps=14.0), None, [weak_stop], enabled=True, shadow_mode=False).state,
+      AnticipateStateCode.CLEAR,
+    )
+    # With STOP_AHEAD priming active, confirms immediately into VISION_CONFIRMED_BRAKING!
+    dec_primed = planner.update(
+      EgoState(v_ego_mps=14.0, timestamp_s=3.5),
+      None,
+      [weak_stop],
+      enabled=True,
+      shadow_mode=False,
+      dt=0.1,
+    )
+    self.assertEqual(dec_primed.state, AnticipateStateCode.VISION_CONFIRMED_BRAKING)
+    self.assertEqual(dec_primed.stop_kind, StopKind.STOP_SIGN)
+
+    # Expiry after > 8.0 s returns to CLEAR
+    planner_exp = AnticipatePlanner()
+    planner_exp.update(EgoState(v_ego_mps=10.0, timestamp_s=0.0), None, [sa_det], enabled=True, shadow_mode=False, dt=0.1)
+    dec_expired = planner_exp.update(EgoState(v_ego_mps=10.0, timestamp_s=9.0), None, [], enabled=True, shadow_mode=False, dt=0.1)
+    self.assertEqual(dec_expired.state, AnticipateStateCode.CLEAR)
+
+  def test_turn_arrow_lane_awareness_red_left_blinker_gating(self) -> None:
+    anchor = _make_anchor(85.0, StopKind.TRAFFIC_SIGNAL, node_id=9301)
+    straight_green = _make_light_det(85.0, TrafficLightState.GREEN, confidence=0.82, light_confidence=0.82, track_id=31)
+    adj_red_left = _make_light_det(85.0, TrafficLightState.RED_LEFT, confidence=0.95, light_confidence=0.95, track_id=32)
+
+    # 1. Going straight (left_blinker=False) with straight GREEN + higher-conf adjacent RED_LEFT -> CLEAR!
+    planner_straight = AnticipatePlanner()
+    dec_straight = planner_straight.update(
+      EgoState(v_ego_mps=18.0, left_blinker=False),
+      anchor,
+      [adj_red_left, straight_green],
+      enabled=True,
+      shadow_mode=False,
+    )
+    self.assertEqual(dec_straight.state, AnticipateStateCode.CLEAR)
+    self.assertEqual(dec_straight.a_target_mps2, 0.0)
+    self.assertFalse(dec_straight.actuate)
+
+    # 2. Unmapped RED_LEFT with left_blinker=False -> CLEAR (never false-stops!)
+    dec_unmapped_off = AnticipatePlanner().update(
+      EgoState(v_ego_mps=18.0, left_blinker=False),
+      None,
+      [adj_red_left],
+      enabled=True,
+      shadow_mode=False,
+    )
+    self.assertEqual(dec_unmapped_off.state, AnticipateStateCode.CLEAR)
+
+    # 3. Left turn intended (left_blinker=True) with straight GREEN + RED_LEFT -> VISION_CONFIRMED_BRAKING!
+    planner_left = AnticipatePlanner()
+    dec_left = planner_left.update(
+      EgoState(v_ego_mps=18.0, left_blinker=True),
+      anchor,
+      [adj_red_left, straight_green],
+      enabled=True,
+      shadow_mode=False,
+    )
+    self.assertEqual(dec_left.state, AnticipateStateCode.VISION_CONFIRMED_BRAKING)
+    self.assertEqual(dec_left.light_state, TrafficLightState.RED_LEFT)
+    self.assertTrue(dec_left.actuate)
+    self.assertLess(dec_left.a_target_mps2, 0.0)
+
+    # 4. Left turn intended (left_blinker=True) with unmapped RED_LEFT -> VISION_CONFIRMED_BRAKING!
+    dec_unmapped_on = AnticipatePlanner().update(
+      EgoState(v_ego_mps=18.0, left_blinker=True),
+      None,
+      [adj_red_left],
+      enabled=True,
+      shadow_mode=False,
+    )
+    self.assertEqual(dec_unmapped_on.state, AnticipateStateCode.VISION_CONFIRMED_BRAKING)
+
+  def test_speed_limit_display_only_vs_early_regen_and_gas_override(self) -> None:
+    sl_det_low_conf = VisionDetection(track_id=601, cls="speed_limit", confidence=0.60, speed_limit_mph=35, hits=5)
+    sl_det_ok = VisionDetection(track_id=602, cls="speed_limit", confidence=0.82, speed_limit_mph=35, hits=1)
+
+    # 1. Low confidence (< 0.70) or < 3 frames never locks
+    planner = AnticipatePlanner()
+    dec0 = planner.update(
+      EgoState(v_ego_mps=24.6, speed_limit_mode=int(SpeedLimitMode.DISPLAY_ONLY), speed_limit_offset_mph=5, timestamp_s=0.0),
+      None,
+      [sl_det_low_conf],
+      enabled=True,
+      shadow_mode=False,
+    )
+    self.assertEqual(dec0.speed_limit_mph, 0)
+    self.assertEqual(dec0.speed_limit_target_mps, -1.0)
+
+    # 2 consecutive frames -> still not locked; 3rd frame locks 35 mph!
+    for i in range(2):
+      d_pre = planner.update(
+        EgoState(v_ego_mps=24.6, speed_limit_mode=int(SpeedLimitMode.DISPLAY_ONLY), speed_limit_offset_mph=5, timestamp_s=0.1 * (i + 1)),
+        None,
+        [sl_det_ok],
+        enabled=True,
+        shadow_mode=False,
+      )
+      self.assertEqual(d_pre.speed_limit_mph, 0)
+
+    d_disp = planner.update(
+      EgoState(v_ego_mps=24.6, speed_limit_mode=int(SpeedLimitMode.DISPLAY_ONLY), speed_limit_offset_mph=5, timestamp_s=0.3),
+      None,
+      [sl_det_ok],
+      enabled=True,
+      shadow_mode=False,
+    )
+    expected_target = (35 + 5) * 0.44704
+    self.assertEqual(d_disp.speed_limit_mph, 35)
+    self.assertAlmostEqual(d_disp.speed_limit_target_mps, expected_target, places=4)
+    # DISPLAY_ONLY publishes telemetry with ZERO braking!
+    self.assertEqual(d_disp.a_target_mps2, 0.0)
+    self.assertFalse(d_disp.actuate)
+
+    # 2. Switch to EARLY_REGEN at 55 mph (24.6 m/s) > target + 0.5 -> smooth -0.8..-1.2 m/s^2 regen
+    for i in range(20):
+      d_regen = planner.update(
+        EgoState(v_ego_mps=24.6, speed_limit_mode=int(SpeedLimitMode.EARLY_REGEN), speed_limit_offset_mph=5, timestamp_s=0.4 + i * 0.1),
+        None,
+        [],
+        enabled=True,
+        shadow_mode=False,
+        dt=0.1,
+      )
+    self.assertEqual(d_regen.speed_limit_mph, 35)
+    self.assertEqual(d_regen.stop_kind, StopKind.SPEED_LIMIT)
+    self.assertTrue(d_regen.actuate)
+    self.assertFalse(d_regen.should_stop)
+    self.assertLessEqual(d_regen.a_target_mps2, -0.80)
+    self.assertGreaterEqual(d_regen.a_target_mps2, -1.20 - 1e-6)
+
+    # 3. Gas override yields immediately
+    d_gas = planner.update(
+      EgoState(
+        v_ego_mps=24.6,
+        gas_pressed=True,
+        speed_limit_mode=int(SpeedLimitMode.EARLY_REGEN),
+        speed_limit_offset_mph=5,
+        timestamp_s=3.0,
+      ),
+      None,
+      [],
+      enabled=True,
+      shadow_mode=False,
+      dt=0.1,
+    )
+    self.assertEqual(d_gas.a_target_mps2, 0.0)
+    self.assertFalse(d_gas.actuate)
+
+    # 4. Mode OFF clears speed limit telemetry
+    d_off = planner.update(
+      EgoState(v_ego_mps=24.6, speed_limit_mode=int(SpeedLimitMode.OFF), timestamp_s=3.2),
+      None,
+      [sl_det_ok],
+      enabled=True,
+      shadow_mode=False,
+    )
+    self.assertEqual(d_off.speed_limit_mph, 0)
+    self.assertEqual(d_off.speed_limit_target_mps, -1.0)
+    self.assertFalse(d_off.actuate)
+
+  def test_smart_green_light_chime_lead_gating_cooldown_and_param_disable(self) -> None:
+    planner = AnticipatePlanner()
+    anchor = _make_anchor(3.0, StopKind.TRAFFIC_SIGNAL, node_id=9401, stop_north_m=50.0)
+    red_sig = _make_light_det(3.0, TrafficLightState.RED, confidence=0.90, light_confidence=0.90, track_id=41)
+    green_sig = _make_light_det(3.0, TrafficLightState.GREEN, confidence=0.90, light_confidence=0.85, track_id=41)
+    green_low = _make_light_det(3.0, TrafficLightState.GREEN, confidence=0.90, light_confidence=0.50, track_id=41)
+
+    # Bring to STOPPED_HOLD at red traffic signal
+    dec_hold = planner.update(
+      EgoState(v_ego_mps=0.02, standstill=True, lat=_lat_north(47.0), lon=_BASE_LON, timestamp_s=0.0),
+      anchor,
+      [red_sig],
+      enabled=True,
+      shadow_mode=False,
+      dt=0.1,
+    )
+    self.assertEqual(dec_hold.state, AnticipateStateCode.STOPPED_HOLD)
+    self.assertEqual(dec_hold.audio_cue, AudioCue.HOLD_CHIME)
+    self.assertFalse(dec_hold.green_light_ready)
+
+    # Low-confidence green (< 0.60) never fires chime
+    for i in range(4):
+      d_low = planner.update(
+        EgoState(v_ego_mps=0.0, standstill=True, lat=_lat_north(47.0), lon=_BASE_LON, timestamp_s=0.1 * (i + 1)),
+        anchor,
+        [green_low],
+        enabled=True,
+        shadow_mode=False,
+        dt=0.1,
+      )
+      self.assertFalse(d_low.green_light_ready)
+      self.assertEqual(d_low.audio_cue, AudioCue.NONE)
+
+    # Stopped lead vehicle within 12 m blocks chime even after 3+ high-conf green frames
+    for i in range(4):
+      d_blk = planner.update(
+        EgoState(
+          v_ego_mps=0.0,
+          standstill=True,
+          lat=_lat_north(47.0),
+          lon=_BASE_LON,
+          lead_present=True,
+          lead_d_rel_m=6.0,
+          lead_v_lead_mps=0.1,
+          timestamp_s=1.0 + i * 0.1,
+        ),
+        anchor,
+        [green_sig],
+        enabled=True,
+        shadow_mode=False,
+        dt=0.1,
+      )
+      self.assertEqual(d_blk.state, AnticipateStateCode.STOPPED_HOLD)
+      self.assertFalse(d_blk.green_light_ready)
+      self.assertEqual(d_blk.audio_cue, AudioCue.NONE)
+
+    # Lead vehicle pulls away (v_lead > 0.8 m/s) -> fires GREEN_LIGHT_CHIME + green_light_ready=True!
+    d_go = planner.update(
+      EgoState(
+        v_ego_mps=0.0,
+        standstill=True,
+        lat=_lat_north(47.0),
+        lon=_BASE_LON,
+        lead_present=True,
+        lead_d_rel_m=7.5,
+        lead_v_lead_mps=1.2,
+        timestamp_s=1.5,
+      ),
+      anchor,
+      [green_sig],
+      enabled=True,
+      shadow_mode=False,
+      dt=0.1,
+    )
+    self.assertEqual(d_go.state, AnticipateStateCode.STOPPED_HOLD)  # still never auto-proceeds!
+    self.assertTrue(d_go.should_stop)
+    self.assertTrue(d_go.green_light_ready)
+    self.assertEqual(d_go.audio_cue, AudioCue.GREEN_LIGHT_CHIME)
+
+    # Within 8 s cooldown: stays green_light_ready=True, does NOT spam audio cue
+    d_cool = planner.update(
+      EgoState(v_ego_mps=0.0, standstill=True, lat=_lat_north(47.0), lon=_BASE_LON, lead_present=False, timestamp_s=5.0),
+      anchor,
+      [green_sig],
+      enabled=True,
+      shadow_mode=False,
+      dt=0.1,
+    )
+    self.assertTrue(d_cool.green_light_ready)
+    self.assertEqual(d_cool.audio_cue, AudioCue.NONE)
+
+    # After 8 s cooldown (t=9.6 >= 1.5 + 8.0): fires reminder chime cleanly
+    d_remind = planner.update(
+      EgoState(v_ego_mps=0.0, standstill=True, lat=_lat_north(47.0), lon=_BASE_LON, lead_present=False, timestamp_s=9.6),
+      anchor,
+      [green_sig],
+      enabled=True,
+      shadow_mode=False,
+      dt=0.1,
+    )
+    self.assertTrue(d_remind.green_light_ready)
+    self.assertEqual(d_remind.audio_cue, AudioCue.GREEN_LIGHT_CHIME)
+
+    # Gated off when ego.green_chime_enabled=False
+    d_disabled = planner.update(
+      EgoState(
+        v_ego_mps=0.0,
+        standstill=True,
+        lat=_lat_north(47.0),
+        lon=_BASE_LON,
+        lead_present=False,
+        green_chime_enabled=False,
+        timestamp_s=20.0,
+      ),
+      anchor,
+      [green_sig],
+      enabled=True,
+      shadow_mode=False,
+      dt=0.1,
+    )
+    self.assertFalse(d_disabled.green_light_ready)
+    self.assertEqual(d_disabled.audio_cue, AudioCue.NONE)
+
+  def test_distant_stopped_queue_looming_corridor_radar_yield_and_gas_yield(self) -> None:
+    # 1. Adjacent-lane vehicle (|lateral_offset_m| > 2.2) or outside 95..220 m must NOT trigger
+    adj_veh = VisionDetection(
+      track_id=701, cls="vehicle_rear", confidence=0.85, distance_m=140.0,
+      lateral_offset_m=3.1, in_forward_cone=True, closing_rate_mps=15.0, bbox_growth_rate=0.15, brake_lights_on=True,
+    )
+    near_veh = VisionDetection(
+      track_id=702, cls="vehicle_rear", confidence=0.85, distance_m=80.0,
+      lateral_offset_m=0.2, in_forward_cone=True, closing_rate_mps=15.0, bbox_growth_rate=0.15, brake_lights_on=True,
+    )
+    far_veh = VisionDetection(
+      track_id=703, cls="vehicle_rear", confidence=0.85, distance_m=240.0,
+      lateral_offset_m=0.2, in_forward_cone=True, closing_rate_mps=15.0, bbox_growth_rate=0.15, brake_lights_on=True,
+    )
+    for bad in (adj_veh, near_veh, far_veh):
+      dec = AnticipatePlanner().update(EgoState(v_ego_mps=25.0), None, [bad], enabled=True, shadow_mode=False)
+      self.assertEqual(dec.state, AnticipateStateCode.CLEAR)
+      self.assertFalse(dec.queue_looming_active)
+
+    # 2. In-lane looming via closing_rate >= 4.0 & bbox_growth_rate >= 0.08 (even without brake lights)
+    loom_growth = VisionDetection(
+      track_id=704, cls="vehicle_rear", confidence=0.82, distance_m=150.0,
+      lateral_offset_m=-1.5, in_forward_cone=True, closing_rate_mps=6.5, bbox_growth_rate=0.10, brake_lights_on=False,
+    )
+    planner = AnticipatePlanner()
+    for i in range(15):
+      dec_loom = planner.update(EgoState(v_ego_mps=25.0, timestamp_s=i * 0.1), None, [loom_growth], enabled=True, shadow_mode=False, dt=0.1)
+    self.assertEqual(dec_loom.state, AnticipateStateCode.MAP_PRE_COAST)
+    self.assertEqual(dec_loom.stop_kind, StopKind.STOPPED_VEHICLE)
+    self.assertTrue(dec_loom.queue_looming_active)
+    self.assertTrue(dec_loom.actuate)
+    self.assertGreaterEqual(dec_loom.a_target_mps2, -1.00 - 1e-6)
+    self.assertLess(dec_loom.a_target_mps2, -0.50)
+
+    # 3. Closer radar lead (< 110 m) causes immediate yield to stock Ford radar!
+    dec_radar = planner.update(
+      EgoState(v_ego_mps=25.0, lead_present=True, lead_d_rel_m=95.0, lead_v_lead_mps=20.0, timestamp_s=2.0),
+      None,
+      [loom_growth],
+      enabled=True,
+      shadow_mode=False,
+      dt=0.1,
+    )
+    self.assertEqual(dec_radar.state, AnticipateStateCode.CLEAR)
+    self.assertFalse(dec_radar.queue_looming_active)
+    self.assertFalse(dec_radar.actuate)
+
+    # 4. Gas press yields immediately (even on first frame)
+    dec_gas = AnticipatePlanner().update(
+      EgoState(v_ego_mps=25.0, gas_pressed=True),
+      None,
+      [loom_growth],
+      enabled=True,
+      shadow_mode=False,
+      dt=0.1,
+    )
+    self.assertEqual(dec_gas.state, AnticipateStateCode.CLEAR)
+    self.assertFalse(dec_gas.queue_looming_active)
+    self.assertFalse(dec_gas.actuate)
 
 
 if __name__ == "__main__":

@@ -36,28 +36,39 @@ from bluepilot.selfdrive.anticipate.types import (
   HybridRegenConfig,
   MapAnchor,
   RegenProfile,
+  SpeedLimitMode,
   StopKind,
   TrafficLightState,
   VisionDetection,
   WatchdogMode,
   WatchdogStatus,
+  WeatherMode,
 )
+from bluepilot.selfdrive.anticipate.weather_guard import decode_ford_weather_can_frames
 
 try:
   from bluepilot.selfdrive.anticipate.vision_daemon import (
+    DEFAULT_STAGE2_MODELS_DIR,
     HealthSnapshot,
     SignVisionPipeline,
     Stage1Config,
     Stage1Detector,
+    Stage2Config,
+    Stage2CropClassifier,
     VisionIpcRunner,
+    discover_stage2_models,
     render_annotated_frame,
   )
 except Exception:  # pragma: no cover - optional when numpy/vision deps absent
+  DEFAULT_STAGE2_MODELS_DIR = "/data/media/0/models"
   HealthSnapshot = None  # type: ignore[assignment,misc]
   SignVisionPipeline = None  # type: ignore[assignment,misc]
   Stage1Config = None  # type: ignore[assignment,misc]
   Stage1Detector = None  # type: ignore[assignment,misc]
+  Stage2Config = None  # type: ignore[assignment,misc]
+  Stage2CropClassifier = None  # type: ignore[assignment,misc]
   VisionIpcRunner = None  # type: ignore[assignment,misc]
+  discover_stage2_models = None  # type: ignore[assignment]
   render_annotated_frame = None  # type: ignore[assignment]
 
 logger = logging.getLogger("anticipated")
@@ -91,6 +102,8 @@ _STOP_KIND_TO_CAPNP: dict[StopKind, str] = {
   StopKind.RAILWAY_CROSSING: "railwayCrossing",
   StopKind.PEDESTRIAN_CROSSING: "pedestrianCrossing",
   StopKind.STOPPED_VEHICLE: "stoppedVehicle",
+  StopKind.STOP_AHEAD: "stopAhead",
+  StopKind.SPEED_LIMIT: "speedLimit",
 }
 
 _LIGHT_STATE_TO_CAPNP: dict[TrafficLightState, str] = {
@@ -115,6 +128,7 @@ _AUDIO_CUE_TO_CAPNP: dict[AudioCue, str] = {
   AudioCue.HOLD_CHIME: "holdChime",
   AudioCue.YELLOW_COMMIT_WARN: "yellowCommitWarn",
   AudioCue.WATCHDOG_DEGRADED: "watchdogDegraded",
+  AudioCue.GREEN_LIGHT_CHIME: "greenLightChime",
 }
 
 _CORE_SUB_SERVICES: tuple[str, ...] = (
@@ -131,7 +145,11 @@ _OPTIONAL_SUB_SERVICES: tuple[str, ...] = (
   "gpsLocationExternal",
   "gpsLocation",
   "liveMapDataSP",
+  "carStateBP",
+  "can",
 )
+
+CAN_WEATHER_STALE_S = 15.0
 
 
 class _DictParamsFallback:
@@ -187,7 +205,12 @@ def _try_create_params(params: Any | None = None) -> Any:
         "AnticipateShadowMode": True,
         "AnticipateHudEnabled": False,
         "AnticipateRegenProfile": 0,
+        "AnticipateVisionPhase": 1,
         "AnticipateOsmIndexPath": DEFAULT_OSM_INDEX_PATH,
+        "AnticipateWeatherMode": int(WeatherMode.AUTO),
+        "AnticipateSpeedLimitMode": int(SpeedLimitMode.DISPLAY_ONLY),
+        "AnticipateSpeedLimitOffsetMph": 5,
+        "AnticipateGreenChimeEnabled": True,
       }
     )
 
@@ -302,11 +325,26 @@ def _is_resume_button_pressed(car_state: Any) -> bool:
   return False
 
 
-def extract_ego_state(sm: Any, now_s: float) -> EgoState:
+def extract_ego_state(
+  sm: Any,
+  now_s: float,
+  *,
+  cam_snow_glare: bool = False,
+  cam_wet_glare: bool = False,
+  weather_mode: int = 0,
+  speed_limit_mode: int = 1,
+  speed_limit_offset_mph: int = 5,
+  green_chime_enabled: bool = True,
+  cached_ambient_temp_c: float | None = None,
+  cached_wipers_on: bool = False,
+) -> EgoState:
   """Extract normalized `EgoState` from a cereal `SubMaster` or test mock."""
   cs = _sm_get(sm, "carState")
   ss = _sm_get(sm, "selfdriveState")
   mv2 = _sm_get(sm, "modelV2")
+  rs = _sm_get(sm, "radarState")
+  cs_bp = _sm_get(sm, "carStateBP") if _sm_alive(sm, "carStateBP") else None
+  can_frames = _sm_get(sm, "can")
 
   v_ego = _safe_float(getattr(cs, "vEgo", 0.0), 0.0) if cs is not None else 0.0
   a_ego = _safe_float(getattr(cs, "aEgo", 0.0), 0.0) if cs is not None else 0.0
@@ -314,6 +352,70 @@ def extract_ego_state(sm: Any, now_s: float) -> EgoState:
   brake_pressed = bool(getattr(cs, "brakePressed", False)) if cs is not None else False
   standstill = bool(getattr(cs, "standstill", v_ego < 0.1)) if cs is not None else (v_ego < 0.1)
   resume_pressed = _is_resume_button_pressed(cs) if cs is not None else False
+  left_blinker = bool(getattr(cs, "leftBlinker", False)) if cs is not None else False
+  right_blinker = bool(getattr(cs, "rightBlinker", False)) if cs is not None else False
+  esp_active = bool(getattr(cs, "espActive", False)) if cs is not None else False
+
+  wheel_slip_mps = 0.0
+  if cs is not None:
+    ws = getattr(cs, "wheelSpeeds", None)
+    if ws is not None:
+      fl = _safe_float(getattr(ws, "fl", math.nan), math.nan)
+      fr = _safe_float(getattr(ws, "fr", math.nan), math.nan)
+      rl = _safe_float(getattr(ws, "rl", math.nan), math.nan)
+      rr = _safe_float(getattr(ws, "rr", math.nan), math.nan)
+      if math.isfinite(fl) and math.isfinite(fr) and math.isfinite(rl) and math.isfinite(rr):
+        wheel_slip_mps = abs(0.5 * (fl + fr) - 0.5 * (rl + rr))
+
+  # Maverick Hybrid live HV telemetry from BluePilot carStateBP (100 Hz)
+  hv_soc_perc = -1.0
+  hv_soc_max_perc = 78.0
+  hv_volt_actual = -1.0
+  hv_volt_high_limit = -1.0
+  hv_amps_actual = 0.0
+  hv_power_flow_mode = ""
+  if cs_bp is not None:
+    hb = getattr(cs_bp, "hybridBattery", None)
+    if hb is not None and bool(getattr(hb, "dataAvailable", True)):
+      raw_soc = _safe_float(getattr(hb, "socActual", -1.0), -1.0)
+      if raw_soc >= 0.0:
+        hv_soc_perc = raw_soc
+      raw_soc_max = _safe_float(getattr(hb, "socMaxPerc", 0.0), 0.0)
+      if raw_soc_max > 0.0:
+        hv_soc_max_perc = raw_soc_max
+      raw_v_act = _safe_float(getattr(hb, "voltActual", -1.0), -1.0)
+      if raw_v_act > 0.0:
+        hv_volt_actual = raw_v_act
+      raw_v_hi = _safe_float(getattr(hb, "voltHighLimit", -1.0), -1.0)
+      if raw_v_hi > 0.0:
+        hv_volt_high_limit = raw_v_hi
+      hv_amps_actual = _safe_float(getattr(hb, "ampsActual", 0.0), 0.0)
+    hd = getattr(cs_bp, "hybridDrive", None)
+    if hd is not None and bool(getattr(hd, "dataAvailable", True)):
+      pf_raw = getattr(hd, "powerFlowMode", "")
+      hv_power_flow_mode = str(pf_raw) if pf_raw is not None else ""
+
+  # Lead vehicle telemetry from radarState.leadOne (Smart Green Chime + Queue Looming handoff)
+  lead_present = False
+  lead_d_rel_m = -1.0
+  lead_v_lead_mps = 0.0
+  if rs is not None:
+    lead = getattr(rs, "leadOne", None)
+    if lead is not None:
+      lead_present = bool(getattr(lead, "status", False))
+      if lead_present:
+        lead_d_rel_m = _safe_float(getattr(lead, "dRel", -1.0), -1.0)
+        lead_v_lead_mps = _safe_float(getattr(lead, "vLead", 0.0), 0.0)
+
+  # Passive bus-0 Ford CAN weather signals (BodyInfo_3_FD1 wipers + Exterior_Environment temp)
+  wipers_on = bool(cached_wipers_on)
+  ambient_temp_c = cached_ambient_temp_c
+  if can_frames is not None:
+    can_reading = decode_ford_weather_can_frames(can_frames)
+    if can_reading.seen_wiper_frame and can_reading.wipers_on is not None:
+      wipers_on = bool(can_reading.wipers_on)
+    if can_reading.seen_temp_frame and can_reading.ambient_temp_c is not None:
+      ambient_temp_c = can_reading.ambient_temp_c
 
   v_cruise_kph = _safe_float(getattr(cs, "vCruise", 0.0), 0.0) if cs is not None else 0.0
   if v_cruise_kph <= 0.0 or v_cruise_kph >= V_CRUISE_UNSET_KPH:
@@ -389,6 +491,27 @@ def extract_ego_state(sm: Any, now_s: float) -> EgoState:
     v_cruise_mps=v_cruise_mps,
     gps_valid=gps_valid,
     timestamp_s=now_s,
+    left_blinker=left_blinker,
+    right_blinker=right_blinker,
+    esp_active=esp_active,
+    wheel_slip_mps=wheel_slip_mps,
+    wipers_on=wipers_on,
+    ambient_temp_c=ambient_temp_c,
+    cam_snow_glare=bool(cam_snow_glare),
+    cam_wet_glare=bool(cam_wet_glare),
+    hv_soc_perc=hv_soc_perc,
+    hv_soc_max_perc=hv_soc_max_perc,
+    hv_volt_actual=hv_volt_actual,
+    hv_volt_high_limit=hv_volt_high_limit,
+    hv_amps_actual=hv_amps_actual,
+    hv_power_flow_mode=hv_power_flow_mode,
+    lead_present=lead_present,
+    lead_d_rel_m=lead_d_rel_m,
+    lead_v_lead_mps=lead_v_lead_mps,
+    weather_mode=int(weather_mode),
+    speed_limit_mode=int(speed_limit_mode),
+    speed_limit_offset_mph=max(0, min(10, int(speed_limit_offset_mph))),
+    green_chime_enabled=bool(green_chime_enabled),
   )
 
 
@@ -600,7 +723,39 @@ def populate_anticipate_state_msg(msg_struct: Any, decision: AnticipateDecision)
   msg_struct.reason = str(decision.reason)
   msg_struct.curveVTargetMps = float(decision.curve_v_target_mps)
   msg_struct.curveActive = bool(decision.curve_active)
+  msg_struct.weatherTier = int(decision.weather_tier)
+  msg_struct.weatherShadowLatched = bool(decision.weather_shadow_latched)
+  msg_struct.regenHeadroom = float(decision.regen_headroom)
+  msg_struct.hvSocPerc = float(decision.hv_soc_perc)
+  msg_struct.speedLimitMph = max(0, int(decision.speed_limit_mph))
+  msg_struct.speedLimitTargetMps = float(decision.speed_limit_target_mps)
+  msg_struct.greenLightReady = bool(decision.green_light_ready)
+  msg_struct.queueLoomingActive = bool(decision.queue_looming_active)
   return msg_struct
+
+
+def discover_stage2_config(
+  models_dir: str | Path = DEFAULT_STAGE2_MODELS_DIR,
+  *,
+  preferred_backend: str = "auto",
+) -> Any:
+  """Auto-discover on-device Stage-2 TL & Speed Limit FP32 ONNX models safely."""
+  if Stage2Config is None or discover_stage2_models is None:
+    return None
+  found = discover_stage2_models(models_dir)
+  tl_path = found.get("tl")
+  sl_path = found.get("sl")
+  if tl_path is not None:
+    logger.info("Auto-discovered Stage-2 TL ONNX model: %s", tl_path)
+  if sl_path is not None:
+    logger.info("Auto-discovered Stage-2 SL ONNX model: %s", sl_path)
+  return Stage2Config(
+    tl_model_path=tl_path,
+    sl_model_path=sl_path,
+    models_dir=models_dir,
+    auto_discover=False,
+    preferred_backend=preferred_backend,
+  )
 
 
 def discover_stage1_config(
@@ -662,9 +817,17 @@ class AnticipateDaemon:
     self.regen_profile: int = _read_param_int(self.params, "AnticipateRegenProfile", int(RegenProfile.EARLY_GLIDE_HYBRID))
     self.vision_phase_idx: int = _read_param_int(self.params, "AnticipateVisionPhase", 1)
     self.osm_index_path: str = _read_param_str(self.params, "AnticipateOsmIndexPath", DEFAULT_OSM_INDEX_PATH)
+    self.weather_mode: int = _read_param_int(self.params, "AnticipateWeatherMode", int(WeatherMode.AUTO))
+    self.speed_limit_mode: int = _read_param_int(self.params, "AnticipateSpeedLimitMode", int(SpeedLimitMode.DISPLAY_ONLY))
+    self.speed_limit_offset_mph: int = max(0, min(10, _read_param_int(self.params, "AnticipateSpeedLimitOffsetMph", 5)))
+    self.green_chime_enabled: bool = _read_param_bool(self.params, "AnticipateGreenChimeEnabled", True)
     self._last_param_refresh_s: float = -1e9
     self._last_tick_s: float | None = None
     self._cached_map_velocities: list[dict[str, Any]] = []
+    self._cached_ambient_temp_c: float | None = None
+    self._cached_ambient_temp_ts: float = -1e9
+    self._cached_wipers_on: bool = False
+    self._cached_wipers_ts: float = -1e9
 
     # Map anchor tracker
     if map_tracker is not None:
@@ -683,7 +846,13 @@ class AnticipateDaemon:
     elif SignVisionPipeline is not None:
       stage1_cfg = discover_stage1_config(phase=max(1, min(3, self.vision_phase_idx + 1)))
       stage1 = Stage1Detector(config=stage1_cfg) if (Stage1Detector is not None and stage1_cfg is not None) else None
-      self.vision_pipeline = SignVisionPipeline(stage1=stage1, apply_isolation=apply_cpu_isolation)
+      stage2_cfg = discover_stage2_config()
+      stage2 = (
+        Stage2CropClassifier(config=stage2_cfg)
+        if (Stage2CropClassifier is not None and stage2_cfg is not None)
+        else None
+      )
+      self.vision_pipeline = SignVisionPipeline(stage1=stage1, stage2=stage2, apply_isolation=apply_cpu_isolation)
     else:
       self.vision_pipeline = None
 
@@ -773,6 +942,13 @@ class AnticipateDaemon:
     new_profile = _read_param_int(self.params, "AnticipateRegenProfile", self.regen_profile)
     new_phase_idx = _read_param_int(self.params, "AnticipateVisionPhase", self.vision_phase_idx)
     new_osm_path = _read_param_str(self.params, "AnticipateOsmIndexPath", self.osm_index_path)
+    self.weather_mode = _read_param_int(self.params, "AnticipateWeatherMode", self.weather_mode)
+    self.speed_limit_mode = _read_param_int(self.params, "AnticipateSpeedLimitMode", self.speed_limit_mode)
+    self.speed_limit_offset_mph = max(
+      0,
+      min(10, _read_param_int(self.params, "AnticipateSpeedLimitOffsetMph", self.speed_limit_offset_mph)),
+    )
+    self.green_chime_enabled = _read_param_bool(self.params, "AnticipateGreenChimeEnabled", self.green_chime_enabled)
 
     if new_profile != self.regen_profile:
       self.regen_profile = new_profile
@@ -873,7 +1049,33 @@ class AnticipateDaemon:
 
     self.refresh_params(ts, force=force_param_refresh)
 
-    ego = extract_ego_state(self.sm, ts)
+    # Refresh cached passive Ford CAN weather state (1-2 Hz frames, expire after CAN_WEATHER_STALE_S)
+    can_frames = _sm_get(self.sm, "can")
+    if can_frames is not None:
+      can_reading = decode_ford_weather_can_frames(can_frames)
+      if can_reading.seen_temp_frame and can_reading.ambient_temp_c is not None:
+        self._cached_ambient_temp_c = can_reading.ambient_temp_c
+        self._cached_ambient_temp_ts = ts
+      if can_reading.seen_wiper_frame and can_reading.wipers_on is not None:
+        self._cached_wipers_on = bool(can_reading.wipers_on)
+        self._cached_wipers_ts = ts
+
+    cached_temp = self._cached_ambient_temp_c if (ts - self._cached_ambient_temp_ts) <= CAN_WEATHER_STALE_S else None
+    cached_wipers = self._cached_wipers_on if (ts - self._cached_wipers_ts) <= CAN_WEATHER_STALE_S else False
+
+    prev_vis_flags = getattr(self.vision_pipeline, "last_visibility_flags", None) or {}
+    ego = extract_ego_state(
+      self.sm,
+      ts,
+      cam_snow_glare=bool(prev_vis_flags.get("snow_glare", False)),
+      cam_wet_glare=bool(prev_vis_flags.get("wet_glare", False)),
+      weather_mode=self.weather_mode,
+      speed_limit_mode=self.speed_limit_mode,
+      speed_limit_offset_mph=self.speed_limit_offset_mph,
+      green_chime_enabled=self.green_chime_enabled,
+      cached_ambient_temp_c=cached_temp,
+      cached_wipers_on=cached_wipers,
+    )
     path_x, path_y = extract_model_path(self.sm)
     health = extract_health_snapshot(self.sm, ts)
     self.last_ego = ego
@@ -932,6 +1134,13 @@ class AnticipateDaemon:
 
     self.last_detections = detections
     self.last_watchdog = watchdog_status
+
+    # Propagate freshly-computed narrow-cam visibility flags from this frame into EgoState
+    cur_vis_flags = getattr(self.vision_pipeline, "last_visibility_flags", None)
+    if isinstance(cur_vis_flags, Mapping):
+      ego.cam_snow_glare = bool(cur_vis_flags.get("snow_glare", False))
+      ego.cam_wet_glare = bool(cur_vis_flags.get("wet_glare", False))
+      self.last_ego = ego
 
     # 3. Upcoming road curvature lookahead for Maverick PSCM envelope
     if upcoming_curves_override is not None:

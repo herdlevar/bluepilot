@@ -30,12 +30,30 @@ VISION_PHASE_OPTIONS: list[str] = [
   "P3: + Speed & Alerts",
 ]
 
+WEATHER_MODE_OPTIONS: list[str] = [
+  "Auto",
+  "Dry",
+  "Wet",
+  "Snow-Shadow",
+]
+
+SPEED_LIMIT_MODE_OPTIONS: list[str] = [
+  "Off",
+  "Display Only",
+  "Early Regen",
+]
+
 SHADOW_MODE_ON_SUBTITLE = "Log & HUD only, no braking"
 SHADOW_MODE_OFF_SUBTITLE = "Active longitudinal braking"
 SHADOW_MODE_DETAILS = (
   "When Shadow Mode is ON, Anticipatory Pilot runs vision, map anchoring, "
   "logging, and HUD indicators without sending braking commands to the truck. "
   "Turn OFF only after validating routes in Shadow Mode."
+)
+WEATHER_GUARD_DETAILS = (
+  "Auto monitors Ford ESC/wheel slip, wipers, ambient temp, and narrow-cam glare. "
+  "WET softens regen decel and starts coasting earlier. SNOW-SHADOW latches "
+  "Shadow Mode for the rest of the drive on traction loss or freezing precipitation."
 )
 SMART_POWER_DETAILS = (
   "Protects the Ford Maverick Hybrid 12V battery and preserves FordPass "
@@ -48,6 +66,10 @@ ANTICIPATE_PARAM_SPECS: tuple[tuple[str, str], ...] = (
   ("AnticipateShadowMode", "bool"),
   ("AnticipateRegenProfile", "int"),
   ("AnticipateVisionPhase", "int"),
+  ("AnticipateWeatherMode", "int"),
+  ("AnticipateSpeedLimitMode", "int"),
+  ("AnticipateSpeedLimitOffsetMph", "int"),
+  ("AnticipateGreenChimeEnabled", "bool"),
   ("AnticipateHudEnabled", "bool"),
   ("MaverickSmartPower", "bool"),
   ("MaverickPowerHomeWindowMin", "int"),
@@ -91,6 +113,33 @@ class AnticipateSettingsMici(NavScroller):
       list(VISION_PHASE_OPTIONS),
       value_size=24,
     )
+    self.weather_mode = BigMultiParamToggleBP(
+      tr("Weather Auto-Guard"),
+      "AnticipateWeatherMode",
+      list(WEATHER_MODE_OPTIONS),
+      value_size=24,
+    )
+    self.weather_mode.set_long_press_callback(
+      lambda: gui_app.push_widget(SettingDescriptionDialog(tr("Weather Auto-Guard"), tr(WEATHER_GUARD_DETAILS))),
+    )
+    self.speed_limit_mode = BigMultiParamToggleBP(
+      tr("Speed Limit Assist"),
+      "AnticipateSpeedLimitMode",
+      list(SPEED_LIMIT_MODE_OPTIONS),
+      value_size=24,
+    )
+    self.speed_limit_offset_mph = BigParamIntControl(
+      tr("Speed Limit Offset (+mph)"),
+      "AnticipateSpeedLimitOffsetMph",
+      min=0,
+      max=10,
+      step=1,
+    )
+    self.green_chime_enabled = BigParamControlBP(
+      tr("Green-Light Chime"),
+      "AnticipateGreenChimeEnabled",
+    )
+    self.green_chime_enabled.set_value(tr("Chime on green if lead clear"))
     self.hud_enabled = BigParamControlBP(
       tr("Wi-Fi Debug HUD"),
       "AnticipateHudEnabled",
@@ -139,6 +188,10 @@ class AnticipateSettingsMici(NavScroller):
       self.shadow_mode,
       self.regen_profile,
       self.vision_phase,
+      self.weather_mode,
+      self.speed_limit_mode,
+      self.speed_limit_offset_mph,
+      self.green_chime_enabled,
       self.hud_enabled,
       self.smart_power,
       self.home_window_min,
@@ -150,6 +203,7 @@ class AnticipateSettingsMici(NavScroller):
     self._refresh_toggles = (
       ("AnticipateEnabled", self.anticipate_enabled),
       ("AnticipateShadowMode", self.shadow_mode),
+      ("AnticipateGreenChimeEnabled", self.green_chime_enabled),
       ("AnticipateHudEnabled", self.hud_enabled),
       ("MaverickSmartPower", self.smart_power),
       ("MaverickDevStayAwake", self.dev_stay_awake),
@@ -210,6 +264,10 @@ class AnticipateSettingsMici(NavScroller):
       item.set_checked(checked)
     self.regen_profile._load_value()
     self.vision_phase._load_value()
+    self.weather_mode._load_value()
+    self.speed_limit_mode._load_value()
+    if hasattr(self.speed_limit_offset_mph, "update_label"):
+      self.speed_limit_offset_mph.update_label()
     self._sync_ui_states(
       anticipate_on=values["AnticipateEnabled"],
       shadow_on=values["AnticipateShadowMode"],
