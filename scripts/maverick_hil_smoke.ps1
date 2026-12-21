@@ -83,8 +83,9 @@ try:
     ps_out = subprocess.check_output(["ps", "aux"], text=True)
     procs = {
         name: (name in ps_out)
-        for name in ("manager.py", "pandad", "ui", "anticipated", "mapd")
+        for name in ("manager.py", "pandad", "ui", "bluepilot.selfdrive.anticipate.daemon", "mapd")
     }
+    procs["anticipated"] = procs.pop("bluepilot.selfdrive.anticipate.daemon")
     record("params_and_processes", procs["manager.py"] and procs["pandad"], {"params": v2_params, "procs": procs})
 except Exception as exc:
     record("params_and_processes", False, {"error": repr(exc)})
@@ -98,7 +99,7 @@ try:
     hits = idx.query_radius(47.38899, -122.61950, 250.0)
     q_ms = (time.perf_counter() - t0) * 1000.0
     conn = sqlite3.connect(str(osm_path))
-    node_count = conn.execute("SELECT COUNT(*) FROM stop_nodes").fetchone()[0]
+    node_count = conn.execute("SELECT COUNT(*) FROM nodes").fetchone()[0]
     conn.close()
     idx.close()
     record("wa_osm_index", node_count > 100000 and q_ms < 40.0, {"nodes": node_count, "query_ms": round(q_ms, 2), "sample_hits": len(hits)})
