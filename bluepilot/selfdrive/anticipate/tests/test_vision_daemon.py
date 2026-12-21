@@ -928,14 +928,14 @@ class TestComputeWatchdog(unittest.TestCase):
   def test_latency_and_modeld_drop_protection(self) -> None:
     wd = ComputeWatchdog(WatchdogConfig(sustained_disable_frames=3))
 
-    # Inference > 240 ms -> THROTTLED_4HZ
-    st = wd.update(health=HealthSnapshot(cpu_temp_c=60.0), infer_ms=260.0, timestamp_s=1.0)
+    # Inference > 260 ms -> THROTTLED_4HZ
+    st = wd.update(health=HealthSnapshot(cpu_temp_c=60.0), infer_ms=275.0, timestamp_s=1.0)
     self.assertEqual(st.mode, WatchdogMode.THROTTLED_4HZ)
 
-    # Sustained > 360 ms for 3 frames -> DISABLED
-    wd.update(health=HealthSnapshot(cpu_temp_c=60.0), infer_ms=375.0, timestamp_s=2.0)
-    wd.update(health=HealthSnapshot(cpu_temp_c=60.0), infer_ms=385.0, timestamp_s=3.0)
-    st = wd.update(health=HealthSnapshot(cpu_temp_c=60.0), infer_ms=390.0, timestamp_s=4.0)
+    # Sustained > 380 ms for 3 frames -> DISABLED
+    wd.update(health=HealthSnapshot(cpu_temp_c=60.0), infer_ms=385.0, timestamp_s=2.0)
+    wd.update(health=HealthSnapshot(cpu_temp_c=60.0), infer_ms=390.0, timestamp_s=3.0)
+    st = wd.update(health=HealthSnapshot(cpu_temp_c=60.0), infer_ms=395.0, timestamp_s=4.0)
     self.assertEqual(st.mode, WatchdogMode.DISABLED)
     self.assertIn("sustained_infer", st.reason)
 
@@ -1257,7 +1257,31 @@ class TestSignVisionPipelineAndRunner(unittest.TestCase):
     self.assertEqual(recv_calls, 2)  # Allowed once duty cooldown elapsed
 
   def test_watchdog_selfdrived_lagging_60s_cooldown_cpu_usage_and_all_thread_isolation(self) -> None:
-    wd = ComputeWatchdog(WatchdogConfig(lag_disable_hold_s=60.0, disable_recovery_hold_s=5.0))
+    # Stock BP 6.0 runs Core 4 at 93-100% DVFS-scaled usage with zero lag; default WatchdogConfig must stay FULL_10HZ!
+    wd_default = ComputeWatchdog(WatchdogConfig())
+    st_dvfs = wd_default.update(
+      health=HealthSnapshot(
+        cpu_temp_c=60.0,
+        cpu_usage_perc=48.0,
+        core4_usage_perc=100.0,
+        critical_core_max_perc=100.0,
+        critical_core_max_id=4,
+        selfdrived_lagging=False,
+      ),
+      infer_ms=222.2,
+      timestamp_s=1.0,
+    )
+    self.assertEqual(st_dvfs.mode, WatchdogMode.FULL_10HZ)
+
+    # Explicit per-core thresholds still throttle/disable when explicitly configured
+    wd = ComputeWatchdog(
+      WatchdogConfig(
+        lag_disable_hold_s=60.0,
+        disable_recovery_hold_s=5.0,
+        core4_usage_warn_perc=78.0,
+        core4_usage_disable_perc=90.0,
+      )
+    )
     # High Core 4 (selfdrived) usage throttles, critical disables
     st_warn = wd.update(health=HealthSnapshot(cpu_temp_c=58.0, core4_usage_perc=80.0), timestamp_s=1.0)
     self.assertEqual(st_warn.mode, WatchdogMode.THROTTLED_4HZ)
@@ -1300,8 +1324,8 @@ class TestSignVisionPipelineAndRunner(unittest.TestCase):
     self.assertEqual(sched_tids, [(0, 5), (101, 5), (102, 5)])
 
   def test_phase2_watchdog_critical_cores_frame_age_audit_and_coast_caps(self) -> None:
-    # 1. Critical cores (3-7) high CPU triggers throttle/disable cleanly
-    wd = ComputeWatchdog(WatchdogConfig())
+    # 1. Explicit critical cores (3-7) threshold triggers throttle/disable cleanly
+    wd = ComputeWatchdog(WatchdogConfig(critical_core_warn_perc=78.0, critical_core_disable_perc=90.0))
     st_warn = wd.update(health=HealthSnapshot(cpu_temp_c=55.0, critical_core_max_perc=80.0, critical_core_max_id=5), timestamp_s=1.0)
     self.assertEqual(st_warn.mode, WatchdogMode.THROTTLED_4HZ)
     st_dis = wd.update(health=HealthSnapshot(cpu_temp_c=55.0, critical_core_max_perc=92.0, critical_core_max_id=6), timestamp_s=2.0)

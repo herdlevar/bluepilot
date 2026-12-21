@@ -841,6 +841,51 @@ class TestAnticipateIndicatorMiciWidget(unittest.TestCase):
           self.assertIn(badge_txt, texts)
       self.assertEqual(fake_params.read_count, reads_before_v2)
 
+  def test_readonly_widget_hit_rect_property_never_shadowed(self) -> None:
+    """Real openpilot Widget defines a read-only @property def _hit_rect(self).
+
+    Verify AnticipateIndicatorMici NEVER assigns self._hit_rect = ... so comma four
+    UI startup can never crash with AttributeError: property '_hit_rect' has no setter.
+    """
+    import openpilot.selfdrive.ui.bp.mici.onroad.anticipate_indicator_mici as mod
+
+    class _StrictWidgetBase:
+      def __init__(self) -> None:
+        self._rect = _FakeRectangle(0, 0, 476, 240)
+
+      @property
+      def _hit_rect(self):
+        return self._rect
+
+    class _GuardedIndicator(mod.AnticipateIndicatorMici, _StrictWidgetBase):
+      pass
+
+    fake_rl = _FakeRaylib()
+    fake_params = _FakeParams({"AnticipateEnabled": True, "AnticipateShadowMode": False})
+    fake_ui = _FakeUIState(fake_params)
+
+    with (
+      mock.patch.object(mod, "rl", fake_rl),
+      mock.patch.object(mod, "ui_state", fake_ui),
+      mock.patch.object(mod, "measure_text_cached", side_effect=lambda _f, text, size: _FakeVector2(len(text) * size * 0.55, size)),
+    ):
+      w = _GuardedIndicator(params=fake_params)
+      w._font_bold = object()
+      w._font_semi_bold = object()
+      w.set_decision(
+        AnticipateDecision(
+          valid=True, enabled=True, shadow_mode=False,
+          state=AnticipateStateCode.MAP_PRE_COAST, stop_kind=StopKind.STOP_SIGN, fused_dist_m=75.0,
+        ),
+      )
+      w._render(_FakeRectangle(0, 0, 476, 240))
+      self.assertIsNotNone(w.hit_rect)
+      hx, hy, hw, hh = w.hit_rect
+      self.assertTrue(w.check_tap(_FakeVector2(hx + hw * 0.5, hy + hh * 0.5)))
+      self.assertEqual(w.handle_tap(), "forced_shadow")
+      w.clear_hit_rect()
+      self.assertIsNone(w.hit_rect)
+
 
 def _build_mici_settings_stubs(fake_params: _FakeParams, fake_ui: _FakeUIState) -> dict[str, types.ModuleType]:
   """Build faithful in-memory MICI widget stubs when pyray/openpilot UI isn't built on PC."""

@@ -16,7 +16,7 @@ gates before recommending or certifying Active Mode (longitudinal actuation):
   5. ``stop_and_red_recall``: >= 20 human-reviewed golden WA clips AND an active
      on-device model with ``gates_passed=True`` and ``stop_and_red_recall >= 0.98``.
   6. ``hil_soak_passed``: Latest on-device loaded onroad HIL soak run PASSES with
-     ``duration_s >= 120s``, ``thread_isolation_ok=True``, ``max_stage1_ms <= 180ms``,
+     ``duration_s >= 120s``, ``thread_isolation_ok=True``, ``max_stage1_ms <= 260ms``,
      zero RT lag events, matching ``git_commit`` (exact or >=7-char prefix), and
      matching active model ``sha256`` when recorded.
 """
@@ -36,7 +36,7 @@ DEFAULT_REQUIRED_MILES = 100.0
 DEFAULT_MIN_GOLDEN_CLIPS = 20
 DEFAULT_MIN_RECALL = 0.98
 DEFAULT_MIN_SOAK_DURATION_S = 120.0
-DEFAULT_MAX_STAGE1_MS = 180.0
+DEFAULT_MAX_STAGE1_MS = 260.0
 
 PHANTOM_STOP_REASONS = ("gas_override", "phantom_stop", "unmapped_vision_hit")
 

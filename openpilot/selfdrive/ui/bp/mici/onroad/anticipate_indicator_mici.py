@@ -54,6 +54,10 @@ else:
       def __init__(self) -> None:
         self._rect = None
 
+      @property
+      def _hit_rect(self):
+        return self._rect
+
 
 PARAM_REFRESH_FRAMES = 60
 MAX_PROGRESS_DIST_M = 180.0
@@ -905,7 +909,7 @@ class AnticipateIndicatorMici(Widget):
     self._visual = AnticipateVisualState()
     self._audio_mapper = AnticipateAudioCueMapper()
     self._last_audio_cue: AudioCue = AudioCue.NONE
-    self._hit_rect: tuple[float, float, float, float] | None = None
+    self._indicator_hit_rect: tuple[float, float, float, float] | None = None
     self._tap_feedback_text: str = ""
     self._tap_feedback_until: float = 0.0
     self._font_bold = gui_app.font(FontWeight.BOLD) if gui_app is not None and FontWeight is not None else None
@@ -922,16 +926,16 @@ class AnticipateIndicatorMici(Widget):
 
   @property
   def hit_rect(self) -> tuple[float, float, float, float] | None:
-    return self._hit_rect
+    return self._indicator_hit_rect
 
   def clear_hit_rect(self) -> None:
-    self._hit_rect = None
+    self._indicator_hit_rect = None
 
   def check_tap(self, mouse_pos: Any) -> bool:
     """Return True if `mouse_pos` lands inside the active indicator tap target."""
-    if self._hit_rect is None or mouse_pos is None:
+    if self._indicator_hit_rect is None or mouse_pos is None:
       return False
-    hx, hy, hw, hh = self._hit_rect
+    hx, hy, hw, hh = self._indicator_hit_rect
     if hw <= 0.0 or hh <= 0.0:
       return False
     px = float(getattr(mouse_pos, "x", mouse_pos[0] if isinstance(mouse_pos, (tuple, list)) else -1.0))
@@ -968,7 +972,7 @@ class AnticipateIndicatorMici(Widget):
       self._override_snapshot = None
       self._snapshot = AnticipateSnapshot()
       self._visual = AnticipateVisualState(visible=False)
-      self._hit_rect = None
+      self._indicator_hit_rect = None
       return self._visual
     snap = _extract_snapshot(decision)
     self._override_snapshot = snap
@@ -1053,7 +1057,7 @@ class AnticipateIndicatorMici(Widget):
       if not self._anticipate_enabled:
         self._snapshot = AnticipateSnapshot()
         self._visual = AnticipateVisualState(visible=False)
-        self._hit_rect = None
+        self._indicator_hit_rect = None
         self._last_audio_cue = self._audio_mapper.update(
           AnticipateStateCode.CLEAR, enabled=False,
         )
@@ -1155,7 +1159,7 @@ class AnticipateIndicatorMici(Widget):
     badge_rects: tuple[MicroBadgeRect, ...],
   ) -> None:
     if not visual.visible:
-      self._hit_rect = None
+      self._indicator_hit_rect = None
       return
     xs: list[float] = []
     ys: list[float] = []
@@ -1172,19 +1176,19 @@ class AnticipateIndicatorMici(Widget):
       x2s.append(br.x + br.w)
       y2s.append(br.y + br.h)
     if not xs:
-      self._hit_rect = None
+      self._indicator_hit_rect = None
       return
     min_x, min_y = min(xs), min(ys)
     max_x, max_y = max(x2s), max(y2s)
     w = max(MIN_TAP_TARGET_W, max_x - min_x + 12.0)
     h = max(MIN_TAP_TARGET_H, max_y - min_y + 12.0)
-    self._hit_rect = (max_x + 6.0 - w, max(0.0, min_y - 6.0), w, h)
+    self._indicator_hit_rect = (max_x + 6.0 - w, max(0.0, min_y - 6.0), w, h)
 
   def _render(self, rect: rl.Rectangle) -> None:
     """Render the glanceable indicator card & micro-badges (ZERO param/file/USB reads)."""
     visual = self._visual
     if not visual.visible or rl is None:
-      self._hit_rect = None
+      self._indicator_hit_rect = None
       return
 
     layout = compute_indicator_layout(

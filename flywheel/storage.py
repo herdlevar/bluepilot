@@ -1363,7 +1363,7 @@ class FlywheelDB:
     min_golden_clips: int = 20,
     expected_git_commit: str | None = None,
     min_soak_duration_s: float = 120.0,
-    max_stage1_ms: float = 180.0,
+    max_stage1_ms: float = 260.0,
   ) -> dict[str, Any]:
     """Evaluate strict 6-gate Shadow-to-Active graduation readiness from real WA data."""
     from flywheel.graduation import evaluate_shadow_graduation

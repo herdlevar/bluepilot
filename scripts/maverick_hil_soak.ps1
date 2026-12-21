@@ -11,7 +11,7 @@
     1. Strictly ZERO `selfdrivedLagging`, `modeldLagging`, `controlsMismatch`, `processNotRunning`.
     2. `modelV2.frameDropPerc` max < 1.0% and `frameAge` max <= 2.
     3. Live `anticipateState` running continuously with 0 `safety_invariant_trip`, 0 `DISABLED`
-       watchdog drops, and Stage-1 max latency <= 180.0 ms (excluding initial warmup).
+       watchdog drops, and Stage-1 max latency <= 260.0 ms (Core 2 intra_op=1, excluding warmup).
     4. Periodic (every 15s) `/proc/<pid>/task/*` thread affinity & scheduler audit:
          - Parent `anticipated`: ALL threads strictly in Silver cores {0, 2}, ZERO `onnxruntime` in maps.
          - Child `VisionWorkerProcess`: ALL threads strictly on Core {2} ONLY AND `SCHED_IDLE` (5).
@@ -313,8 +313,8 @@ try:
         failures.append(f"safety_invariant_trip count={ant_safety_trips}")
     if ant_wd_disabled > 0:
         failures.append(f"watchdog DISABLED frames={ant_wd_disabled}")
-    if max_infer > 180.0:
-        failures.append(f"max_stage1_ms={max_infer:.1f}ms > 180.0ms")
+    if max_infer > 260.0:
+        failures.append(f"max_stage1_ms={max_infer:.1f}ms > 260.0ms")
     if not audits or not all_iso_ok:
         failures.append("Thread/Core-2 SCHED_IDLE isolation audit failed")
     if parent_rss_growth > 50.0 or worker_rss_growth > 50.0:

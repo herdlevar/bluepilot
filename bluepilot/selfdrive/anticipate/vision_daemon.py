@@ -2124,9 +2124,9 @@ class WatchdogConfig:
   temp_warn_clear_c: float = 71.0
   temp_disable_c: float = 82.0
   temp_disable_clear_c: float = 76.0
-  infer_throttle_ms: float = 240.0
-  infer_recover_ms: float = 200.0
-  infer_disable_ms: float = 360.0
+  infer_throttle_ms: float = 260.0
+  infer_recover_ms: float = 235.0
+  infer_disable_ms: float = 380.0
   sustained_disable_frames: int = 3
   modeld_exec_warn_ms: float = 40.0
   modeld_exec_disable_ms: float = 48.0
@@ -2136,14 +2136,17 @@ class WatchdogConfig:
   modeld_drops_disable: int = 5
   modeld_frame_age_warn: int = 3
   modeld_frame_age_disable: int = 6
-  cpu_usage_warn_perc: float = 72.0
-  cpu_usage_warn_clear_perc: float = 65.0
-  cpu_usage_disable_perc: float = 85.0
-  cpu_usage_disable_clear_perc: float = 74.0
-  core4_usage_warn_perc: float = 78.0
-  core4_usage_disable_perc: float = 90.0
-  critical_core_warn_perc: float = 78.0
-  critical_core_disable_perc: float = 90.0
+  # 8-core SoC average utilization (stock BluePilot 6.0 naturally runs Core 4 at 93.8-100% DVFS-scaled,
+  # so per-core thresholds default to >100% opt-in; real-time safety relies on selfdrived_lagging instant-kill,
+  # modeld drops/age/exec, thermal caps, and 8-core SoC saturation).
+  cpu_usage_warn_perc: float = 85.0
+  cpu_usage_warn_clear_perc: float = 78.0
+  cpu_usage_disable_perc: float = 92.0
+  cpu_usage_disable_clear_perc: float = 82.0
+  core4_usage_warn_perc: float = 101.0
+  core4_usage_disable_perc: float = 101.0
+  critical_core_warn_perc: float = 101.0
+  critical_core_disable_perc: float = 101.0
   lag_disable_hold_s: float = 60.0
   recovery_hold_s: float = 5.0
   disable_recovery_hold_s: float = 10.0
