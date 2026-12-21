@@ -23,8 +23,15 @@ import logging
 import math
 import os
 from pathlib import Path
+import sys
 import time
 from typing import Any
+
+# Allow AGNOS persistent user-space packages (e.g. ARM64 onnxruntime in /data/media/0/pydeps)
+# to survive AGNOS OTA rootfs updates without modifying read-only /usr/local/venv.
+_PERSISTENT_PYDEPS_DIR = "/data/media/0/pydeps"
+if os.path.isdir(_PERSISTENT_PYDEPS_DIR) and _PERSISTENT_PYDEPS_DIR not in sys.path:
+  sys.path.append(_PERSISTENT_PYDEPS_DIR)
 
 import numpy as np
 
