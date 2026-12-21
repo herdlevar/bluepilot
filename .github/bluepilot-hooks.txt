@@ -20,6 +20,7 @@ openpilot/common/params_keys.h                                                  
 openpilot/selfdrive/car/car_events.py                                                  # Ford combo CNCL/RES button cancel exemption (allow_button_cancel)
 openpilot/selfdrive/car/card.py                                                        # publishes controllerStateBP / carStateBP; crash reporting
 openpilot/selfdrive/car/cruise.py                                                      # ICBM target follows the Ford cluster set speed (#232)
+openpilot/selfdrive/controls/controlsd.py                                              # 50 ms rising-edge grace on PCM cruise cancel so carState/selfdriveState skew does not kill Ford RES/SET
 openpilot/selfdrive/controls/lib/desire_helper.py                                      # blinker lane change pause
 openpilot/selfdrive/controls/lib/longitudinal_planner.py                               # Maverick Anticipatory Pilot virtual stop wall & curve speed envelope
 openpilot/selfdrive/controls/plannerd.py                                               # subscribes to optional anticipateState service

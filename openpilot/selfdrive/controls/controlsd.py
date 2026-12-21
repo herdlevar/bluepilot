@@ -30,6 +30,13 @@ LaneChangeDirection = log.LaneChangeDirection
 
 ACTUATOR_FIELDS = tuple(car.CarControl.Actuators.schema.fields.keys())
 
+# BluePilot: Rising-edge grace window (in 100 Hz control ticks = 50 ms) so controlsd does not
+# emit a spurious PCM cruiseControl.cancel when carState leads selfdriveState by 10-18 ms on
+# driver RES/SET engagement. Real disengages (brake, NO_ENTRY, or mid-drive disable) still
+# cancel with 0 ms delay.
+PCM_ENABLE_CANCEL_GRACE_FRAMES = 5
+# End BluePilot
+
 
 class Controls(ControlsExt):
   def __init__(self) -> None:
@@ -52,6 +59,10 @@ class Controls(ControlsExt):
     self.steer_limited_by_safety = False
     self.curvature = 0.0
     self.desired_curvature = 0.0
+    # BluePilot: track PCM cruise rising edges to prevent 1-frame controlsd/selfdrived cancel race
+    self.prev_pcm_cruise_enabled = False
+    self.pcm_enable_grace_frames = 0
+    # End BluePilot
 
     self.pose_calibrator = PoseCalibrator()
     self.calibrated_pose: Pose | None = None
@@ -167,6 +178,30 @@ class Controls(ControlsExt):
 
     return CC, lac_log
 
+  # BluePilot: Give selfdrived up to 50 ms (5 frames at 100 Hz) to publish enabled=True after a
+  # rising edge of CS.cruiseState.enabled before controlsd sends a PCM cancel. Because controlsd
+  # drains the latest carState while polling selfdriveState, a 10-18 ms pipeline skew otherwise
+  # causes controlsd to see CS.cruiseState.enabled=True with stale selfdriveState.enabled=False
+  # and fire a spurious CAN cancel on Ford that kills RES/SET presses.
+  def _should_cancel_cruise(self, cruise_enabled: bool, cc_enabled: bool, engageable: bool, brake_pressed: bool) -> bool:
+    if not self.CP.pcmCruise:
+      self.prev_pcm_cruise_enabled = cruise_enabled
+      self.pcm_enable_grace_frames = 0
+      return cruise_enabled
+
+    rising_edge = cruise_enabled and not self.prev_pcm_cruise_enabled
+    self.prev_pcm_cruise_enabled = cruise_enabled
+
+    if not cruise_enabled or cc_enabled or brake_pressed or not engageable:
+      self.pcm_enable_grace_frames = 0
+    elif rising_edge:
+      self.pcm_enable_grace_frames = PCM_ENABLE_CANCEL_GRACE_FRAMES
+    elif self.pcm_enable_grace_frames > 0:
+      self.pcm_enable_grace_frames -= 1
+
+    return cruise_enabled and not cc_enabled and self.pcm_enable_grace_frames <= 0
+  # End BluePilot
+
   def publish(self, CC, lac_log):
     CS = self.sm['carState']
 
@@ -178,7 +213,14 @@ class Controls(ControlsExt):
       CC.angularVelocity = self.calibrated_pose.angular_velocity.xyz.tolist()
 
     CC.cruiseControl.override = CC.enabled and not CC.longActive and (self.CP.openpilotLongitudinalControl or not self.CP_SP.pcmCruiseSpeed)
-    CC.cruiseControl.cancel = CS.cruiseState.enabled and (not CC.enabled or not self.CP.pcmCruise)
+    # BluePilot: rising-edge grace window on PCM cruise cancel (see _should_cancel_cruise)
+    CC.cruiseControl.cancel = self._should_cancel_cruise(
+      bool(CS.cruiseState.enabled),
+      bool(CC.enabled),
+      bool(self.sm['selfdriveState'].engageable),
+      bool(CS.brakePressed),
+    )
+    # End BluePilot
     CC.cruiseControl.resume = CC.enabled and CS.cruiseState.standstill and not self.sm['longitudinalPlan'].shouldStop
 
     hudControl = CC.hudControl

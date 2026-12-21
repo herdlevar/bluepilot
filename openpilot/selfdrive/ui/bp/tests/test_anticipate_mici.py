@@ -244,11 +244,13 @@ class TestAnticipateVisualState(unittest.TestCase):
     )
     self.assertIn("VIS OFF", [b.text for b in vis_off.micro_badges])
 
-    # Watchdog THROTTLED_4HZ -> WD 4Hz
+    # Watchdog THROTTLED_4HZ is normal on SD845 -> keep ambient SHD pill, do not show WD 4Hz
     wd_4hz = compute_indicator_visual(
       AnticipateSnapshot(valid=True, enabled=True, shadow_mode=True, watchdog_mode=WatchdogMode.THROTTLED_4HZ),
     )
-    self.assertIn("WD 4Hz", [b.text for b in wd_4hz.micro_badges])
+    self.assertNotIn("WD 4Hz", [b.text for b in wd_4hz.micro_badges])
+    self.assertEqual(wd_4hz.mode_tag, "AMBIENT_SHADOW")
+    self.assertEqual([b.text for b in wd_4hz.micro_badges], ["SHD"])
 
     # Vision stale -> VIS STALE
     stale = compute_indicator_visual(

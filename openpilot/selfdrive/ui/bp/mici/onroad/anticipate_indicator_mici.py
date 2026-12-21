@@ -6,7 +6,7 @@ Follows BluePilot UI performance rules strictly:
 - Ultra-glanceable vector icon + distance countdown + compact progress bar tailored to MICI's
   536x240 OLED (476x240 onroad content rect, or narrower beside navigation).
 - Unmistakable visual separation between SHADOW (cool slate/indigo) and ACTIVE (red/amber/green).
-- Explicit degradation & daemon-offline badges (`VIS OFF`, `WD 4Hz`, `VIS STALE`, `ANT DEAD`).
+- Explicit degradation & daemon-offline badges (`VIS OFF`, `VIS STALE`, `ANT DEAD`).
 - Supports 1-tap kill/pause via `check_tap()` + `handle_tap()` wired from `MiciHudRendererBP`.
 """
 
@@ -534,8 +534,6 @@ def _build_micro_badges(
     badges.append(MicroBadge("go", "GO!", COLOR_GO_BG, COLOR_GO_TEXT, pulse_hz=3.0))
   if (snapshot.weather_shadow_latched or snapshot.weather_tier == WeatherTier.SNOW_SHADOW) and "snow_shadow" not in exclude_kinds:
     badges.append(MicroBadge("snow_shadow", "SNOW SHADOW", COLOR_SNOW_BG, COLOR_SNOW_TEXT))
-  if snapshot.watchdog_mode == WatchdogMode.THROTTLED_4HZ and "watchdog_throttled" not in exclude_kinds:
-    badges.append(MicroBadge("watchdog_throttled", "WD 4Hz", COLOR_DEGRADED_BG, COLOR_DEGRADED_TEXT))
   if snapshot.queue_looming_active and "queue" not in exclude_kinds:
     badges.append(MicroBadge("queue", "QUEUE", COLOR_QUEUE_BG, COLOR_QUEUE_TEXT))
   if (
