@@ -927,14 +927,14 @@ class TestComputeWatchdog(unittest.TestCase):
   def test_latency_and_modeld_drop_protection(self) -> None:
     wd = ComputeWatchdog(WatchdogConfig(sustained_disable_frames=3))
 
-    # Inference > 180 ms -> THROTTLED_4HZ
-    st = wd.update(health=HealthSnapshot(cpu_temp_c=60.0), infer_ms=195.0, timestamp_s=1.0)
+    # Inference > 240 ms -> THROTTLED_4HZ
+    st = wd.update(health=HealthSnapshot(cpu_temp_c=60.0), infer_ms=260.0, timestamp_s=1.0)
     self.assertEqual(st.mode, WatchdogMode.THROTTLED_4HZ)
 
-    # Sustained > 250 ms for 3 frames -> DISABLED
-    wd.update(health=HealthSnapshot(cpu_temp_c=60.0), infer_ms=265.0, timestamp_s=2.0)
-    wd.update(health=HealthSnapshot(cpu_temp_c=60.0), infer_ms=270.0, timestamp_s=3.0)
-    st = wd.update(health=HealthSnapshot(cpu_temp_c=60.0), infer_ms=280.0, timestamp_s=4.0)
+    # Sustained > 360 ms for 3 frames -> DISABLED
+    wd.update(health=HealthSnapshot(cpu_temp_c=60.0), infer_ms=375.0, timestamp_s=2.0)
+    wd.update(health=HealthSnapshot(cpu_temp_c=60.0), infer_ms=385.0, timestamp_s=3.0)
+    st = wd.update(health=HealthSnapshot(cpu_temp_c=60.0), infer_ms=390.0, timestamp_s=4.0)
     self.assertEqual(st.mode, WatchdogMode.DISABLED)
     self.assertIn("sustained_infer", st.reason)
 

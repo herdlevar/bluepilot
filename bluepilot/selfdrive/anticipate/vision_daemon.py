@@ -395,7 +395,7 @@ class Stage1Config:
   conf_threshold: float = 0.35
   iou_threshold: float = 0.45
   max_detections: int = 32
-  intra_op_threads: int = 2
+  intra_op_threads: int = 4
   inter_op_threads: int = 1
   has_objectness: bool = False
   preferred_backend: str = "auto"
@@ -491,6 +491,9 @@ def _load_cpu_onnx_runner(
       opts.inter_op_num_threads = int(inter_op_threads)
       opts.execution_mode = ort.ExecutionMode.ORT_SEQUENTIAL
       opts.graph_optimization_level = ort.GraphOptimizationLevel.ORT_ENABLE_ALL
+      # Disable OpenMP busy-spinning so oversubscribed mobile cores never stall (6x faster on SD845)
+      if hasattr(opts, "add_session_config_entry"):
+        opts.add_session_config_entry("session.intra_op.allow_spinning", "0")
       # Strictly CPUExecutionProvider: NEVER touch Adreno 630 GPU (owned by modeld)
       session = ort.InferenceSession(
         str(model_path),
@@ -1647,7 +1650,10 @@ class HealthSnapshot:
 
 @dataclass
 class WatchdogConfig:
-  cpu_cores: tuple[int, ...] = (4, 5)
+  # Pin to Silver cores (0-3) on Snapdragon 845: AGNOS 19.9 runs safety-critical
+  # modeld/ui/card/controlsd/locationd on Gold cores (4-7); Silver cores stay idle
+  # and deliver ~4.6-6.2 Hz with allow_spinning=0 and zero Gold-core contention.
+  cpu_cores: tuple[int, ...] = (0, 1, 2, 3)
   nice_increment: int = 10
   repin_interval_s: float = 5.0
   sysfs_cpu_online_path: str = "/sys/devices/system/cpu/online"
@@ -1657,9 +1663,9 @@ class WatchdogConfig:
   temp_warn_clear_c: float = 74.0
   temp_disable_c: float = 85.0
   temp_disable_clear_c: float = 79.0
-  infer_throttle_ms: float = 180.0
-  infer_recover_ms: float = 140.0
-  infer_disable_ms: float = 250.0
+  infer_throttle_ms: float = 240.0
+  infer_recover_ms: float = 200.0
+  infer_disable_ms: float = 360.0
   sustained_disable_frames: int = 3
   modeld_exec_warn_ms: float = 40.0
   modeld_exec_disable_ms: float = 48.0

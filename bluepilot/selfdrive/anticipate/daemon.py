@@ -80,6 +80,7 @@ PARAM_REFRESH_INTERVAL_S = 1.0
 DEFAULT_OSM_INDEX_PATH = "/data/media/0/osm/maverick_stops.sqlite"
 DEFAULT_STAGE1_MODEL_CANDIDATES: tuple[tuple[str, tuple[int, int]], ...] = (
   ("/data/media/0/models/yolo11n_192x384_fp32.onnx", (192, 384)),
+  ("/data/media/0/models/yolo11n_160x320_fp32.onnx", (160, 320)),
   ("/data/media/0/models/yolo11n_384x640_fp32.onnx", (384, 640)),
 )
 V_CRUISE_UNSET_KPH = 250.0
