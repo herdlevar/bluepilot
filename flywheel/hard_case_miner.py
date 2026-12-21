@@ -80,6 +80,7 @@ REASON_YELLOW_TRANSITION = "yellow_transition"
 REASON_BORDERLINE_HARD_NEG = "borderline_or_hard_negative"
 REASON_REGEN_CEILING_FRICTION = "regen_ceiling_friction"
 REASON_WEATHER_SLIP_EVENT = "weather_slip_event"
+REASON_SAFETY_INVARIANT_TRIP = "safety_invariant_trip"
 
 VALID_MINE_REASONS: frozenset[str] = frozenset(
   {
@@ -90,6 +91,7 @@ VALID_MINE_REASONS: frozenset[str] = frozenset(
     REASON_BORDERLINE_HARD_NEG,
     REASON_REGEN_CEILING_FRICTION,
     REASON_WEATHER_SLIP_EVENT,
+    REASON_SAFETY_INVARIANT_TRIP,
   }
 )
 
@@ -1285,6 +1287,18 @@ class HardCaseMiner:
           shadow_mode=True,
           dt=dt,
         )
+
+        # Trigger 0: runtime safety_invariant_trip anomaly (always highest priority)
+        if "safety_invariant_trip" in str(decision.reason or ""):
+          _record_clip(
+            rf,
+            REASON_SAFETY_INVARIANT_TRIP,
+            primary_anchor.node_id if primary_anchor is not None else 0,
+            detections,
+            primary_anchor,
+            decision,
+            {"safety_reason": str(decision.reason)},
+          )
 
         # Trigger 1: gas_override during active pre-coast / braking / hold
         was_active_stop = prev_planner_state in (

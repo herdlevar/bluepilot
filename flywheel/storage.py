@@ -1096,6 +1096,88 @@ class FlywheelDB:
       ).fetchall()
       return [self._hydrate_worker(r) for r in rows if r is not None]
 
+  # --- Strict 100-Mile Shadow-to-Active Graduation Gate ---
+
+  def get_shadow_graduation_status(
+    self,
+    *,
+    required_miles: float = 100.0,
+    min_recall: float = 0.98,
+  ) -> dict[str, Any]:
+    """Evaluate strict 4-gate Shadow-to-Active graduation readiness from real WA data."""
+    with self._lock:
+      seg_row = self._conn.execute(
+        "SELECT COALESCE(SUM(miles), 0.0) AS total_miles, COUNT(*) AS seg_count FROM segments"
+      ).fetchone()
+      total_miles = round(float(seg_row["total_miles"]), 2) if seg_row else 0.0
+      seg_count = int(seg_row["seg_count"]) if seg_row else 0
+
+      phantom_row = self._conn.execute(
+        """
+        SELECT COUNT(*) AS cnt FROM review_items
+        WHERE status = 'hard_negative'
+          AND reason IN ('gas_override', 'phantom_stop', 'unmapped_vision_hit')
+        """
+      ).fetchone()
+      phantom_stops = int(phantom_row["cnt"]) if phantom_row else 0
+
+      golden_row = self._conn.execute(
+        "SELECT COUNT(*) AS cnt FROM review_items WHERE split = 'golden' AND status IN ('approved', 'hard_negative')"
+      ).fetchone()
+      golden_count = int(golden_row["cnt"]) if golden_row else 0
+
+      safety_row = self._conn.execute(
+        "SELECT COUNT(*) AS cnt FROM mined_clips WHERE reason = 'safety_invariant_trip'"
+      ).fetchone()
+      safety_trips = int(safety_row["cnt"]) if safety_row else 0
+
+      wd_row = self._conn.execute(
+        """
+        SELECT COUNT(*) AS cnt FROM mined_clips
+        WHERE clip_meta_json LIKE '%"watchdog_mode": "DISABLED"%'
+           OR clip_meta_json LIKE '%"watchdog_mode":"DISABLED"%'
+        """
+      ).fetchone()
+      watchdog_drops = int(wd_row["cnt"]) if wd_row else 0
+
+    active_model = self.get_active_model_version()
+    recall_val: float | None = None
+    if active_model is not None and golden_count > 0:
+      m = active_model.get("metrics") or {}
+      for key in ("stop_and_red_recall", "stop_red_recall", "golden_recall", "recall"):
+        raw = m.get(key)
+        if isinstance(raw, (int, float)):
+          recall_val = round(float(raw), 4)
+          break
+
+    miles_ok = total_miles >= float(required_miles)
+    phantom_ok = phantom_stops == 0
+    recall_ok = (golden_count > 0) and (recall_val is not None) and (recall_val >= float(min_recall))
+    safety_ok = (safety_trips == 0) and (watchdog_drops == 0)
+    active_ready = bool(miles_ok and phantom_ok and recall_ok and safety_ok)
+    miles_pct = round(min(100.0, (total_miles / max(1.0, float(required_miles))) * 100.0), 1)
+
+    return {
+      "active_ready": active_ready,
+      "status_label": "ACTIVE-READY" if active_ready else "SHADOW REQUIRED",
+      "real_wa_miles": total_miles,
+      "required_miles": float(required_miles),
+      "miles_progress_pct": miles_pct,
+      "segment_count": seg_count,
+      "phantom_stop_count": phantom_stops,
+      "golden_clip_count": golden_count,
+      "stop_and_red_recall": recall_val,
+      "min_recall_required": float(min_recall),
+      "safety_invariant_trips": safety_trips,
+      "watchdog_drops": watchdog_drops,
+      "gates": {
+        "real_wa_miles": miles_ok,
+        "zero_phantom_stops": phantom_ok,
+        "stop_and_red_recall": recall_ok,
+        "safety_and_watchdog_clean": safety_ok,
+      },
+    }
+
   # --- Dashboard summary ---
 
   def get_health_summary(self) -> dict[str, Any]:
@@ -1126,4 +1208,5 @@ class FlywheelDB:
       "latest_osm_run": self.get_latest_osm_run(),
       "workers": self.list_workers(limit=20),
       "recent_train_jobs": self.list_train_jobs(limit=10),
+      "shadow_graduation": self.get_shadow_graduation_status(),
     }

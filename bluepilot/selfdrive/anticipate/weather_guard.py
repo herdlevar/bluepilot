@@ -8,10 +8,19 @@ Fuses four passive/read-only signal sources:
    - `carState.espActive` (Ford ESC intervention)
    - Sustained FWD front-vs-rear wheel-slip delta (`wheel_slip_mps > 1.2` for
      `>= 0.3 s` while `v_ego_mps > 5.0`).
-2. Passive Read-Only Bus-0 Ford CAN decode (`decode_ford_weather_can_frames`):
-   - `BodyInfo_3_FD1` (`0x3B3` / 947): `Wiper_Stat`
-   - `Exterior_Environment` (`0x3B4` / 948) or `BodyInfo_3_FD1` variant:
-     `AirAmb_Te_Actl` (10-bit unsigned, `0.25 degC/LSB - 128.0 degC`)
+2. Passive Read-Only Bus-0 Ford CAN decode (`decode_ford_weather_can_frames`),
+   verified against `ford-op/opendbc` (`ford_lincoln_base_pt.dbc`) and real
+   Ford Maverick Hybrid `rlog.zst` captures:
+   - `0x083` (`131`): `WiprFront_D_Stat` (`3|4@0+`, byte 0 bits `[3:0]`):
+     `0=OFF`, `1=AUTO_OFF`, `2=OFF_MOVING`, `3=MAN_INT_OFF`, `12=AUTO_ADJUST` -> OFF;
+     `4=MAN_INT_ON`, `5=MAN_LOW`, `6=MAN_HIGH`, `7=MIST_FLICK`, `8=WASH`,
+     `9=AUTO_LOW`, `10=AUTO_HIGH`, `11=COURTESYWIPE` -> ACTIVE;
+     `13=RESERVED`, `14=STALLED`, `15=NO_DATA_EXISTS` -> invalid/ignored.
+   - `0x178` (`376`, `EngineClimateData`): `AirAmbTe_D_Qf` (`35|2@0+`, quality
+     factor `>= 2`), `AirAmb_Te_ActlFilt` (`49|10@0+`) with fallback to
+     `AirAmb_Te_Actl` (`33|10@0+`), both `0.25 degC/LSB - 128.0 degC`.
+   - `0x3B3` (`BodyInfo_3_FD1`) is explicitly NOT decoded for wipers (byte 2
+     contains dashboard backlight LED dimming, not wiper state).
    - Silently ignored when absent, malformed, fault-coded, or outside physical bounds.
 3. Narrow-cam visibility heuristics (`cam_snow_glare`, `cam_wet_glare`):
    - `cam_snow_glare` reinforces freezing-temp SNOW_SHADOW (never solo-triggers a drop).
@@ -38,18 +47,23 @@ from typing import Any
 
 from .types import EgoState, HybridRegenConfig, WeatherMode, WeatherTier
 
-# Passive Ford Bus-0 CAN identifiers (CGEA 1.3 / FD1 Maverick Hybrid)
+# Passive Ford Bus-0 CAN identifiers (verified vs ford_lincoln_base_pt.dbc & real Maverick Hybrid rlog.zst)
 FORD_CAN_BUS_PT = 0
-FORD_BODY_INFO_3_FD1_ADDR = 0x3B3  # 947: BodyInfo_3_FD1 (Wiper_Stat)
-FORD_EXTERIOR_ENV_ADDR = 0x3B4  # 948: Exterior_Environment (AirAmb_Te_Actl)
+FORD_WIPER_STATUS_ADDR = 0x083  # 131: WiprFront_D_Stat (3|4@0+, byte 0 low nibble)
+FORD_ENGINE_CLIMATE_ADDR = 0x178  # 376: EngineClimateData (AirAmbTe_D_Qf, AirAmb_Te_Actl, AirAmb_Te_ActlFilt)
+FORD_BODY_INFO_3_FD1_ADDR = 0x3B3  # 947: BodyInfo_3_FD1 (lamps/doors/dimming ONLY — NOT wipers!)
 
-# Signal packing specs (big-endian / Motorola bit numbering unless stated)
-# Wiper_Stat: 4-bit unsigned in byte 2 low nibble (0=Off, 1..7=Active, >=8=Fault/SNA)
-_WIPER_STAT_BYTE_INDEX = 2
+# VAL_ 131 WiprFront_D_Stat (exact ford_lincoln_base_pt.dbc enumeration)
+_WIPER_STAT_BYTE_INDEX = 0
 _WIPER_STAT_MASK = 0x0F
-_WIPER_STAT_MAX_VALID = 7
+FORD_WIPER_OFF_STATES: frozenset[int] = frozenset({0, 1, 2, 3, 12})
+FORD_WIPER_ACTIVE_STATES: frozenset[int] = frozenset({4, 5, 6, 7, 8, 9, 10, 11})
+FORD_WIPER_INVALID_STATES: frozenset[int] = frozenset({13, 14, 15})
 
-# AirAmb_Te_Actl: 10-bit unsigned big-endian starting at byte 0 MSB..byte 1 bits [7:6]
+# EngineClimateData (0x178 / 376):
+# - AirAmbTe_D_Qf     : 35|2@0+ -> (dat[4] >> 2) & 0x03 (0=Faulty, 1=NoData, 2=Degraded, 3=OK)
+# - AirAmb_Te_Actl    : 33|10@0+ -> ((dat[4] & 0x03) << 8) | dat[5]
+# - AirAmb_Te_ActlFilt: 49|10@0+ -> ((dat[6] & 0x03) << 8) | dat[7]
 # Standard Ford scaling: temp_c = raw * 0.25 - 128.0 (0x000 and 0x3FF are SNA/Fault)
 _AIR_AMB_SCALE_C = 0.25
 _AIR_AMB_OFFSET_C = -128.0
@@ -57,6 +71,7 @@ _AIR_AMB_RAW_MIN_VALID = 1
 _AIR_AMB_RAW_MAX_VALID = 0x3FE
 _AIR_AMB_PHYS_MIN_C = -45.0
 _AIR_AMB_PHYS_MAX_C = 65.0
+_AIR_AMB_QF_MIN_VALID = 2  # Accept Degraded (2) or OK (3); reject Faulty (0) / NoData (1)
 
 # Weather tier thresholds & scaling constants
 DEFAULT_WHEEL_SLIP_THRESHOLD_MPS = 1.2
@@ -175,46 +190,86 @@ def _extract_can_tuple(frame: Any) -> tuple[int, bytes, int] | None:
   return addr_int, dat_bytes, src_int
 
 
-def _decode_air_amb_temp_c(dat: bytes) -> float | None:
-  """Decode 10-bit Ford `AirAmb_Te_Actl` (scale 0.25, offset -128.0 degC)."""
-  if len(dat) < 2:
+def _decode_raw_10bit_temp_c(raw: int) -> float | None:
+  """Convert a 10-bit Ford ambient temperature raw code to degC with bounds/fault checks."""
+  raw_10 = int(raw) & 0x3FF
+  if raw_10 < _AIR_AMB_RAW_MIN_VALID or raw_10 > _AIR_AMB_RAW_MAX_VALID:
     return None
-  raw = ((dat[0] << 2) | ((dat[1] >> 6) & 0x03)) & 0x3FF
-  if raw < _AIR_AMB_RAW_MIN_VALID or raw > _AIR_AMB_RAW_MAX_VALID:
-    return None
-  temp_c = raw * _AIR_AMB_SCALE_C + _AIR_AMB_OFFSET_C
+  temp_c = raw_10 * _AIR_AMB_SCALE_C + _AIR_AMB_OFFSET_C
   if not (_AIR_AMB_PHYS_MIN_C <= temp_c <= _AIR_AMB_PHYS_MAX_C):
     return None
   return round(temp_c, 2)
 
 
-def _decode_wiper_stat(dat: bytes) -> int | None:
-  """Decode 4-bit Ford `Wiper_Stat` from `BodyInfo_3_FD1` payload."""
+def _decode_engine_climate_temp_c(dat: bytes) -> float | None:
+  """Decode Ford `EngineClimateData` (`0x178`) filtered/raw ambient air temperature.
+
+  Verified bit positions (Motorola / big-endian `@0+`):
+    - `AirAmbTe_D_Qf`      : `35|2@0+`  -> `(dat[4] >> 2) & 0x03`
+    - `AirAmb_Te_Actl`     : `33|10@0+` -> `((dat[4] & 0x03) << 8) | dat[5]`
+    - `AirAmb_Te_ActlFilt` : `49|10@0+` -> `((dat[6] & 0x03) << 8) | dat[7]`
+  """
+  if len(dat) < 6:
+    return None
+  qf = (dat[4] >> 2) & 0x03
+  if qf < _AIR_AMB_QF_MIN_VALID:
+    return None
+  # Prefer filtered ambient temperature (`AirAmb_Te_ActlFilt`) when full 8-byte frame is present
+  if len(dat) >= 8:
+    raw_filt = ((dat[6] & 0x03) << 8) | dat[7]
+    temp_filt = _decode_raw_10bit_temp_c(raw_filt)
+    if temp_filt is not None:
+      return temp_filt
+  raw_actl = ((dat[4] & 0x03) << 8) | dat[5]
+  return _decode_raw_10bit_temp_c(raw_actl)
+
+
+def _decode_wiper_stat(dat: bytes) -> tuple[int, bool] | None:
+  """Decode 4-bit Ford `WiprFront_D_Stat` (`3|4@0+`) from `0x083` (`131`) payload.
+
+  Returns `(stat, wipers_on)` or `None` when payload is short or fault/SNA (`13..15`).
+  """
   if len(dat) <= _WIPER_STAT_BYTE_INDEX:
     return None
   stat = dat[_WIPER_STAT_BYTE_INDEX] & _WIPER_STAT_MASK
-  if stat > _WIPER_STAT_MAX_VALID:
-    return None
-  return stat
+  if stat in FORD_WIPER_ACTIVE_STATES:
+    return stat, True
+  if stat in FORD_WIPER_OFF_STATES:
+    return stat, False
+  return None
 
 
-def encode_ford_body_info_3_payload(*, wiper_stat: int = 0) -> bytes:
-  """Build an 8-byte `BodyInfo_3_FD1` payload for tests and replay tooling."""
+def encode_ford_wiper_payload(*, wiper_stat: int = 0) -> bytes:
+  """Build an 8-byte `0x083` (`131`) payload encoding `WiprFront_D_Stat` (`3|4@0+`)."""
   buf = bytearray(8)
   buf[_WIPER_STAT_BYTE_INDEX] = int(wiper_stat) & _WIPER_STAT_MASK
+  buf[5] = 0x90  # Match Maverick Hybrid default WiprFrontSwtch_D_Stat=9
   return bytes(buf)
 
 
-def encode_ford_exterior_env_payload(*, ambient_temp_c: float | None = None) -> bytes:
-  """Build an 8-byte `Exterior_Environment` payload encoding `AirAmb_Te_Actl`."""
+def encode_ford_engine_climate_payload(
+  *,
+  ambient_temp_c: float | None = None,
+  qf: int = 3,
+  raw_temp_c: float | None = None,
+) -> bytes:
+  """Build an 8-byte `0x178` (`EngineClimateData`) payload encoding `AirAmb_Te_Actl` & `ActlFilt`."""
   buf = bytearray(8)
-  if ambient_temp_c is None:
-    raw = 0x3FF  # Fault / SNA sentinel
-  else:
-    raw = int(round((float(ambient_temp_c) - _AIR_AMB_OFFSET_C) / _AIR_AMB_SCALE_C))
-    raw = max(0, min(0x3FF, raw))
-  buf[0] = (raw >> 2) & 0xFF
-  buf[1] = (raw & 0x03) << 6
+  qf_bits = (int(qf) & 0x03) << 2
+
+  def _pack_10bit(val: float | None) -> int:
+    if val is None:
+      return 0x3FF
+    raw = int(round((float(val) - _AIR_AMB_OFFSET_C) / _AIR_AMB_SCALE_C))
+    return max(0, min(0x3FF, raw))
+
+  raw_filt = _pack_10bit(ambient_temp_c)
+  raw_actl = _pack_10bit(ambient_temp_c if raw_temp_c is None else raw_temp_c)
+
+  buf[4] = qf_bits | ((raw_actl >> 8) & 0x03)
+  buf[5] = raw_actl & 0xFF
+  buf[6] = (raw_filt >> 8) & 0x03
+  buf[7] = raw_filt & 0xFF
   return bytes(buf)
 
 
@@ -222,10 +277,11 @@ def decode_ford_weather_can_frames(
   can_frames: Iterable[Any] | None,
   *,
   bus: int = FORD_CAN_BUS_PT,
-  body_info_addr: int = FORD_BODY_INFO_3_FD1_ADDR,
-  exterior_env_addr: int = FORD_EXTERIOR_ENV_ADDR,
+  wiper_addr: int = FORD_WIPER_STATUS_ADDR,
+  climate_addr: int = FORD_ENGINE_CLIMATE_ADDR,
 ) -> FordWeatherCanReading:
-  """Passively decode bus-0 Ford `BodyInfo_3_FD1` and `Exterior_Environment` frames.
+  """Passively decode bus-0 Ford Maverick `0x083` (`WiprFront_D_Stat`) and
+  `0x178` (`EngineClimateData` `AirAmb_Te_ActlFilt`/`AirAmb_Te_Actl`) frames.
 
   Strictly read-only and resilient to missing, empty, non-bus-0, short, fault-coded,
   or malformed CAN frames. Returns `FordWeatherCanReading` with `None` fields when
@@ -245,17 +301,18 @@ def decode_ford_weather_can_frames(
     if parsed is None:
       continue
     addr, dat, src = parsed
-    if src != bus or len(dat) < 2:
+    if src != bus or len(dat) < 1:
       continue
 
-    if addr == body_info_addr:
-      stat = _decode_wiper_stat(dat)
-      if stat is not None:
+    if addr == wiper_addr:
+      decoded_wiper = _decode_wiper_stat(dat)
+      if decoded_wiper is not None:
+        stat, active = decoded_wiper
         reading.seen_wiper_frame = True
         reading.wiper_stat = stat
-        reading.wipers_on = stat > 0
-    elif addr == exterior_env_addr:
-      temp_c = _decode_air_amb_temp_c(dat)
+        reading.wipers_on = active
+    elif addr == climate_addr:
+      temp_c = _decode_engine_climate_temp_c(dat)
       if temp_c is not None:
         reading.ambient_temp_c = temp_c
         reading.seen_temp_frame = True

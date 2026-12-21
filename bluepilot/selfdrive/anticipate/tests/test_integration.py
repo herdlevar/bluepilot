@@ -53,10 +53,10 @@ from bluepilot.selfdrive.anticipate.types import (
 )
 from bluepilot.selfdrive.anticipate.vision_daemon import RawDetection, SignVisionPipeline, Stage1Detector
 from bluepilot.selfdrive.anticipate.weather_guard import (
-  FORD_BODY_INFO_3_FD1_ADDR,
-  FORD_EXTERIOR_ENV_ADDR,
-  encode_ford_body_info_3_payload,
-  encode_ford_exterior_env_payload,
+  FORD_ENGINE_CLIMATE_ADDR,
+  FORD_WIPER_STATUS_ADDR,
+  encode_ford_engine_climate_payload,
+  encode_ford_wiper_payload,
 )
 from bluepilot.system.hardware.maverick_power import MaverickPowerPolicy
 from openpilot.selfdrive.ui.bp.mici.onroad.anticipate_indicator_mici import (
@@ -569,8 +569,8 @@ class TestEndToEndDaemonPipeline(unittest.TestCase):
       hybridDrive=SimpleNamespace(dataAvailable=True, powerFlowMode="REGEN"),
     )
     sm.data["can"] = [
-      SimpleNamespace(address=FORD_BODY_INFO_3_FD1_ADDR, dat=encode_ford_body_info_3_payload(wiper_stat=2), src=0),
-      SimpleNamespace(address=FORD_EXTERIOR_ENV_ADDR, dat=encode_ford_exterior_env_payload(ambient_temp_c=1.0), src=0),
+      SimpleNamespace(address=FORD_WIPER_STATUS_ADDR, dat=encode_ford_wiper_payload(wiper_stat=5), src=0),
+      SimpleNamespace(address=FORD_ENGINE_CLIMATE_ADDR, dat=encode_ford_engine_climate_payload(ambient_temp_c=1.0), src=0),
     ]
     sm.alive["carStateBP"] = True
     sm.alive["can"] = True

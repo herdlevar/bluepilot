@@ -281,6 +281,7 @@ class AnticipateSnapshot:
   speed_limit_target_mps: float = -1.0
   green_light_ready: bool = False
   queue_looming_active: bool = False
+  reason: str = ""
 
 
 @dataclass(frozen=True, slots=True)
@@ -444,6 +445,7 @@ def _extract_snapshot(msg: Any) -> AnticipateSnapshot:
     speed_limit_target_mps=float(_get_field(msg, "speed_limit_target_mps", "speedLimitTargetMps", -1.0)),
     green_light_ready=bool(_get_field(msg, "green_light_ready", "greenLightReady", False)),
     queue_looming_active=bool(_get_field(msg, "queue_looming_active", "queueLoomingActive", False)),
+    reason=str(_get_field(msg, "reason", "reason", "") or ""),
   )
 
 
@@ -486,6 +488,8 @@ def _build_micro_badges(
 ) -> tuple[MicroBadge, ...]:
   """Select up to `max_badges` compact priority-ordered OLED micro-badges (zero clutter)."""
   badges: list[MicroBadge] = []
+  if "safety_invariant_trip" in snapshot.reason and "safety_fallback" not in exclude_kinds:
+    badges.append(MicroBadge("safety_fallback", "SAFE FB", COLOR_SNOW_BG, COLOR_SNOW_TEXT, pulse_hz=2.0))
   if snapshot.green_light_ready and "go" not in exclude_kinds:
     badges.append(MicroBadge("go", "GO!", COLOR_GO_BG, COLOR_GO_TEXT, pulse_hz=3.0))
   if (snapshot.weather_shadow_latched or snapshot.weather_tier == WeatherTier.SNOW_SHADOW) and "snow_shadow" not in exclude_kinds:

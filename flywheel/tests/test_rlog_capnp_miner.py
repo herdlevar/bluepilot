@@ -163,7 +163,8 @@ class TestCapnpRlogDecoderAndV2Miner(unittest.TestCase):
   def test_valid_mine_reasons_includes_v2_triggers(self) -> None:
     self.assertIn(REASON_REGEN_CEILING_FRICTION, VALID_MINE_REASONS)
     self.assertIn(REASON_WEATHER_SLIP_EVENT, VALID_MINE_REASONS)
-    self.assertEqual(len(VALID_MINE_REASONS), 7)
+    self.assertIn("safety_invariant_trip", VALID_MINE_REASONS)
+    self.assertEqual(len(VALID_MINE_REASONS), 8)
 
   def test_decode_events_mock_stream_extracts_all_required_signals(self) -> None:
     events = [

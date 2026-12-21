@@ -20,8 +20,10 @@ Safety invariants enforced on every 20 Hz planner tick:
 from __future__ import annotations
 
 import math
+import time
 from typing import Any
 
+from .safety_watchdog import MAX_STALE_AGE_S, SafetyInvariantWatchdog
 from .types import AnticipateDecision, AnticipateStateCode, StopKind
 
 _MAP_ONLY_HARD_CAP_MPS2 = -0.75
@@ -29,6 +31,13 @@ _STOP_AHEAD_CAP_MPS2 = -0.65
 _STOPPED_VEHICLE_CAP_MPS2 = -1.00
 _SPEED_LIMIT_REGEN_CAP_MPS2 = -1.20
 _CURVE_REGEN_HARD_CAP_MPS2 = -2.60
+
+_LONG_HOOK_WATCHDOG = SafetyInvariantWatchdog(max_stale_age_s=MAX_STALE_AGE_S)
+
+
+def get_long_hook_safety_watchdog() -> SafetyInvariantWatchdog:
+  """Return the shared 20 Hz longitudinal-hook safety-invariant watchdog."""
+  return _LONG_HOOK_WATCHDOG
 
 
 def _read_attr(obj: Any, camel: str, snake: str, default: Any = None) -> Any:
@@ -89,12 +98,29 @@ def combine_anticipate_decision(
   openpilot_longitudinal: bool = True,
   experimental_mode: bool = False,
   allow_in_experimental_mode: bool = False,
+  msg_age_s: float | None = None,
+  safety_watchdog: SafetyInvariantWatchdog | None = None,
+  now_s: float = 0.0,
 ) -> tuple[float, bool]:
   """Combine an `anticipateState` capnp message or `AnticipateDecision` with ACC output.
 
-  Returns `(final_a_target, final_should_stop)`. When inactive or gated off,
-  returns `(output_a_target, output_should_stop)` unchanged.
+  Returns `(final_a_target, final_should_stop)`. When inactive, stale, gated off,
+  or if any runtime safety invariant trips, returns `(output_a_target, output_should_stop)` unchanged.
   """
+  wd = safety_watchdog if safety_watchdog is not None else _LONG_HOOK_WATCHDOG
+  if msg_age_s is not None and (not math.isfinite(msg_age_s) or msg_age_s > wd.max_stale_age_s):
+    safe_a, safe_stop, _ = wd.check_long_hook_output(
+      output_a_target=output_a_target,
+      output_should_stop=output_should_stop,
+      final_a=output_a_target,
+      final_should_stop=output_should_stop,
+      gas_pressed=gas_pressed,
+      shadow_or_latched=False,
+      msg_age_s=msg_age_s,
+      now_s=now_s,
+    )
+    return safe_a, safe_stop
+
   if not openpilot_longitudinal or decision_msg is None or gas_pressed:
     return output_a_target, output_should_stop
   if experimental_mode and not allow_in_experimental_mode:
@@ -174,7 +200,31 @@ def combine_anticipate_decision(
     )
   )
   final_should_stop = bool(output_should_stop or anticipate_should_stop)
-  return final_a, final_should_stop
+  safe_a, safe_stop, _ = wd.check_long_hook_output(
+    output_a_target=float(output_a_target),
+    output_should_stop=bool(output_should_stop),
+    final_a=final_a,
+    final_should_stop=final_should_stop,
+    gas_pressed=bool(gas_pressed),
+    shadow_or_latched=bool(shadow_mode or weather_shadow_latched),
+    msg_age_s=msg_age_s,
+    now_s=now_s,
+  )
+  return safe_a, safe_stop
+
+
+def _extract_service_age_s(sm: Any, service: str, now_s: float | None = None) -> float | None:
+  """Compute `anticipateState` age in seconds from `sm.recv_time` if available."""
+  recv_time = getattr(sm, "recv_time", None)
+  if isinstance(recv_time, dict) and service in recv_time:
+    try:
+      rt = float(recv_time[service])
+      if rt > 0.0 and math.isfinite(rt):
+        ref = time.monotonic() if now_s is None else float(now_s)
+        return max(0.0, ref - rt)
+    except (TypeError, ValueError):
+      return None
+  return None
 
 
 def apply_anticipate_longitudinal(
@@ -187,11 +237,14 @@ def apply_anticipate_longitudinal(
   accel_max: float = 2.0,
   *,
   allow_in_experimental_mode: bool = False,
+  now_s: float | None = None,
+  safety_watchdog: SafetyInvariantWatchdog | None = None,
 ) -> tuple[float, bool]:
   """Drop-in hook for `openpilot/selfdrive/controls/lib/longitudinal_planner.py`.
 
-  Reads `sm['anticipateState']` (if subscribed and healthy), enforces all
-  override and priority invariants, and returns `(output_a_target, output_should_stop)`.
+  Reads `sm['anticipateState']` (if subscribed, healthy, and fresh <= 0.5 s),
+  enforces all override, priority, and runtime watchdog invariants, and returns
+  `(output_a_target, output_should_stop)`.
   """
   openpilot_long = bool(getattr(CP, "openpilotLongitudinalControl", False))
   if not openpilot_long:
@@ -209,6 +262,7 @@ def apply_anticipate_longitudinal(
     experimental_mode = bool(getattr(sm["selfdriveState"], "experimentalMode", False))
 
   decision_msg = sm["anticipateState"]
+  msg_age_s = _extract_service_age_s(sm, "anticipateState", now_s=now_s)
 
   return combine_anticipate_decision(
     decision_msg,
@@ -221,4 +275,7 @@ def apply_anticipate_longitudinal(
     openpilot_longitudinal=openpilot_long,
     experimental_mode=experimental_mode,
     allow_in_experimental_mode=allow_in_experimental_mode,
+    msg_age_s=msg_age_s,
+    safety_watchdog=safety_watchdog,
+    now_s=0.0 if now_s is None else float(now_s),
   )

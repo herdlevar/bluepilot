@@ -445,7 +445,11 @@ th{color:var(--muted);font-weight:600;text-transform:uppercase;font-size:11px}
     stEl.className = "pill " + meta[1];
 
     const modeEl = document.getElementById("modeBadge");
-    if (!a.enabled) {
+    const safetyTripped = typeof a.reason === "string" && a.reason.indexOf("safety_invariant_trip") >= 0;
+    if (safetyTripped) {
+      modeEl.textContent = "SAFETY FALLBACK";
+      modeEl.className = "pill pill-snow";
+    } else if (!a.enabled) {
       modeEl.textContent = "DISABLED";
       modeEl.className = "pill st-clear";
     } else if (a.weather_shadow_latched) {

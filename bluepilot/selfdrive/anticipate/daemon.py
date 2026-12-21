@@ -28,6 +28,7 @@ from bluepilot.selfdrive.anticipate.map_anchor import (
   latlon_to_local_enu,
 )
 from bluepilot.selfdrive.anticipate.planner import AnticipatePlanner
+from bluepilot.selfdrive.anticipate.safety_watchdog import SafetyInvariantWatchdog
 from bluepilot.selfdrive.anticipate.types import (
   AnticipateDecision,
   AnticipateStateCode,
@@ -828,6 +829,7 @@ class AnticipateDaemon:
     self._cached_ambient_temp_ts: float = -1e9
     self._cached_wipers_on: bool = False
     self._cached_wipers_ts: float = -1e9
+    self.safety_watchdog = SafetyInvariantWatchdog()
 
     # Map anchor tracker
     if map_tracker is not None:
@@ -1163,6 +1165,14 @@ class AnticipateDaemon:
       dt=dt,
       upcoming_curves=upcoming_curves,
     )
+    # Belt-and-suspenders runtime safety-invariant self-check (auto fails open to Chill/ACC)
+    safety_audit = self.safety_watchdog.enforce_decision(
+      decision,
+      gas_pressed=bool(ego.gas_pressed),
+      now_s=ts,
+    )
+    if not safety_audit.ok:
+      logger.warning("SafetyInvariantWatchdog tripped (fail-open): %s", safety_audit.reason)
     self.last_decision = decision
 
     # 5. Publish `anticipateState` over cereal

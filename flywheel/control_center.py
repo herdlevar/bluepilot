@@ -544,6 +544,23 @@ th{color:var(--muted);text-transform:uppercase;font-size:11px}
     </div>
   </div>
 
+  <!-- STRICT 100-MILE SHADOW-TO-ACTIVE GRADUATION GATE BANNER -->
+  <div class="card" id="gradCard" style="padding:10px 14px;gap:8px">
+    <div style="display:flex;flex-wrap:wrap;align-items:center;justify-content:space-between;gap:8px">
+      <div style="display:flex;align-items:center;gap:8px">
+        <span style="font-size:12px;text-transform:uppercase;letter-spacing:.7px;color:var(--muted);font-weight:700">Shadow-to-Active 100-Mile Graduation Gate</span>
+        <span id="gradStatusPill" class="pill p-warn">SHADOW REQUIRED</span>
+      </div>
+      <div class="status-row">
+        <span id="gateMilesPill" class="pill">Miles: 0 / 100</span>
+        <span id="gatePhantomPill" class="pill">Phantom Stops: 0</span>
+        <span id="gateRecallPill" class="pill">WA Recall: --</span>
+        <span id="gateSafetyPill" class="pill">Safety/WD Trips: 0</span>
+      </div>
+    </div>
+    <div class="bar-track" style="height:8px"><div id="gradMilesBar" class="bar-fill" style="width:0%"></div></div>
+  </div>
+
   <div class="tabs" role="tablist">
     <button class="tab-btn active" data-tab="review" type="button">1. Review Queue</button>
     <button class="tab-btn" data-tab="models" type="button">2. Models &amp; Replay Gates</button>
@@ -1225,6 +1242,28 @@ th{color:var(--muted);text-transform:uppercase;font-size:11px}
       document.getElementById("hCases").textContent = s.total_hard_cases || 0;
       document.getElementById("hArch").textContent = (s.archived_segments || 0) + " / " + (s.pruned_segments || 0);
 
+      const grad = s.shadow_graduation || {};
+      const gGates = grad.gates || {};
+      const gPill = document.getElementById("gradStatusPill");
+      if (gPill) {
+        gPill.textContent = grad.status_label || "SHADOW REQUIRED";
+        gPill.className = "pill " + (grad.active_ready ? "p-ok" : "p-warn");
+        const mPill = document.getElementById("gateMilesPill");
+        mPill.textContent = "Miles: " + Number(grad.real_wa_miles || 0).toFixed(1) + " / " + Number(grad.required_miles || 100).toFixed(0);
+        mPill.className = "pill " + (gGates.real_wa_miles ? "p-ok" : "p-warn");
+        const pPill = document.getElementById("gatePhantomPill");
+        pPill.textContent = "Phantom Stops: " + (grad.phantom_stop_count || 0);
+        pPill.className = "pill " + (gGates.zero_phantom_stops ? "p-ok" : "p-bad");
+        const rPill = document.getElementById("gateRecallPill");
+        rPill.textContent = "WA Recall: " + (typeof grad.stop_and_red_recall === "number" ? (grad.stop_and_red_recall * 100).toFixed(1) + "%" : ("0/" + (grad.golden_clip_count || 0) + " golden"));
+        rPill.className = "pill " + (gGates.stop_and_red_recall ? "p-ok" : "p-warn");
+        const sPill = document.getElementById("gateSafetyPill");
+        const totalTrips = (grad.safety_invariant_trips || 0) + (grad.watchdog_drops || 0);
+        sPill.textContent = "Safety/WD Trips: " + totalTrips;
+        sPill.className = "pill " + (gGates.safety_and_watchdog_clean ? "p-ok" : "p-bad");
+        document.getElementById("gradMilesBar").style.width = Math.max(0, Math.min(100, Number(grad.miles_progress_pct || 0))) + "%";
+      }
+
       const hot = (data.disks || {}).hot || {};
       const cold = (data.disks || {}).cold || {};
       document.getElementById("hotDiskLbl").textContent = "Hot SSD (" + (hot.path || "") + ")";
@@ -1385,6 +1424,10 @@ class _ControlCenterHandler(BaseHTTPRequestHandler):
         self._send_json(HTTPStatus.NOT_FOUND, {"ok": False, "error": "media_unreadable"})
         return
       self._send_bytes(HTTPStatus.OK, mime or "application/octet-stream", data)
+      return
+
+    if route == "/api/graduation":
+      self._send_json(HTTPStatus.OK, {"ok": True, "graduation": cc.db.get_shadow_graduation_status()})
       return
 
     if route == "/api/models":
