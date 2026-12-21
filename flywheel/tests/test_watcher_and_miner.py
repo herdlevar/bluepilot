@@ -129,8 +129,8 @@ class TestRouteWatcher(unittest.TestCase):
 
       def _fake_ssh(script: str) -> tuple[int, str, str]:
         if "MAVERICK_TELEM:" in script:
-          return 0, 'MAVERICK_TELEM:{"voltage_mv": 12320, "current_ma": 210, "ignition": false, "on_home_wifi": true}\n', ""
-        raise AssertionError("Should not list segments when voltage < 12.40 V")
+          return 0, 'MAVERICK_TELEM:{"voltage_mv": 11880, "current_ma": 210, "ignition": false, "on_home_wifi": true}\n', ""
+        raise AssertionError("Should not list segments when voltage < 11.95 V")
 
       with FlywheelDB(cfg.db_path) as db:
         watcher = RouteWatcher(
@@ -144,13 +144,13 @@ class TestRouteWatcher(unittest.TestCase):
         self.assertEqual(res.status, "skipped_low_voltage")
         self.assertTrue(res.device_online)
         assert res.telemetry is not None
-        self.assertAlmostEqual(res.telemetry.voltage_v or 0.0, 12.32, places=3)
+        self.assertAlmostEqual(res.telemetry.voltage_v or 0.0, 11.88, places=3)
         self.assertEqual(scp_calls, [])
 
         latest_v = db.get_latest_voltage()
         self.assertIsNotNone(latest_v)
         assert latest_v is not None
-        self.assertEqual(latest_v["voltage_mv"], 12320)
+        self.assertEqual(latest_v["voltage_mv"], 11880)
         self.assertEqual(latest_v["current_ma"], 210)
         self.assertFalse(latest_v["ignition"])
 
@@ -243,13 +243,13 @@ class TestRouteWatcher(unittest.TestCase):
         )
         res1 = watcher.run_once()
         self.assertEqual(res1.status, "synced")
-        self.assertEqual(res1.pulled_segments, ["0000037c--park--0", "0000037c--park--1"])
+        self.assertEqual(res1.pulled_segments, ["0000037c--park--2", "0000037c--park--1"])
         self.assertEqual(res1.skipped_active_recording, [])
 
-        # Second cycle picks up the remaining newest completed segment (--2) since ignition=False
+        # Second cycle picks up the remaining oldest completed segment (--0) since ignition=False
         res2 = watcher.run_once()
         self.assertEqual(res2.status, "synced")
-        self.assertEqual(res2.pulled_segments, ["0000037c--park--2"])
+        self.assertEqual(res2.pulled_segments, ["0000037c--park--0"])
         self.assertEqual(res2.skipped_existing, 2)
 
   def test_cli_once_flag_offline_exits_zero(self) -> None:

@@ -779,7 +779,7 @@ class MaverickPowerPolicy:
       return False
 
     effective_min_v = self._effective_min_voltage_v()
-    home_healthy_v = max(effective_min_v + HOME_VOLTAGE_MARGIN_V, MIN_HOME_HEALTHY_VOLTAGE_V)
+    home_healthy_v = effective_min_v + HOME_VOLTAGE_MARGIN_V
     home_window_s = float(self._get_int(PARAM_HOME_WINDOW_MIN, DEFAULT_HOME_WINDOW_MIN, min_value=0)) * 60.0
     away_window_s = float(self._get_int(PARAM_AWAY_WINDOW_SEC, DEFAULT_AWAY_WINDOW_SEC, min_value=0))
     max_offroad_wh = self._get_float(PARAM_MAX_OFFROAD_WH, DEFAULT_MAX_OFFROAD_WH, min_value=0.0)

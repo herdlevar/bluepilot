@@ -741,7 +741,7 @@ th{color:var(--muted);text-transform:uppercase;font-size:11px}
   <section id="tab-health" class="tab-panel">
     <div class="card">
       <div class="card-h">
-        <span>Maverick 12V Resting Voltage Trend (BMS Guard: 12.35V / Pull: 12.40V / Push: 12.45V)</span>
+        <span>Maverick 12V Resting Voltage Trend (OBD Guard: 11.95V / Pull: 11.95V / Push: 12.00V)</span>
         <span id="voltMeta" class="muted">No samples yet</span>
       </div>
       <svg id="voltageSvg" viewBox="0 0 860 220" width="100%" height="220"
@@ -1256,13 +1256,13 @@ th{color:var(--muted);text-transform:uppercase;font-size:11px}
     const minV = 11.8, maxV = 14.6;
     const yOf = v => padT + (1 - (Math.max(minV, Math.min(maxV, v)) - minV) / (maxV - minV)) * (H - padT - padB);
     let out = "";
-    [12.0, 12.35, 12.40, 12.45, 13.0, 14.0].forEach(v => {
+    [11.8, 11.95, 12.0, 12.4, 13.0, 14.0].forEach(v => {
       const y = yOf(v).toFixed(1);
-      const isFloor = (v === 12.35 || v === 12.40 || v === 12.45);
-      const col = v === 12.35 ? "#ef4444" : v === 12.40 ? "#f59e0b" : v === 12.45 ? "#22c55e" : "#1e293b";
+      const isFloor = (v === 11.95 || v === 12.0);
+      const col = v === 11.95 ? "#f59e0b" : v === 12.0 ? "#22c55e" : "#1e293b";
       out += '<line x1="' + padL + '" y1="' + y + '" x2="' + (W - padR) + '" y2="' + y +
         '" stroke="' + col + '" stroke-dasharray="' + (isFloor ? "5,4" : "2,4") + '" stroke-width="1"/>';
-      if (!isFloor || v === 12.35) {
+      if (v !== 12.0) {
         out += '<text x="6" y="' + (Number(y) + 4) + '" fill="#8b9bb0" font-size="11">' + v.toFixed(2) + "V</text>";
       }
     });

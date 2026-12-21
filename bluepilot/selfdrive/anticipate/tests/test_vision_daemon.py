@@ -932,10 +932,10 @@ class TestComputeWatchdog(unittest.TestCase):
     st = wd.update(health=HealthSnapshot(cpu_temp_c=60.0), infer_ms=275.0, timestamp_s=1.0)
     self.assertEqual(st.mode, WatchdogMode.THROTTLED_4HZ)
 
-    # Sustained > 380 ms for 3 frames -> DISABLED
-    wd.update(health=HealthSnapshot(cpu_temp_c=60.0), infer_ms=385.0, timestamp_s=2.0)
-    wd.update(health=HealthSnapshot(cpu_temp_c=60.0), infer_ms=390.0, timestamp_s=3.0)
-    st = wd.update(health=HealthSnapshot(cpu_temp_c=60.0), infer_ms=395.0, timestamp_s=4.0)
+    # Sustained > 650 ms for 3 frames -> DISABLED
+    wd.update(health=HealthSnapshot(cpu_temp_c=60.0), infer_ms=660.0, timestamp_s=2.0)
+    wd.update(health=HealthSnapshot(cpu_temp_c=60.0), infer_ms=670.0, timestamp_s=3.0)
+    st = wd.update(health=HealthSnapshot(cpu_temp_c=60.0), infer_ms=680.0, timestamp_s=4.0)
     self.assertEqual(st.mode, WatchdogMode.DISABLED)
     self.assertIn("sustained_infer", st.reason)
 
@@ -946,6 +946,36 @@ class TestComputeWatchdog(unittest.TestCase):
     st_dis = wd2.update(health=HealthSnapshot(cpu_temp_c=60.0, modeld_dropped_frames=6, modeld_exec_ms=49.0), timestamp_s=2.0)
     self.assertEqual(st_dis.mode, WatchdogMode.DISABLED)
     self.assertIn("modeld_overload", st_dis.reason)
+
+  def test_sustained_infer_disable_auto_recovers_without_new_frames(self) -> None:
+    wd = ComputeWatchdog(WatchdogConfig(
+      infer_disable_ms=650.0,
+      sustained_disable_frames=3,
+      infer_disable_hold_s=15.0,
+      disable_recovery_hold_s=10.0,
+    ))
+    healthy = HealthSnapshot(cpu_temp_c=65.0)
+    for idx, ms in enumerate((660.0, 670.0, 680.0), start=1):
+      st = wd.update(health=healthy, infer_ms=ms, timestamp_s=float(idx))
+    self.assertEqual(st.mode, WatchdogMode.DISABLED)
+    self.assertIn("sustained_infer", st.reason)
+
+    # While DISABLED (infer_ms=None), stays DISABLED during 15s cooldown
+    st_cool = wd.update(health=healthy, infer_ms=None, timestamp_s=10.0)
+    self.assertEqual(st_cool.mode, WatchdogMode.DISABLED)
+    self.assertIn("sustained_infer_cooldown", st_cool.reason)
+
+    # After cooldown expires (t=18s), starts 10s disable_recovery_hold_s
+    st_hold = wd.update(health=healthy, infer_ms=None, timestamp_s=19.0)
+    self.assertEqual(st_hold.mode, WatchdogMode.DISABLED)
+
+    # After cooldown + recovery hold (t=29.5s), auto-recovers to THROTTLED_4HZ
+    st_rec = wd.update(health=healthy, infer_ms=None, timestamp_s=29.5)
+    self.assertEqual(st_rec.mode, WatchdogMode.THROTTLED_4HZ)
+    self.assertEqual(st_rec.reason, "recovering_from_disable")
+    self.assertEqual(wd._high_infer_streak, 0)
+    self.assertEqual(wd._last_infer_ms, 0.0)
+    self.assertAlmostEqual(wd._duty_infer_ms, 680.0)
 
   def test_cpu_isolation_safe_on_all_platforms(self) -> None:
     wd = ComputeWatchdog()

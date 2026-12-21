@@ -43,8 +43,8 @@ class FlywheelConfig:
   comma_ip: str = "192.168.86.128"
   comma_user: str = "comma"
   control_center_port: int = 8095
-  min_pull_voltage_v: float = 12.40
-  min_push_voltage_v: float = 12.45
+  min_pull_voltage_v: float = 11.95
+  min_push_voltage_v: float = 12.00
   rtx5080_worker_poll_s: int = 60
   rtx5080_auto_train_min_new: int = 20
   night_owl_start_hour: int = 0

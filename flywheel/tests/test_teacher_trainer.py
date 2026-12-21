@@ -387,13 +387,13 @@ class TestHotPushAndRollback(unittest.TestCase):
         self.assertFalse(bad_gate.ok)
         self.assertEqual(bad_gate.reason, "model_failed_gates")
 
-        # 2. Reject low 12V battery (< 12.45V) and log voltage reading
-        low_v = hot_push_model(db, cfg, "v002", voltage_probe=lambda _c: 12.38)
+        # 2. Reject low 12V battery (< 12.00V) and log voltage reading
+        low_v = hot_push_model(db, cfg, "v002", voltage_probe=lambda _c: 11.92)
         self.assertFalse(low_v.ok)
         self.assertIn("battery_too_low", low_v.reason)
         latest_v = db.get_latest_voltage()
         assert latest_v is not None
-        self.assertEqual(latest_v["voltage_mv"], 12380)
+        self.assertEqual(latest_v["voltage_mv"], 11920)
 
         # 3. Reject device SHA256 mismatch and clean up .new without swapping
         ssh_cmds_bad: list[str] = []

@@ -2126,8 +2126,8 @@ class WatchdogConfig:
   temp_disable_clear_c: float = 76.0
   infer_throttle_ms: float = 260.0
   infer_recover_ms: float = 235.0
-  infer_disable_ms: float = 380.0
-  sustained_disable_frames: int = 3
+  infer_disable_ms: float = 650.0
+  sustained_disable_frames: int = 5
   modeld_exec_warn_ms: float = 40.0
   modeld_exec_disable_ms: float = 48.0
   modeld_drop_perc_warn: float = 2.0
@@ -2148,6 +2148,7 @@ class WatchdogConfig:
   critical_core_warn_perc: float = 101.0
   critical_core_disable_perc: float = 101.0
   lag_disable_hold_s: float = 60.0
+  infer_disable_hold_s: float = 15.0
   recovery_hold_s: float = 5.0
   disable_recovery_hold_s: float = 10.0
 
@@ -2199,6 +2200,7 @@ class ComputeWatchdog:
     self._last_repin_check_ts: float = -1e9
     self._last_thread_audit_ts: float = -1e9
     self._lag_disable_until_ts: float = -1e9
+    self._infer_disable_until_ts: float = -1e9
     self.sched_idle_applied: bool = False
     self.ionice_idle_applied: bool = False
 
@@ -2512,6 +2514,8 @@ class ComputeWatchdog:
       self._duty_infer_ms = float(infer_ms)
       if self._last_infer_ms > self.config.infer_disable_ms:
         self._high_infer_streak += 1
+        if self._high_infer_streak >= self.config.sustained_disable_frames:
+          self._infer_disable_until_ts = max(self._infer_disable_until_ts, now_s + self.config.infer_disable_hold_s)
       else:
         self._high_infer_streak = 0
 
@@ -2566,12 +2570,17 @@ class ComputeWatchdog:
         f"drop%={h.modeld_frame_drop_perc:.1f},exec={h.modeld_exec_ms:.1f}ms)"
       )
 
-    if self._high_infer_streak >= self.config.sustained_disable_frames:
-      disable_reasons.append(
-        f"sustained_infer={self._last_infer_ms:.1f}ms>{self.config.infer_disable_ms:.0f}ms(x{self._high_infer_streak})"
-      )
-    elif self._last_infer_ms > self.config.infer_throttle_ms:
-      throttle_reasons.append(f"infer={self._last_infer_ms:.1f}ms>{self.config.infer_throttle_ms:.0f}ms")
+    if self._mode == WatchdogMode.DISABLED:
+      if now_s < self._infer_disable_until_ts:
+        disable_reasons.append(f"sustained_infer_cooldown({self._infer_disable_until_ts - now_s:.0f}s)")
+    else:
+      if self._high_infer_streak >= self.config.sustained_disable_frames:
+        self._infer_disable_until_ts = max(self._infer_disable_until_ts, now_s + self.config.infer_disable_hold_s)
+        disable_reasons.append(
+          f"sustained_infer={self._last_infer_ms:.1f}ms>{self.config.infer_disable_ms:.0f}ms(x{self._high_infer_streak})"
+        )
+      elif self._last_infer_ms > self.config.infer_throttle_ms:
+        throttle_reasons.append(f"infer={self._last_infer_ms:.1f}ms>{self.config.infer_throttle_ms:.0f}ms")
 
     if disable_reasons:
       self._mode = WatchdogMode.DISABLED
@@ -2587,6 +2596,7 @@ class ComputeWatchdog:
       if self._mode == WatchdogMode.DISABLED:
         can_recover_from_disable = (
           now_s >= self._lag_disable_until_ts
+          and now_s >= self._infer_disable_until_ts
           and not h.selfdrived_lagging
           and h.cpu_usage_perc <= self.config.cpu_usage_disable_clear_perc
           and h.core4_usage_perc < self.config.core4_usage_warn_perc

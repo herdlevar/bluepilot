@@ -7,7 +7,7 @@ mode without ever touching the RTX 5080 or waking the truck unnecessarily:
      (12V voltage, current) and `pandaStates[0]` (`ignitionLine`/`ignitionCan`)
      and logging every sample to `FlywheelDB.voltage_log`.
   3. Battery safety gate: skips pulling if `voltage_v < cfg.min_pull_voltage_v`
-     (default `12.40 V`) to protect the Maverick Hybrid 12V BMS & FordPass Starts.
+     (default `11.95 V`, matching the ~0.35 V comma OBD drop) to protect the Maverick Hybrid 12V BMS & FordPass Starts.
   4. Lists completed segments in `/data/media/0/realdata`, strictly excluding the
      newest segment when `ignition=True` or still actively recording.
   5. SCPs only un-synced segments (`fcamera.hevc`, `rlog.zst`, `qlog.zst`) into
@@ -543,6 +543,8 @@ class RouteWatcher:
         excluded.append(seg.segment_id)
       else:
         completed.append(seg)
+    # Pull newest completed segments first so recent test drives sync ahead of legacy backlog.
+    completed.reverse()
     return completed, excluded
 
   def probe_device_telemetry(self) -> DeviceTelemetry:
@@ -647,7 +649,7 @@ class RouteWatcher:
         errors=[telemetry.error or "voltage unreadable"],
       )
 
-    # Strict 12V battery protection gate (>= 12.40 V by default)
+    # Strict 12V battery protection gate (>= 11.95 V by default; ~12.30 V actual after OBD drop)
     if telemetry.voltage_v < self.cfg.min_pull_voltage_v:
       return WatchCycleResult(
         status="skipped_low_voltage",

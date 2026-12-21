@@ -229,6 +229,35 @@ class TestMaverickPowerPolicy(unittest.TestCase):
     )
     self.assertEqual(policy.get_power_status()["shutdown_reason"], "voltage_margin_timeout")
 
+  def test_home_healthy_voltage_honors_custom_obd_min_voltage(self):
+    # With OBD-calibrated MaverickPowerMinVoltage=11.95V, home_healthy_v = 12.00V (0.05V margin)
+    policy, _, clock, _ = self._make_policy(
+      params_init={PARAM_MIN_VOLTAGE: 11.95},
+      current_ssid="HomeWiFi",
+      upload_idle=False,
+      start_time=100.0,
+    )
+    offroad_ts = clock.now
+    policy.update(12080.0, ignition=False, now=offroad_ts + DEFAULT_AWAY_WINDOW_SEC)
+    self.assertFalse(
+      policy.should_shutdown(ignition=False, in_car=True, offroad_timestamp=offroad_ts, started_seen=True, now=offroad_ts + DEFAULT_AWAY_WINDOW_SEC),
+    )
+    self.assertEqual(policy.get_power_status()["state"], "home_wifi_window")
+
+    # Below 12.00V (11.98V) still falls back to away_window due to the 0.05V margin
+    policy_low, _, clock_low, _ = self._make_policy(
+      params_init={PARAM_MIN_VOLTAGE: 11.95},
+      current_ssid="HomeWiFi",
+      upload_idle=False,
+      start_time=100.0,
+    )
+    offroad_ts_low = clock_low.now
+    policy_low.update(11980.0, ignition=False, now=offroad_ts_low + DEFAULT_AWAY_WINDOW_SEC)
+    self.assertTrue(
+      policy_low.should_shutdown(ignition=False, in_car=True, offroad_timestamp=offroad_ts_low, started_seen=True, now=offroad_ts_low + DEFAULT_AWAY_WINDOW_SEC),
+    )
+    self.assertEqual(policy_low.get_power_status()["shutdown_reason"], "voltage_margin_timeout")
+
   def test_away_from_home_wifi_shuts_down_at_120s(self):
     for ssid_case in ("CoffeeShopWiFi", None, ""):
       with self.subTest(current_ssid=ssid_case):
