@@ -658,6 +658,51 @@ class TestFlywheelControlCenter(unittest.TestCase):
     st_400, _, _ = _request(self.center.port, "POST", f"/api/train/jobs/{job_id}/complete", {"status": "bogus"})
     self.assertEqual(st_400, 400)
 
+  def test_clean_vehicle_boxes_and_clear_failed_train_jobs(self) -> None:
+    # Seed a pending item with sign + ego hood + oncoming + good lead car
+    bad_props = [
+      {"cls": "stop_sign", "confidence": 0.91, "bbox_norm": [0.72, 0.30, 0.78, 0.42]},
+      {"cls": "vehicle_rear", "confidence": 0.84, "bbox_norm": [0.001, 0.625, 0.999, 0.988]},
+      {"cls": "vehicle_rear", "confidence": 0.76, "bbox_norm": [0.18, 0.48, 0.32, 0.68]},
+      {"cls": "vehicle_rear", "confidence": 0.88, "bbox_norm": [0.44, 0.48, 0.58, 0.68]},
+    ]
+    self.db.add_review_item("rev-clean", "clip-1", self.img1, "borderline", bad_props, status="pending")
+    self.db.add_review_item("rev-appr", "clip-1", self.img1, "borderline", bad_props, approved_boxes=bad_props, status="approved")
+
+    st, _, raw = _request(self.center.port, "POST", "/api/review/clean-vehicle-boxes", {})
+    self.assertEqual(st, 200)
+    res = json.loads(raw.decode("utf-8"))
+    self.assertTrue(res["ok"])
+    self.assertGreaterEqual(res["items_cleaned"], 1)
+    self.assertGreaterEqual(res["boxes_removed"], 2)
+    self.assertEqual(res["reasons"].get("ego_hood"), 1)
+    self.assertEqual(res["reasons"].get("oncoming_left_lane"), 1)
+
+    cleaned = self.db.get_review_item("rev-clean")
+    assert cleaned is not None
+    self.assertEqual([b["cls"] for b in cleaned["proposed_boxes"]], ["stop_sign", "vehicle_rear"])
+    # Already-approved item MUST remain untouched
+    appr = self.db.get_review_item("rev-appr")
+    assert appr is not None
+    self.assertEqual(len(appr["approved_boxes"]), 4)
+
+    # Clear failed train jobs while preserving succeeded/queued jobs
+    j_ok = self.db.enqueue_train_job("stage1", requested_by="ui")["job_id"]
+    self.db.complete_train_job(j_ok, status="succeeded")
+    j_fail = self.db.enqueue_train_job("all", requested_by="night_owl_auto")["job_id"]
+    self.db.complete_train_job(j_fail, status="failed", error="boom")
+    j_q = self.db.enqueue_train_job("stage2_tl", requested_by="ui")["job_id"]
+
+    st_cf, _, raw_cf = _request(self.center.port, "POST", "/api/train/jobs/clear-failed", {})
+    self.assertEqual(st_cf, 200)
+    cf = json.loads(raw_cf.decode("utf-8"))
+    self.assertTrue(cf["ok"])
+    self.assertEqual(cf["deleted"], 1)
+    remaining_ids = {j["job_id"] for j in self.db.list_train_jobs(limit=50)}
+    self.assertIn(j_ok, remaining_ids)
+    self.assertIn(j_q, remaining_ids)
+    self.assertNotIn(j_fail, remaining_ids)
+
 
 if __name__ == "__main__":
   unittest.main()

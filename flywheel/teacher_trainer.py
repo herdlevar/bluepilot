@@ -238,6 +238,120 @@ def _classify_traffic_light_crop_to_wa_class(rgb: np.ndarray, bbox_norm: Sequenc
   return "traffic_light_red"
 
 
+def is_ego_hood_box(bbox_norm: Sequence[float]) -> bool:
+  """Return True if a normalized `[x1, y1, x2, y2]` box matches the Maverick's own hood/dash."""
+  if len(bbox_norm) != 4:
+    return False
+  x1, y1, x2, y2 = (_clamp01(bbox_norm[0]), _clamp01(bbox_norm[1]), _clamp01(bbox_norm[2]), _clamp01(bbox_norm[3]))
+  w = x2 - x1
+  if y2 >= 0.88 and w >= 0.50:
+    return True
+  if y2 >= 0.88 and y1 >= 0.58 and w >= 0.35:
+    return True
+  if y1 >= 0.72 and y2 >= 0.93:
+    return True
+  return False
+
+
+def _analyze_vehicle_crop_lights(rgb: np.ndarray, bbox_norm: Sequence[float]) -> tuple[float, float]:
+  """Return `(white_headlight_frac, red_taillight_frac)` in the lower edge light strips."""
+  h, w = rgb.shape[:2]
+  x1 = max(0, min(w - 1, int(bbox_norm[0] * w)))
+  y1 = max(0, min(h - 1, int(bbox_norm[1] * h)))
+  x2 = max(x1 + 1, min(w, int(bbox_norm[2] * w)))
+  y2 = max(y1 + 1, min(h, int(bbox_norm[3] * h)))
+  crop = rgb[y1:y2, x1:x2]
+  ch, cw = crop.shape[:2]
+  if ch < 20 or cw < 20:
+    return 0.0, 0.0
+
+  ry1, ry2 = int(0.35 * ch), int(0.85 * ch)
+  lw = max(1, int(0.34 * cw))
+  rw = min(cw - 1, int(0.66 * cw))
+  left_strip = crop[ry1:ry2, :lw]
+  right_strip = crop[ry1:ry2, rw:]
+  pixels = np.concatenate([left_strip.reshape(-1, 3), right_strip.reshape(-1, 3)], axis=0)
+  if pixels.size == 0:
+    return 0.0, 0.0
+
+  r = pixels[:, 0].astype(np.int16)
+  g = pixels[:, 1].astype(np.int16)
+  b = pixels[:, 2].astype(np.int16)
+  c_max = np.maximum(np.maximum(r, g), b)
+  c_min = np.minimum(np.minimum(r, g), b)
+  white_hl_mask = (r > 215) & (g > 215) & (b > 205) & ((c_max - c_min) < 45)
+  red_tl_mask = (r > 130) & ((r - g) > 42) & ((r - b) > 42)
+  total = float(pixels.shape[0])
+  return float(np.count_nonzero(white_hl_mask) / total), float(np.count_nonzero(red_tl_mask) / total)
+
+
+def filter_vehicle_rear_proposal(
+  bbox_norm: Sequence[float],
+  rgb: np.ndarray | None = None,
+  *,
+  default_img_wh: tuple[int, int] = (1344, 760),
+) -> tuple[bool, str]:
+  """Filter out ego-hood, side-profile, headlight-front, and oncoming left-lane car false positives."""
+  if len(bbox_norm) != 4:
+    return False, "invalid_box"
+  x1, y1, x2, y2 = (_clamp01(bbox_norm[0]), _clamp01(bbox_norm[1]), _clamp01(bbox_norm[2]), _clamp01(bbox_norm[3]))
+  w = x2 - x1
+  h = y2 - y1
+  if w <= 0.0 or h <= 0.0:
+    return False, "invalid_box"
+
+  if is_ego_hood_box((x1, y1, x2, y2)):
+    return False, "ego_hood"
+
+  img_w, img_h = (int(rgb.shape[1]), int(rgb.shape[0])) if rgb is not None else default_img_wh
+  ar_px = (w * max(1, img_w)) / max(1e-6, h * max(1, img_h))
+  if ar_px > 1.85:
+    return False, "side_profile"
+
+  white_hl_frac, red_tl_frac = _analyze_vehicle_crop_lights(rgb, (x1, y1, x2, y2)) if rgb is not None else (0.0, 0.0)
+  if white_hl_frac >= 0.012 and white_hl_frac > red_tl_frac * 2.5:
+    return False, "headlights_front"
+
+  x_center = 0.5 * (x1 + x2)
+  if x_center < 0.40:
+    if not (red_tl_frac >= 0.015 and red_tl_frac > white_hl_frac * 1.5):
+      return False, "oncoming_left_lane"
+
+  if x_center > 0.88 and w < 0.14:
+    return False, "far_right_parked"
+
+  return True, "ok"
+
+
+def sanitize_review_proposals(
+  proposals: Sequence[dict[str, Any]],
+  image_path: Path | None = None,
+  *,
+  load_image: bool = True,
+) -> tuple[list[dict[str, Any]], dict[str, int]]:
+  """Keep non-vehicle boxes untouched while dropping invalid/non-rear `vehicle_rear` proposals."""
+  kept: list[dict[str, Any]] = []
+  dropped: dict[str, int] = {}
+  rgb: np.ndarray | None = None
+  rgb_loaded = False
+
+  for box in proposals:
+    cls_name = str(box.get("cls", "")).strip()
+    coords = box.get("bbox_norm")
+    if cls_name != "vehicle_rear" or not isinstance(coords, (list, tuple)) or len(coords) != 4:
+      kept.append(box)
+      continue
+    if load_image and not rgb_loaded and image_path is not None and image_path.is_file():
+      rgb = _load_rgb_array(image_path)
+      rgb_loaded = True
+    keep, reason = filter_vehicle_rear_proposal(coords, rgb)
+    if keep:
+      kept.append(box)
+    else:
+      dropped[reason] = dropped.get(reason, 0) + 1
+  return kept, dropped
+
+
 class UltralyticsTeacherBackend:
   """Default RTX 5080 Teacher detector wrapping `ultralytics.YOLO('yolo11x.pt')`."""
 
@@ -303,6 +417,11 @@ class UltralyticsTeacherBackend:
           continue
         if mapped == "traffic_light":
           wa_cls = _classify_traffic_light_crop_to_wa_class(rgb, box_xyxy) if rgb is not None else "traffic_light_red"
+        elif mapped == "vehicle_rear":
+          keep, _ = filter_vehicle_rear_proposal(box_xyxy, rgb)
+          if not keep:
+            continue
+          wa_cls = mapped
         else:
           wa_cls = mapped
 

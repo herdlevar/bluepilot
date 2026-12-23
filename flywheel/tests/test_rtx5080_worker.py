@@ -386,6 +386,85 @@ class TestRtx5080Worker(unittest.TestCase):
         self.assertFalse(res2.auto_triggered)
         self.assertEqual(res2.status, "idle")
 
+  def test_night_owl_failure_sets_cooldown_and_prevents_retry_spam(self) -> None:
+    with tempfile.TemporaryDirectory() as td:
+      tmp = Path(td)
+      cfg = FlywheelConfig(
+        hot_root=tmp / "hot",
+        cold_routes_root=tmp / "cold",
+        gpu_lock_file=tmp / "locks" / "gpu_work.lock",
+        miner_guard_dir=tmp / "no_guard",
+        rtx5080_auto_train_min_new=20,
+      )
+      ensure_directories(cfg, include_cold=False)
+      now_box = [datetime(2026, 12, 21, 2, 0, tzinfo=PST)]
+
+      with FlywheelDB(cfg.db_path) as db:
+        for i in range(20):
+          p = save_rgb_png(np.full((24, 32, 3), 80, dtype=np.uint8), cfg.mined_dir / f"fail_{i}.png")
+          db.add_review_item(
+            f"rev_fail_{i}",
+            f"clip_fail_{i}",
+            p,
+            "borderline",
+            approved_boxes=[{"cls": "stop_sign", "confidence": 1.0, "bbox_norm": [0.4, 0.3, 0.5, 0.5]}],
+            status="approved",
+            split="train",
+          )
+
+        center = FlywheelControlCenter(cfg, db=db, host="127.0.0.1", port=0)
+        center.start()
+        self.addCleanup(center.stop)
+        url = f"http://127.0.0.1:{center.port}"
+
+        def _boom(*_a, **_kw):
+          raise RuntimeError("missing ultralytics")
+
+        def _s1_train(_ds, ver_dir: Path, c: FlywheelConfig, _hw, _ep):
+          out = ver_dir / c.device_model_filename
+          out.write_bytes(b"OK_S1_ONNX")
+          return out, {}
+
+        def _s2_train(head: str, out_dir: Path, _crops, c: FlywheelConfig, _ep):
+          fname = c.stage2_tl_model_filename if head == "tl" else c.stage2_sl_model_filename
+          out = out_dir / fname
+          out.write_bytes(b"OK_S2_ONNX")
+          return {"onnx_path": str(out), "gates_passed": True}
+
+        guard = PoliteGpuGuard(cfg, use_miner_guard=False, process_lister=lambda: [], now_fn=lambda: now_box[0])
+        worker = Rtx5080Worker(
+          cfg,
+          nr200_url=url,
+          gpu_guard=guard,
+          work_dir=tmp / "worker_fail",
+          stage1_train_fn=_boom,
+          stage1_eval_fn=lambda *_: {"map50": 0.90, "recall": 0.92, "fp_rate": 0.0, "gates_passed": True},
+          stage2_train_fn=_s2_train,
+          gpu_name_fn=lambda: "NVIDIA GeForce RTX 5080",
+          now_fn=lambda: now_box[0],
+          auto_train_min_new=20,
+          auto_fail_cooldown_s=3600.0,
+        )
+
+        # First cycle auto-enqueues and fails -> sets cooldown timestamp
+        res1 = worker.run_once()
+        self.assertTrue(res1.auto_triggered)
+        self.assertEqual(res1.status, "failed")
+        self.assertIn("last_auto_fail_ts", worker._state)
+
+        # 60s later -> suppressed by 1-hour cooldown (no retry spam!)
+        now_box[0] = now_box[0] + timedelta(seconds=60)
+        res2 = worker.run_once()
+        self.assertFalse(res2.auto_triggered)
+        self.assertEqual(res2.status, "idle")
+
+        # Manual job still runs and clears the cooldown upon success
+        worker._stage1_train_fn = _s1_train
+        db.enqueue_train_job("stage1", requested_by="ui", force_now=True)
+        res3 = worker.run_once()
+        self.assertEqual(res3.status, "succeeded")
+        self.assertNotIn("last_auto_fail_ts", worker._state)
+
 
 if __name__ == "__main__":
   unittest.main()

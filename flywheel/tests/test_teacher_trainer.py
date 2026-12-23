@@ -18,12 +18,15 @@ from flywheel.teacher_trainer import (
   box_norm_to_yolo_line,
   evaluate_promotion_decision,
   export_approved_dataset,
+  filter_vehicle_rear_proposal,
   hot_push_model,
+  is_ego_hood_box,
   normalize_box_dict,
   probe_device_voltage_v,
   rollback_model,
   run_night_owl_cycle,
   run_teacher_pass,
+  sanitize_review_proposals,
   train_and_evaluate_student,
 )
 
@@ -479,6 +482,59 @@ class TestNightOwlCycleAndHelpers(unittest.TestCase):
     self.assertEqual(line, "0 0.500000 0.500000 0.200000 0.400000")
     self.assertIsNone(normalize_box_dict({"cls": "unknown_class", "bbox_norm": [0.1, 0.1, 0.2, 0.2]}, cfg))
     self.assertIsNone(normalize_box_dict({"cls": "stop_sign", "bbox_norm": [0.5, 0.5, 0.5, 0.5]}, cfg))
+
+  def test_vehicle_rear_filters_ego_hood_side_headlights_and_oncoming(self) -> None:
+    # Maverick ego hood
+    self.assertTrue(is_ego_hood_box([0.001, 0.625, 0.999, 0.988]))
+    self.assertFalse(is_ego_hood_box([0.42, 0.48, 0.58, 0.68]))
+
+    keep, reason = filter_vehicle_rear_proposal([0.001, 0.625, 0.999, 0.988])
+    self.assertFalse(keep)
+    self.assertEqual(reason, "ego_hood")
+
+    # Side-profile vehicle (ar_px > 1.85 on 1344x760)
+    keep, reason = filter_vehicle_rear_proposal([0.40, 0.50, 0.72, 0.68])
+    self.assertFalse(keep)
+    self.assertEqual(reason, "side_profile")
+
+    # Synthetic 1344x760 images for light-strip checks
+    hl_img = np.full((760, 1344, 3), 40, dtype=np.uint8)
+    hl_img[420:470, 620:665] = (250, 250, 245)  # left headlight
+    hl_img[420:470, 735:780] = (250, 250, 245)  # right headlight
+    keep, reason = filter_vehicle_rear_proposal([0.45, 0.48, 0.59, 0.68], hl_img)
+    self.assertFalse(keep)
+    self.assertEqual(reason, "headlights_front")
+
+    # Oncoming left-lane car without red taillights -> dropped
+    dark_img = np.full((760, 1344, 3), 50, dtype=np.uint8)
+    keep, reason = filter_vehicle_rear_proposal([0.20, 0.48, 0.34, 0.68], dark_img)
+    self.assertFalse(keep)
+    self.assertEqual(reason, "oncoming_left_lane")
+
+    # Left-lane car WITH strong red taillights -> kept
+    tl_img = np.full((760, 1344, 3), 50, dtype=np.uint8)
+    tl_img[420:470, 285:330] = (220, 25, 25)
+    tl_img[420:470, 395:440] = (220, 25, 25)
+    keep, reason = filter_vehicle_rear_proposal([0.20, 0.48, 0.34, 0.68], tl_img)
+    self.assertTrue(keep)
+    self.assertEqual(reason, "ok")
+
+    # Forward-corridor rear vehicle -> kept
+    keep, reason = filter_vehicle_rear_proposal([0.44, 0.48, 0.58, 0.68], dark_img)
+    self.assertTrue(keep)
+    self.assertEqual(reason, "ok")
+
+  def test_sanitize_review_proposals_preserves_signs_and_drops_bad_cars(self) -> None:
+    props = [
+      {"cls": "stop_sign", "confidence": 0.90, "bbox_norm": [0.70, 0.30, 0.76, 0.42]},
+      {"cls": "vehicle_rear", "confidence": 0.85, "bbox_norm": [0.001, 0.625, 0.999, 0.988]},
+      {"cls": "vehicle_rear", "confidence": 0.80, "bbox_norm": [0.15, 0.48, 0.29, 0.68]},
+      {"cls": "vehicle_rear", "confidence": 0.88, "bbox_norm": [0.45, 0.48, 0.58, 0.68]},
+    ]
+    kept, dropped = sanitize_review_proposals(props, load_image=False)
+    self.assertEqual([b["cls"] for b in kept], ["stop_sign", "vehicle_rear"])
+    self.assertEqual(kept[1]["bbox_norm"], [0.45, 0.48, 0.58, 0.68])
+    self.assertEqual(dropped, {"ego_hood": 1, "oncoming_left_lane": 1})
 
 
 if __name__ == "__main__":

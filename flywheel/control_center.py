@@ -589,6 +589,7 @@ th{color:var(--muted);text-transform:uppercase;font-size:11px}
           <button id="btnReject" class="btn btn-bad" type="button">Reject [R]</button>
           <button id="btnHardNeg" class="btn btn-warn" type="button">Hard Negative [N]</button>
           <button id="btnStopAhead" class="btn btn-accent" type="button">Tag STOP AHEAD [S]</button>
+          <button id="btnDropCars" class="btn" type="button">Drop Cars [C]</button>
           <button id="btnUndo" class="btn" type="button" disabled>Undo [Z]</button>
           <button id="btnPrev" class="btn" type="button">&larr; Prev</button>
           <button id="btnNext" class="btn" type="button">Next &rarr;</button>
@@ -598,6 +599,7 @@ th{color:var(--muted);text-transform:uppercase;font-size:11px}
           <span><kbd>R</kbd> Reject</span>
           <span><kbd>N</kbd> Hard Negative (empty boxes)</span>
           <span><kbd>S</kbd> Relabel <code>stop_ahead_w3_1</code></span>
+          <span><kbd>C</kbd> Drop car boxes</span>
           <span><kbd>Z</kbd> Undo last decision</span>
           <span><kbd>&larr;</kbd>/<kbd>&rarr;</kbd> Navigate</span>
         </div>
@@ -616,8 +618,8 @@ th{color:var(--muted);text-transform:uppercase;font-size:11px}
         </div>
         <div class="card-h" style="margin-top:4px"><span>Teacher Proposals</span></div>
         <table>
-          <thead><tr><th>Class</th><th>Conf</th><th>Box (norm)</th></tr></thead>
-          <tbody id="boxTable"><tr><td colspan="3" class="muted">No item loaded</td></tr></tbody>
+          <thead><tr><th>Class</th><th>Conf</th><th>Box</th><th>Edit</th></tr></thead>
+          <tbody id="boxTable"><tr><td colspan="4" class="muted">No item loaded</td></tr></tbody>
         </table>
         <div class="card-h" style="margin-top:4px"><span>Clip Metadata</span></div>
         <div id="clipMetaBox" class="code-box">{}</div>
@@ -799,6 +801,9 @@ th{color:var(--muted);text-transform:uppercase;font-size:11px}
   let activeTab = "review";
   let reviewOffset = 0;
   let currentItem = null;
+  let currentMediaUrl = null;
+  let workingBoxes = [];
+  let waClasses = Object.keys(CLASS_COLORS);
   let currentTotalPending = 0;
   let toastTimer = null;
   const undoStack = [];
@@ -867,22 +872,36 @@ th{color:var(--muted);text-transform:uppercase;font-size:11px}
     img.src = mediaUrl + (mediaUrl.includes("?") ? "&" : "?") + "t=" + Date.now();
   }
 
+  function boxRectPx(b, w, h){
+    let x1 = 0, y1 = 0, x2 = 0, y2 = 0;
+    if (Array.isArray(b.bbox_norm) && b.bbox_norm.length === 4) {
+      x1 = b.bbox_norm[0] * w; y1 = b.bbox_norm[1] * h;
+      x2 = b.bbox_norm[2] * w; y2 = b.bbox_norm[3] * h;
+    } else if (Array.isArray(b.bbox_px) && b.bbox_px.length === 4) {
+      [x1, y1, x2, y2] = b.bbox_px;
+    } else if (Array.isArray(b.bbox) && b.bbox.length === 4) {
+      const [a, c, d, e] = b.bbox;
+      if (d <= 1.0 && e <= 1.0) { x1 = a * w; y1 = c * h; x2 = d * w; y2 = e * h; }
+      else { x1 = a; y1 = c; x2 = d; y2 = e; }
+    }
+    return [x1, y1, x2, y2];
+  }
+
   function drawBoxes(ctx, w, h, boxes){
     boxes.forEach(b => {
       const cls = b.cls || b.class || "object";
       const color = CLASS_COLORS[cls] || "#38bdf8";
-      let x1 = 0, y1 = 0, x2 = 0, y2 = 0;
-      if (Array.isArray(b.bbox_norm) && b.bbox_norm.length === 4) {
-        x1 = b.bbox_norm[0] * w; y1 = b.bbox_norm[1] * h;
-        x2 = b.bbox_norm[2] * w; y2 = b.bbox_norm[3] * h;
-      } else if (Array.isArray(b.bbox_px) && b.bbox_px.length === 4) {
-        [x1, y1, x2, y2] = b.bbox_px;
-      } else if (Array.isArray(b.bbox) && b.bbox.length === 4) {
-        const [a, c, d, e] = b.bbox;
-        if (d <= 1.0 && e <= 1.0) { x1 = a * w; y1 = c * h; x2 = d * w; y2 = e * h; }
-        else { x1 = a; y1 = c; x2 = d; y2 = e; }
-      }
+      const [x1, y1, x2, y2] = boxRectPx(b, w, h);
       const bw = Math.max(2, x2 - x1), bh = Math.max(2, y2 - y1);
+      if (b._dropped) {
+        ctx.save();
+        ctx.strokeStyle = "rgba(148,163,184,0.35)";
+        ctx.lineWidth = Math.max(1, Math.round(w / 480));
+        ctx.setLineDash([6, 4]);
+        ctx.strokeRect(x1, y1, bw, bh);
+        ctx.restore();
+        return;
+      }
       ctx.strokeStyle = color;
       ctx.lineWidth = Math.max(2, Math.round(w / 320));
       ctx.strokeRect(x1, y1, bw, bh);
@@ -898,6 +917,103 @@ th{color:var(--muted);text-transform:uppercase;font-size:11px}
     });
   }
 
+  function renderBoxTable(){
+    const tbody = document.getElementById("boxTable");
+    if (!workingBoxes.length) {
+      tbody.innerHTML = '<tr><td colspan="4" class="muted">No teacher boxes (candidate hard negative)</td></tr>';
+      return;
+    }
+    tbody.innerHTML = workingBoxes.map((b, idx) => {
+      const dropped = !!b._dropped;
+      const opts = waClasses.map(c =>
+        '<option value="' + esc(c) + '"' + (c === b.cls ? " selected" : "") + ">" + esc(c) + "</option>"
+      ).join("");
+      const conf = typeof b.confidence === "number" ? Math.round(b.confidence * 100) + "%" : "--";
+      const coords = Array.isArray(b.bbox_norm)
+        ? "[" + b.bbox_norm.map(v => Number(v).toFixed(2)).join(",") + "]"
+        : JSON.stringify(b.bbox_px || []);
+      const rowStyle = dropped ? ' style="opacity:0.42;text-decoration:line-through"' : "";
+      const btnLabel = dropped ? "Restore" : "&times;";
+      return "<tr" + rowStyle + "><td><select data-box-cls=\"" + idx + "\">" + opts + "</select></td><td>" +
+        conf + "</td><td><code>" + esc(coords) + "</code></td><td>" +
+        '<button class="btn" style="padding:2px 8px" data-box-toggle="' + idx + '" type="button">' + btnLabel + "</button></td></tr>";
+    }).join("");
+    tbody.querySelectorAll("select[data-box-cls]").forEach(sel => {
+      sel.onchange = () => {
+        const i = Number(sel.dataset.boxCls);
+        if (workingBoxes[i]) {
+          workingBoxes[i].cls = sel.value;
+          workingBoxes[i].source = "human_relabel";
+          drawReviewCanvas(currentMediaUrl, workingBoxes);
+        }
+      };
+    });
+    tbody.querySelectorAll("button[data-box-toggle]").forEach(btn => {
+      btn.onclick = () => {
+        const i = Number(btn.dataset.boxToggle);
+        if (workingBoxes[i]) {
+          workingBoxes[i]._dropped = !workingBoxes[i]._dropped;
+          renderBoxTable();
+          drawReviewCanvas(currentMediaUrl, workingBoxes);
+        }
+      };
+    });
+  }
+
+  function dropAllCarBoxes(){
+    if (!workingBoxes.length) return;
+    let count = 0;
+    workingBoxes.forEach(b => {
+      if (b.cls === "vehicle_rear" && !b._dropped) {
+        b._dropped = true;
+        count++;
+      }
+    });
+    renderBoxTable();
+    drawReviewCanvas(currentMediaUrl, workingBoxes);
+    showToast(count ? ("Dropped " + count + " vehicle_rear box(es)") : "No active vehicle_rear boxes");
+  }
+
+  function approveWorkingBoxes(){
+    if (!currentItem) return;
+    const activeBoxes = workingBoxes.filter(b => !b._dropped).map(b => {
+      const copy = Object.assign({}, b);
+      delete copy._dropped;
+      return copy;
+    });
+    if (workingBoxes.length > 0 && activeBoxes.length === 0) {
+      showToast("All boxes dropped — press [N] to save as Hard Negative");
+      return;
+    }
+    decideCurrent({status: "approved", approved_boxes: activeBoxes});
+  }
+
+  document.getElementById("reviewCanvas").onclick = ev => {
+    if (!workingBoxes.length) return;
+    const canvas = ev.currentTarget;
+    const rect = canvas.getBoundingClientRect();
+    if (!rect.width || !rect.height) return;
+    const cx = (ev.clientX - rect.left) * (canvas.width / rect.width);
+    const cy = (ev.clientY - rect.top) * (canvas.height / rect.height);
+    let bestIdx = -1;
+    let bestArea = Infinity;
+    workingBoxes.forEach((b, idx) => {
+      const [x1, y1, x2, y2] = boxRectPx(b, canvas.width, canvas.height);
+      if (cx >= x1 && cx <= x2 && cy >= y1 && cy <= y2) {
+        const area = Math.max(1, (x2 - x1) * (y2 - y1));
+        if (area < bestArea) {
+          bestArea = area;
+          bestIdx = idx;
+        }
+      }
+    });
+    if (bestIdx >= 0) {
+      workingBoxes[bestIdx]._dropped = !workingBoxes[bestIdx]._dropped;
+      renderBoxTable();
+      drawReviewCanvas(currentMediaUrl, workingBoxes);
+    }
+  };
+
   async function loadReview(){
     try {
       const data = await api("/api/review/next?offset=" + reviewOffset);
@@ -910,10 +1026,15 @@ th{color:var(--muted);text-transform:uppercase;font-size:11px}
       document.getElementById("cntRejected").textContent = c.rejected || 0;
 
       currentItem = data.item;
+      currentMediaUrl = data.media_url || null;
+      if (Array.isArray(data.wa_mutcd_classes) && data.wa_mutcd_classes.length) {
+        waClasses = data.wa_mutcd_classes.slice();
+      }
       if (!currentItem) {
+        workingBoxes = [];
         document.getElementById("revMeta").textContent = "0 pending";
         document.getElementById("revReasonPill").textContent = "CLEAR";
-        document.getElementById("boxTable").innerHTML = '<tr><td colspan="3" class="muted">No pending frames</td></tr>';
+        document.getElementById("boxTable").innerHTML = '<tr><td colspan="4" class="muted">No pending frames</td></tr>';
         document.getElementById("clipMetaBox").textContent = "{}";
         drawReviewCanvas(null, []);
         return;
@@ -921,14 +1042,10 @@ th{color:var(--muted);text-transform:uppercase;font-size:11px}
       document.getElementById("revMeta").textContent =
         "Item " + (reviewOffset + 1) + " / " + Math.max(1, currentTotalPending) + " · " + currentItem.item_id;
       document.getElementById("revReasonPill").textContent = currentItem.reason || "hard_case";
-      const boxes = currentItem.proposed_boxes || [];
-      document.getElementById("boxTable").innerHTML = boxes.length
-        ? boxes.map(b => "<tr><td>" + esc(b.cls || "unknown") + "</td><td>" +
-            (typeof b.confidence === "number" ? Math.round(b.confidence * 100) + "%" : "--") + "</td><td>" +
-            esc(JSON.stringify(b.bbox_norm || b.bbox_px || [])) + "</td></tr>").join("")
-        : '<tr><td colspan="3" class="muted">No teacher boxes (candidate hard negative)</td></tr>';
+      workingBoxes = (currentItem.proposed_boxes || []).map(b => Object.assign({}, b, {_dropped: false}));
+      renderBoxTable();
       document.getElementById("clipMetaBox").textContent = JSON.stringify(data.clip_meta || {}, null, 2);
-      drawReviewCanvas(data.media_url, boxes);
+      drawReviewCanvas(currentMediaUrl, workingBoxes);
     } catch (err) {
       showToast("Review load failed: " + err.message);
     }
@@ -976,10 +1093,11 @@ th{color:var(--muted);text-transform:uppercase;font-size:11px}
     }
   }
 
-  document.getElementById("btnApprove").onclick = () => decideCurrent({status: "approved"});
+  document.getElementById("btnApprove").onclick = () => approveWorkingBoxes();
   document.getElementById("btnReject").onclick = () => decideCurrent({status: "rejected"});
   document.getElementById("btnHardNeg").onclick = () => decideCurrent({status: "hard_negative", approved_boxes: []});
   document.getElementById("btnStopAhead").onclick = () => decideCurrent({status: "approved", relabel_class: "stop_ahead_w3_1"});
+  document.getElementById("btnDropCars").onclick = () => dropAllCarBoxes();
   document.getElementById("btnUndo").onclick = () => undoLastDecision();
   document.getElementById("btnPrev").onclick = () => {
     reviewOffset = Math.max(0, reviewOffset - 1);
@@ -994,10 +1112,11 @@ th{color:var(--muted);text-transform:uppercase;font-size:11px}
     if (activeTab !== "review") return;
     if (ev.target && ["INPUT", "TEXTAREA", "SELECT"].includes(ev.target.tagName)) return;
     const k = ev.key.toLowerCase();
-    if (k === "a") { ev.preventDefault(); decideCurrent({status: "approved"}); }
+    if (k === "a") { ev.preventDefault(); approveWorkingBoxes(); }
     else if (k === "r") { ev.preventDefault(); decideCurrent({status: "rejected"}); }
     else if (k === "n") { ev.preventDefault(); decideCurrent({status: "hard_negative", approved_boxes: []}); }
     else if (k === "s") { ev.preventDefault(); decideCurrent({status: "approved", relabel_class: "stop_ahead_w3_1"}); }
+    else if (k === "c") { ev.preventDefault(); dropAllCarBoxes(); }
     else if (k === "z") { ev.preventDefault(); undoLastDecision(); }
     else if (ev.key === "ArrowLeft") { ev.preventDefault(); reviewOffset = Math.max(0, reviewOffset - 1); loadReview(); }
     else if (ev.key === "ArrowRight") {
@@ -1630,6 +1749,11 @@ class _ControlCenterHandler(BaseHTTPRequestHandler):
       self._send_json(status_code, payload)
       return
 
+    # POST /api/train/jobs/clear-failed (purge duplicate failed rows from Tab 2)
+    if route == "/api/train/jobs/clear-failed":
+      self._send_json(HTTPStatus.OK, cc.clear_failed_train_jobs())
+      return
+
     # POST /api/train/jobs (1-click UI or Night Owl enqueue for RTX 5080 worker)
     if route == "/api/train/jobs":
       status_code, payload = cc.enqueue_train_job(body)
@@ -1660,6 +1784,12 @@ class _ControlCenterHandler(BaseHTTPRequestHandler):
     if route == "/api/workers/heartbeat":
       status_code, payload = cc.record_worker_heartbeat(body)
       self._send_json(status_code, payload)
+      return
+
+    # POST /api/review/clean-vehicle-boxes (scrub false ego-hood/front/side/oncoming vehicle_rear proposals)
+    if route == "/api/review/clean-vehicle-boxes":
+      payload = cc.clean_pending_vehicle_boxes()
+      self._send_json(HTTPStatus.OK, payload)
       return
 
     # POST /api/review/<id>/decide
@@ -1826,6 +1956,52 @@ class FlywheelControlCenter:
       "item": updated,
       "counts": self.db.count_review_items(),
       "next_item": self.db.get_next_pending_review(offset=0),
+    }
+
+  def clear_failed_train_jobs(self) -> dict[str, Any]:
+    """Delete all failed rows from `train_jobs` and return count removed."""
+    deleted = self.db.clear_failed_train_jobs()
+    return {"ok": True, "deleted": deleted}
+
+  def clean_pending_vehicle_boxes(self) -> dict[str, Any]:
+    """Sanitize `vehicle_rear` proposals across all pending review items using geometry & light checks."""
+    sanitize_fn = _resolve_callable("flywheel.teacher_trainer", ("sanitize_review_proposals",))
+    pending_items = self.db.list_review_items(status="pending", limit=10000)
+    items_cleaned = 0
+    boxes_removed = 0
+    reasons: dict[str, int] = {}
+
+    for item in pending_items:
+      props = list(item.get("proposed_boxes") or [])
+      if not props:
+        continue
+      img_path = Path(str(item.get("image_path", "")))
+      kept, dropped = sanitize_fn(props, img_path if img_path.is_file() else None)
+      if len(kept) != len(props):
+        removed = len(props) - len(kept)
+        items_cleaned += 1
+        boxes_removed += removed
+        for rk, rv in dropped.items():
+          reasons[rk] = reasons.get(rk, 0) + int(rv)
+        self.db.add_review_item(
+          item["item_id"],
+          item["clip_id"],
+          item["image_path"],
+          item["reason"],
+          kept,
+          approved_boxes=[],
+          status="pending",
+          reviewed_at=None,
+          split=str(item.get("split", "train")),
+        )
+
+    return {
+      "ok": True,
+      "items_scanned": len(pending_items),
+      "items_cleaned": items_cleaned,
+      "boxes_removed": boxes_removed,
+      "reasons": reasons,
+      "counts": self.db.count_review_items(),
     }
 
   def undo_review(self, item_id: str) -> tuple[HTTPStatus, dict[str, Any]]:

@@ -1199,6 +1199,13 @@ class FlywheelDB:
         ).fetchall()
       return [self._hydrate_train_job(r) for r in rows if r is not None]
 
+  def clear_failed_train_jobs(self) -> int:
+    """Delete all `failed` rows from `train_jobs` and return count removed."""
+    with self._lock:
+      cur = self._conn.execute("DELETE FROM train_jobs WHERE status = 'failed'")
+      self._conn.commit()
+      return int(cur.rowcount or 0)
+
   # --- workers (Dual-GPU fleet heartbeats: nr200 RTX 4060 + PC RTX 5080) ---
 
   def upsert_worker_heartbeat(

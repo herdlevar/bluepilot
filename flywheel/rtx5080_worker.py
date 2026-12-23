@@ -460,6 +460,7 @@ class Rtx5080Worker:
     now_fn: Callable[[], datetime] | None = None,
     hostname: str | None = None,
     auto_train_min_new: int | None = None,
+    auto_fail_cooldown_s: float = 3600.0,
     stage1_epochs: int = 25,
     stage2_epochs: int = 10,
     sleep_fn: Callable[[float], None] = time.sleep,
@@ -485,6 +486,7 @@ class Rtx5080Worker:
     self.auto_train_min_new = (
       int(auto_train_min_new) if auto_train_min_new is not None else int(cfg.rtx5080_auto_train_min_new)
     )
+    self.auto_fail_cooldown_s = float(auto_fail_cooldown_s)
     self.stage1_epochs = int(stage1_epochs)
     self.stage2_epochs = int(stage2_epochs)
     self._sleep = sleep_fn
@@ -589,6 +591,9 @@ class Rtx5080Worker:
 
   def _maybe_auto_enqueue_night_owl(self) -> tuple[bool, int]:
     if not self.is_night_owl_active():
+      return False, 0
+    last_fail_ts = float(self._state.get("last_auto_fail_ts", 0.0) or 0.0)
+    if last_fail_ts > 0.0 and (self._now_local().timestamp() - last_fail_ts) < self.auto_fail_cooldown_s:
       return False, 0
     manifest = self.http.get_approved_dataset()
     counts = manifest.get("counts") or {}
@@ -762,6 +767,8 @@ class Rtx5080Worker:
           registered_versions.append(vid_sl)
 
       combined_metrics["models_registered"] = list(registered_versions)
+      if self._state.pop("last_auto_fail_ts", None) is not None:
+        self._save_state()
       if total_usable > self.last_trained_approved_count:
         self.last_trained_approved_count = total_usable
 
@@ -801,6 +808,9 @@ class Rtx5080Worker:
     except Exception as exc:
       err = f"{type(exc).__name__}: {exc}"
       logger.exception("RTX 5080 training job %s failed: %s", job_id, exc)
+      if str(job.get("requested_by", "")) == "night_owl_auto":
+        self._state["last_auto_fail_ts"] = self._now_local().timestamp()
+        self._save_state()
       try:
         self.http.post_job_complete(
           job_id,
