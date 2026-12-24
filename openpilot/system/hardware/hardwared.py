@@ -118,10 +118,13 @@ prev_offroad_states: dict[str, tuple[bool, str | None]] = {}
 
 
 def set_offroad_alert_if_changed(offroad_alert: str, show_alert: bool, extra_text: str | None=None):
-  if prev_offroad_states.get(offroad_alert, None) == (show_alert, extra_text):
+  # BluePilot: ignore extra_text when hiding alerts so 0.1C temp wiggles don't call Params.remove() / flock onroad
+  effective_extra = extra_text if show_alert else None
+  if prev_offroad_states.get(offroad_alert, None) == (show_alert, effective_extra):
     return
-  prev_offroad_states[offroad_alert] = (show_alert, extra_text)
-  set_offroad_alert(offroad_alert, show_alert, extra_text)
+  prev_offroad_states[offroad_alert] = (show_alert, effective_extra)
+  set_offroad_alert(offroad_alert, show_alert, effective_extra)
+  # End BluePilot
 
 def touch_thread(end_event):
   count = 0
@@ -244,9 +247,12 @@ def hardware_thread(end_event, hw_queue) -> None:
 
   params = Params()
   power_monitor = PowerMonitoring()
-  # BluePilot: throttle MaverickPowerStatus param publishes (every 5s or on state/flag change)
+  # BluePilot: throttle MaverickPowerStatus param publishes (on state/flag change onroad, every 5s or on change offroad)
   last_power_status_pub_ts: float = -1e9
   last_power_status_key: tuple | None = None
+  # End BluePilot
+  # BluePilot: avoid unconditional 2 Hz fsyncs of NetworkMetered on /data/params
+  network_metered_prev: bool | None = None
   # End BluePilot
 
   uptime_offroad: float = params.get("UptimeOffroad", return_default=True)
@@ -409,13 +415,17 @@ def hardware_thread(end_event, hw_queue) -> None:
       should_start = should_start and all(startup_conditions.values())
 
     if should_start != should_start_prev or (count == 0):
-      params.put_bool("IsEngaged", False, block=True)
+      # BluePilot: non-blocking write avoids stalling deviceState on /data jbd2 commits
+      params.put_bool("IsEngaged", False, block=False)
+      # End BluePilot
       engaged_prev = False
 
     if sm.updated['selfdriveState']:
       engaged = sm['selfdriveState'].enabled
       if engaged != engaged_prev:
-        params.put_bool("IsEngaged", engaged, block=True)
+        # BluePilot: non-blocking write avoids stalling deviceState on /data jbd2 commits
+        params.put_bool("IsEngaged", engaged, block=False)
+        # End BluePilot
         engaged_prev = engaged
 
       try:
@@ -466,7 +476,7 @@ def hardware_thread(end_event, hw_queue) -> None:
     # Check if we need to shut down
     # BluePilot: JetLink's host is asked to power off first, at most JETLINK_SHUTDOWN_CAP_S (DoShutdown only)
     should_shutdown = power_monitor.should_shutdown(onroad_conditions["ignition"], in_car, off_ts, started_seen)
-    # Publish live MaverickPowerStatus JSON (non-blocking) every 5s or on state/flag transition
+    # Publish live MaverickPowerStatus JSON (non-blocking): on state/flag transition onroad, or every 5s offroad
     maverick_policy = getattr(power_monitor, "_maverick_policy", None)
     if maverick_policy is not None and hasattr(maverick_policy, "get_power_status_payload"):
       try:
@@ -481,7 +491,8 @@ def hardware_thread(end_event, hw_queue) -> None:
           pwr_payload.get("dev_stay_awake"),
           pwr_payload.get("shutdown_reason"),
         )
-        if pwr_key != last_power_status_key or (now_pwr_ts - last_power_status_pub_ts) >= 5.0:
+        onroad_active = (started_ts is not None) or onroad_conditions["ignition"]
+        if pwr_key != last_power_status_key or (not onroad_active and (now_pwr_ts - last_power_status_pub_ts) >= 5.0):
           params.put("MaverickPowerStatus", pwr_payload)
           last_power_status_key = pwr_key
           last_power_status_pub_ts = now_pwr_ts
@@ -540,7 +551,11 @@ def hardware_thread(end_event, hw_queue) -> None:
         except Exception:
           cloudlog.exception("failed to save offroad status")
 
-    params.put_bool("NetworkMetered", msg.deviceState.networkMetered)
+    # BluePilot: only persist NetworkMetered when it changes
+    if msg.deviceState.networkMetered != network_metered_prev:
+      params.put_bool("NetworkMetered", msg.deviceState.networkMetered)
+      network_metered_prev = msg.deviceState.networkMetered
+    # End BluePilot
 
     now_ts = time.monotonic()
     if off_ts:
@@ -550,8 +565,10 @@ def hardware_thread(end_event, hw_queue) -> None:
     last_uptime_ts = now_ts
 
     if (count % int(60. / DT_HW)) == 0:
-      params.put("UptimeOffroad", uptime_offroad, block=True)
-      params.put("UptimeOnroad", uptime_onroad, block=True)
+      # BluePilot: non-blocking writes avoid 60s jbd2 D-state stalls starving deviceState
+      params.put("UptimeOffroad", uptime_offroad, block=False)
+      params.put("UptimeOnroad", uptime_onroad, block=False)
+      # End BluePilot
 
     count += 1
     should_start_prev = should_start
