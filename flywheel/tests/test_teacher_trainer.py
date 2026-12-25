@@ -19,8 +19,10 @@ from flywheel.gpu_lock import GpuBusyError, NightOwlWindowError, PoliteGpuGuard
 from flywheel.storage import FlywheelDB, ensure_directories
 from flywheel.teacher_trainer import (
   DatasetExportResult,
+  STOP_AND_RED_CLASSES,
   _default_ultralytics_student_train,
   box_norm_to_yolo_line,
+  evaluate_golden_wa_onnx,
   evaluate_promotion_decision,
   export_approved_dataset,
   filter_vehicle_rear_proposal,
@@ -583,6 +585,116 @@ class TestNightOwlCycleAndHelpers(unittest.TestCase):
 
       self.assertEqual(calls[0]["workers"], 0)
       self.assertEqual(calls[1]["workers"], 3)
+
+  def test_evaluate_golden_wa_onnx_explicit_stop_and_red_recall(self) -> None:
+    self.assertEqual(
+      STOP_AND_RED_CLASSES,
+      frozenset({"stop_sign", "traffic_light_red", "traffic_light_red_left"}),
+    )
+    with tempfile.TemporaryDirectory() as tmp:
+      root = Path(tmp)
+      cfg = _make_test_cfg(root)
+      ds_dir = root / "ds"
+      img_dir = ds_dir / "images" / "golden"
+      lbl_dir = ds_dir / "labels" / "golden"
+      img_dir.mkdir(parents=True, exist_ok=True)
+      lbl_dir.mkdir(parents=True, exist_ok=True)
+      _write_dummy_png(img_dir / "g0.png")
+      cid_stop = cfg.class_to_id["stop_sign"]
+      cid_red = cfg.class_to_id["traffic_light_red"]
+      cid_veh = cfg.class_to_id["vehicle_rear"]
+      (lbl_dir / "g0.txt").write_text(
+        f"{cid_stop} 0.25 0.50 0.10 0.20\n"
+        f"{cid_red} 0.50 0.50 0.10 0.20\n"
+        f"{cid_veh} 0.75 0.50 0.10 0.20\n",
+        encoding="utf-8",
+      )
+      ds = DatasetExportResult(
+        dataset_dir=str(ds_dir),
+        dataset_yaml=str(ds_dir / "dataset.yaml"),
+        golden_count=1,
+      )
+      onnx_path = root / "fake.onnx"
+      onnx_path.write_bytes(b"onnx")
+      fake_rgb = np.zeros((32, 64, 3), dtype=np.uint8)
+
+      def _make_fake_det(preds: list[types.SimpleNamespace]):
+        class _FakeDetector:
+          def __init__(self, _cfg: object) -> None:
+            self.model_loaded = True
+
+          def detect(self, _crop: object, _meta: object) -> list[types.SimpleNamespace]:
+            return preds
+        return _FakeDetector
+
+      # Case 1: Only vehicle_rear matched -> stop_and_red_recall MUST honestly be 0.0
+      det_miss_all = _make_fake_det([
+        types.SimpleNamespace(cls="vehicle_rear", confidence=0.90, bbox_norm=(0.70, 0.40, 0.80, 0.60)),
+      ])
+      with mock.patch("flywheel.teacher_trainer.Stage1Detector", det_miss_all), \
+           mock.patch("flywheel.teacher_trainer._load_rgb_array", return_value=fake_rgb):
+        m0 = evaluate_golden_wa_onnx(onnx_path, ds, cfg, run_replay_gates=False)
+      self.assertEqual(m0["stop_and_red_tp"], 0)
+      self.assertEqual(m0["stop_and_red_fn"], 2)
+      self.assertEqual(m0["stop_and_red_recall"], 0.0)
+      self.assertAlmostEqual(m0["recall"], round(1.0 / 3.0, 4))
+
+      # Case 2: 1 stop_sign matched, 1 traffic_light_red missed -> 0.5
+      det_half = _make_fake_det([
+        types.SimpleNamespace(cls="stop_sign", confidence=0.95, bbox_norm=(0.20, 0.40, 0.30, 0.60)),
+      ])
+      with mock.patch("flywheel.teacher_trainer.Stage1Detector", det_half), \
+           mock.patch("flywheel.teacher_trainer._load_rgb_array", return_value=fake_rgb):
+        m_half = evaluate_golden_wa_onnx(onnx_path, ds, cfg, run_replay_gates=False)
+      self.assertEqual(m_half["stop_and_red_tp"], 1)
+      self.assertEqual(m_half["stop_and_red_fn"], 1)
+      self.assertEqual(m_half["stop_and_red_recall"], 0.5)
+
+      # Case 3: No stop/red GT boxes in golden split -> stop_and_red_recall MUST be None (never 1.0)
+      (lbl_dir / "g0.txt").write_text(f"{cid_veh} 0.75 0.50 0.10 0.20\n", encoding="utf-8")
+      with mock.patch("flywheel.teacher_trainer.Stage1Detector", det_miss_all), \
+           mock.patch("flywheel.teacher_trainer._load_rgb_array", return_value=fake_rgb):
+        m_fb = evaluate_golden_wa_onnx(onnx_path, ds, cfg, run_replay_gates=False)
+      self.assertEqual(m_fb["stop_and_red_tp"], 0)
+      self.assertEqual(m_fb["stop_and_red_fn"], 0)
+      self.assertIsNone(m_fb["stop_and_red_recall"])
+      self.assertEqual(m_fb["recall"], 1.0)
+      self.assertEqual(m_fb["gt_outside_roi"], 0)
+
+      # Case 4: GT box outside HorizonCropper ROI (y in [0.05..0.15]) is tracked
+      (lbl_dir / "g0.txt").write_text(f"{cid_stop} 0.50 0.10 0.10 0.10\n", encoding="utf-8")
+      with mock.patch("flywheel.teacher_trainer.Stage1Detector", _make_fake_det([])), \
+           mock.patch("flywheel.teacher_trainer._load_rgb_array", return_value=fake_rgb):
+        m_roi = evaluate_golden_wa_onnx(onnx_path, ds, cfg, run_replay_gates=False)
+      self.assertEqual(m_roi["gt_outside_roi"], 1)
+      self.assertEqual(m_roi["stop_and_red_recall"], 0.0)
+
+      # Case 5: Fail-closed when detector cannot load model or zero frames exist
+      class _UnloadedDetector:
+        def __init__(self, _cfg: object) -> None:
+          self.model_loaded = False
+
+      with mock.patch("flywheel.teacher_trainer.Stage1Detector", _UnloadedDetector), \
+           mock.patch("flywheel.teacher_trainer._load_rgb_array", return_value=fake_rgb):
+        m_unload = evaluate_golden_wa_onnx(onnx_path, ds, cfg, run_replay_gates=True)
+      self.assertFalse(m_unload["model_loaded"])
+      self.assertFalse(m_unload["gates_passed"])
+      self.assertEqual(m_unload["recall"], 0.0)
+      self.assertEqual(m_unload["map50"], 0.0)
+      self.assertIsNone(m_unload["stop_and_red_recall"])
+      self.assertEqual(m_unload["eval_error"], "model_not_loaded")
+
+      empty_ds = DatasetExportResult(
+        dataset_dir=str(root / "empty_ds"),
+        dataset_yaml=str(root / "empty_ds" / "dataset.yaml"),
+        golden_count=0,
+      )
+      with mock.patch("flywheel.teacher_trainer.Stage1Detector", _make_fake_det([])):
+        m_empty = evaluate_golden_wa_onnx(onnx_path, empty_ds, cfg, run_replay_gates=True)
+      self.assertFalse(m_empty["gates_passed"])
+      self.assertEqual(m_empty["recall"], 0.0)
+      self.assertIsNone(m_empty["stop_and_red_recall"])
+      self.assertEqual(m_empty["eval_error"], "no_golden_frames")
 
 
 if __name__ == "__main__":

@@ -256,6 +256,7 @@ class TestFlywheelControlCenter(unittest.TestCase):
       "data-train-task=\"all\"",
       "/api/train/jobs",
       "/api/workers",
+      "gateBaselinePill",
     ):
       self.assertIn(marker, html)
 
@@ -367,6 +368,25 @@ class TestFlywheelControlCenter(unittest.TestCase):
     st, _, raw = _request(self.center.port, "POST", "/api/actions/hot-push", {"version_id": "v_bad"})
     self.assertEqual(st, 400)
     self.assertFalse(json.loads(raw.decode("utf-8"))["ok"])
+
+    # Also block pushing a passing Stage-2 model onto the Stage-1 ONNX device path
+    self.db.add_model_version(
+      "stage2_tl_20261223_061857",
+      self.cfg.models_dir / "stage2_tl_32x64_fp32.onnx",
+      "e" * 64,
+      metrics={"stage": "stage2_tl", "val_acc": 0.96},
+      gates_passed=True,
+      promoted=True,
+      active_on_device=False,
+    )
+    st_s2, _, raw_s2 = _request(
+      self.center.port,
+      "POST",
+      "/api/actions/hot-push",
+      {"version_id": "stage2_tl_20261223_061857"},
+    )
+    self.assertEqual(st_s2, 400)
+    self.assertIn("stage1", json.loads(raw_s2.decode("utf-8"))["error"])
 
   def test_models_sync_and_health_endpoints(self) -> None:
     # /api/models
@@ -702,6 +722,83 @@ class TestFlywheelControlCenter(unittest.TestCase):
     self.assertIn(j_ok, remaining_ids)
     self.assertIn(j_q, remaining_ids)
     self.assertNotIn(j_fail, remaining_ids)
+
+  def test_curate_golden_split_api_stratifies_and_is_idempotent(self) -> None:
+    # Seed approved items across routes & classes plus non-eligible rows
+    seeded = [
+      ("cur-stop-a", "00000365--0_f1", [{"cls": "stop_sign", "bbox_norm": [0.4, 0.3, 0.5, 0.5]}], "approved", "train"),
+      ("cur-stop-a-sky", "00000365--0_f0", [{"cls": "stop_sign", "bbox_norm": [0.4, 0.02, 0.5, 0.12]}], "approved", "train"),
+      ("cur-stop-a2", "00000365--1_f2", [{"cls": "stop_sign", "bbox_norm": [0.4, 0.3, 0.5, 0.5]}], "approved", "train"),
+      ("cur-stop-b", "00000367--0_f1", [{"cls": "stop_sign", "bbox_norm": [0.4, 0.3, 0.5, 0.5]}], "approved", "val"),
+      ("cur-red-a", "00000365--0_f3", [{"cls": "traffic_light_red", "bbox_norm": [0.5, 0.2, 0.55, 0.35]}], "approved", "train"),
+      ("cur-red-c", "00000370--0_f1", [{"cls": "traffic_light_red", "bbox_norm": [0.5, 0.2, 0.55, 0.35]}], "approved", "train"),
+      ("cur-yel-d", "00000374--0_f1", [{"cls": "traffic_light_yellow", "bbox_norm": [0.5, 0.2, 0.55, 0.35]}], "approved", "train"),
+      ("cur-veh-e", "00000375--0_f1", [{"cls": "vehicle_rear", "bbox_norm": [0.45, 0.5, 0.55, 0.65]}], "approved", "train"),
+      ("cur-empty", "00000379--0_f1", [], "approved", "train"),
+      ("cur-pend", "00000380--0_f1", [{"cls": "stop_sign", "bbox_norm": [0.4, 0.3, 0.5, 0.5]}], "pending", "train"),
+      ("cur-rej", "00000381--0_f1", [{"cls": "stop_sign", "bbox_norm": [0.4, 0.3, 0.5, 0.5]}], "rejected", "train"),
+      ("cur-hn", "00000382--0_f1", [], "hard_negative", "train"),
+    ]
+    for iid, cid, boxes, status, split in seeded:
+      self.db.add_review_item(iid, cid, self.img1, "test", boxes, approved_boxes=boxes, status=status, split=split)
+
+    # Validation checks
+    for bad_body in ({"target_count": 0}, {"target_count": True}, {"priority_classes": []}):
+      st_bad, _, _ = _request(self.center.port, "POST", "/api/review/curate-golden", bad_body)
+      self.assertEqual(st_bad, 400)
+
+    # Promote top 5: should prioritize stop_sign & traffic_light_red across distinct routes
+    st, _, raw = _request(self.center.port, "POST", "/api/review/curate-golden", {"target_count": 5})
+    self.assertEqual(st, 200)
+    res = json.loads(raw.decode("utf-8"))
+    self.assertTrue(res["ok"])
+    self.assertFalse(res["already_satisfied"])
+    self.assertEqual(res["promoted_count"], 5)
+    self.assertEqual(res["golden_total"], 5)
+    self.assertEqual(res["roi_visible_count"], 5)
+    promoted = set(res["promoted_item_ids"])
+    self.assertEqual(promoted, {"cur-stop-a", "cur-stop-a2", "cur-stop-b", "cur-red-a", "cur-red-c"})
+    for untouched_id in ("cur-stop-a-sky", "cur-empty", "cur-pend", "cur-rej", "cur-hn", "cur-yel-d", "cur-veh-e"):
+      item = self.db.get_review_item(untouched_id)
+      assert item is not None
+      self.assertNotEqual(item["split"], "golden")
+
+    # Idempotent second call promotes 0
+    st2, _, raw2 = _request(self.center.port, "POST", "/api/review/curate-golden", {"target_count": 5})
+    self.assertEqual(st2, 200)
+    res2 = json.loads(raw2.decode("utf-8"))
+    self.assertTrue(res2["already_satisfied"])
+    self.assertEqual(res2["promoted_count"], 0)
+    self.assertEqual(res2["golden_total"], 5)
+
+  def test_graduation_and_health_endpoints_honor_min_baseline_commit(self) -> None:
+    self.cfg.graduation_min_baseline_commit = "b1234567"
+    self.db.upsert_segment(
+      "seg-pre",
+      route_id="r-pre",
+      miles=50.0,
+      git_commit="a0000001",
+      anticipate_frames=500,
+      controls_mismatch_count=4,
+    )
+    self.db.upsert_segment(
+      "seg-post",
+      route_id="r-post",
+      miles=12.0,
+      git_commit="b1234567890a",
+      anticipate_frames=200,
+      controls_mismatch_count=0,
+    )
+    for route in ("/api/graduation", "/api/health"):
+      st, _, raw = _request(self.center.port, "GET", route)
+      self.assertEqual(st, 200)
+      payload = json.loads(raw.decode("utf-8"))
+      grad = payload["graduation"] if route == "/api/graduation" else payload["summary"]["shadow_graduation"]
+      self.assertEqual(grad["min_baseline_commit"], "b1234567")
+      self.assertEqual(grad["pre_baseline_segments_excluded"], 2)  # seeded segment (empty commit) + seg-pre
+      self.assertEqual(grad["pre_baseline_miles_excluded"], 62.4)
+      self.assertEqual(grad["real_wa_miles"], 12.0)
+      self.assertTrue(grad["gates"]["rt_health_clean"])
 
 
 if __name__ == "__main__":

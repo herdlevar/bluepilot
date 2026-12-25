@@ -34,6 +34,7 @@ x-flywheel-common: &flywheel-common
     MAVERICK_FLYWHEEL_COLD_ROOT: /data/cold_routes
     MAVERICK_COMMA_IP: ${MAVERICK_COMMA_IP:-192.168.86.128}
     MAVERICK_FLYWHEEL_PORT: "8095"
+    MAVERICK_GRADUATION_MIN_BASELINE_COMMIT: ${MAVERICK_GRADUATION_MIN_BASELINE_COMMIT:-d674339}
   volumes:
     - ${MAVERICK_DATA_DIR:-F:/MaverickPilot}:/data/maverick
     - ${MAVERICK_SSH_KEY:-C:/Users/freez/.ssh/maverick_id_ed25519}:/run/maverick_ssh/id_ed25519:ro

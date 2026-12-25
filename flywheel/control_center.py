@@ -41,6 +41,7 @@ from flywheel.storage import (
   VALID_TRAIN_JOB_STATUSES,
   VALID_TRAIN_TASKS,
   ensure_directories,
+  infer_model_stage,
   utc_now_iso,
 )
 
@@ -165,13 +166,33 @@ def _default_action_handlers(
     if version_id:
       versions = db.list_model_versions(limit=200)
       match = next((v for v in versions if v.get("version_id") == str(version_id)), None)
-      if match is not None and not match.get("gates_passed"):
-        raise RuntimeError(f"Refusing to hot-push {version_id}: failed 4-gate replay")
+      if match is not None:
+        stage = match.get("stage") or infer_model_stage(
+          str(match.get("version_id") or ""),
+          str(match.get("onnx_path") or ""),
+          match.get("metrics"),
+        )
+        if stage != "stage1":
+          raise RuntimeError(
+            f"Refusing to hot-push {version_id}: stage is {stage!r}, expected 'stage1' for {cfg.device_model_filename}"
+          )
+        if not match.get("gates_passed"):
+          raise RuntimeError(f"Refusing to hot-push {version_id}: failed 4-gate replay")
     else:
       versions = db.list_model_versions(limit=50)
-      green = next((v for v in versions if v.get("gates_passed")), None)
+      green = next(
+        (
+          v for v in versions
+          if v.get("gates_passed")
+          and (
+            v.get("stage")
+            or infer_model_stage(str(v.get("version_id") or ""), str(v.get("onnx_path") or ""), v.get("metrics"))
+          ) == "stage1"
+        ),
+        None,
+      )
       if green is None:
-        raise RuntimeError("No model version with gates_passed=True available to hot-push")
+        raise RuntimeError("No stage1 model version with gates_passed=True available to hot-push")
       version_id = green["version_id"]
     return fn(db, cfg, str(version_id))
 
@@ -551,6 +572,7 @@ th{color:var(--muted);text-transform:uppercase;font-size:11px}
       <div style="display:flex;align-items:center;gap:8px">
         <span style="font-size:12px;text-transform:uppercase;letter-spacing:.7px;color:var(--muted);font-weight:700">Shadow-to-Active 6-Gate Release Gate</span>
         <span id="gradStatusPill" class="pill p-warn">SHADOW REQUIRED</span>
+        <span id="gateBaselinePill" class="pill p-info" style="display:none">Baseline: --</span>
       </div>
       <div class="status-row">
         <span id="gateMilesPill" class="pill">Miles: 0 / 100</span>
@@ -1430,6 +1452,20 @@ th{color:var(--muted);text-transform:uppercase;font-size:11px}
         gPill.textContent = grad.status_label || "SHADOW REQUIRED";
         gPill.className = "pill " + (grad.active_ready ? "p-ok" : "p-warn");
 
+        const bPill = document.getElementById("gateBaselinePill");
+        if (bPill) {
+          const baseSha = String(grad.min_baseline_commit || "").trim();
+          if (baseSha) {
+            const exclSegs = Number(grad.pre_baseline_segments_excluded || 0);
+            const exclMi = Number(grad.pre_baseline_miles_excluded || 0);
+            bPill.textContent = "Baseline: " + baseSha.slice(0, 7) +
+              (exclSegs > 0 ? (" (" + exclSegs + " pre-fix / " + exclMi.toFixed(1) + " mi excl.)") : "");
+            bPill.style.display = "inline-flex";
+          } else {
+            bPill.style.display = "none";
+          }
+        }
+
         const mPill = document.getElementById("gateMilesPill");
         const legMi = Number(grad.legacy_non_anticipate_miles || 0);
         mPill.textContent = "Miles: " + Number(grad.real_wa_miles || 0).toFixed(1) + " / " + Number(grad.required_miles || 100).toFixed(0) + (legMi > 0 ? (" (+" + legMi.toFixed(1) + " legacy excl.)") : "");
@@ -1667,7 +1703,16 @@ class _ControlCenterHandler(BaseHTTPRequestHandler):
       return
 
     if route == "/api/graduation":
-      self._send_json(HTTPStatus.OK, {"ok": True, "graduation": evaluate_shadow_graduation(cc.db)})
+      self._send_json(
+        HTTPStatus.OK,
+        {
+          "ok": True,
+          "graduation": evaluate_shadow_graduation(
+            cc.db,
+            min_baseline_commit=cc.cfg.graduation_min_baseline_commit or None,
+          ),
+        },
+      )
       return
 
     if route == "/api/models":
@@ -1783,6 +1828,12 @@ class _ControlCenterHandler(BaseHTTPRequestHandler):
     # POST /api/workers/heartbeat (Dual-GPU fleet heartbeat from nr200 RTX 4060 or PC RTX 5080)
     if route == "/api/workers/heartbeat":
       status_code, payload = cc.record_worker_heartbeat(body)
+      self._send_json(status_code, payload)
+      return
+
+    # POST /api/review/curate-golden (deterministically promote approved boxed items into frozen golden split)
+    if route == "/api/review/curate-golden":
+      status_code, payload = cc.curate_golden_split(body)
       self._send_json(status_code, payload)
       return
 
@@ -1963,6 +2014,25 @@ class FlywheelControlCenter:
     deleted = self.db.clear_failed_train_jobs()
     return {"ok": True, "deleted": deleted}
 
+  def curate_golden_split(self, body: dict[str, Any]) -> tuple[HTTPStatus, dict[str, Any]]:
+    """Deterministically promote approved boxed items from train/val into frozen ``golden``."""
+    raw_target = body.get("target_count", 25)
+    try:
+      target_count = int(raw_target)
+    except (TypeError, ValueError):
+      return HTTPStatus.BAD_REQUEST, {"ok": False, "error": "target_count must be an integer"}
+    if isinstance(raw_target, bool) or target_count < 1 or target_count > 1000:
+      return HTTPStatus.BAD_REQUEST, {"ok": False, "error": "target_count must be between 1 and 1000"}
+
+    raw_priority = body.get("priority_classes")
+    if raw_priority is not None:
+      if not isinstance(raw_priority, list) or not raw_priority or not all(isinstance(c, str) and c.strip() for c in raw_priority):
+        return HTTPStatus.BAD_REQUEST, {"ok": False, "error": "priority_classes must be a non-empty list of strings"}
+      result = self.db.curate_golden_split(target_count=target_count, priority_classes=raw_priority)
+    else:
+      result = self.db.curate_golden_split(target_count=target_count)
+    return HTTPStatus.OK, result
+
   def clean_pending_vehicle_boxes(self) -> dict[str, Any]:
     """Sanitize `vehicle_rear` proposals across all pending review items using geometry & light checks."""
     sanitize_fn = _resolve_callable("flywheel.teacher_trainer", ("sanitize_review_proposals",))
@@ -2031,14 +2101,25 @@ class FlywheelControlCenter:
     }
 
   def validate_hot_push(self, body: dict[str, Any]) -> str | None:
-    """Block hot-pushing any registered model version that failed 4-gate replay."""
+    """Block hot-pushing any registered model version that failed 4-gate replay or is not stage1."""
     version_id = body.get("version_id")
     if not version_id:
       return None
     versions = self.db.list_model_versions(limit=200)
     match = next((v for v in versions if v.get("version_id") == str(version_id)), None)
-    if match is not None and not match.get("gates_passed"):
-      return f"Refusing to hot-push {version_id}: failed 4-gate replay"
+    if match is not None:
+      stage = match.get("stage") or infer_model_stage(
+        str(match.get("version_id") or ""),
+        str(match.get("onnx_path") or ""),
+        match.get("metrics"),
+      )
+      if stage != "stage1":
+        return (
+          f"Refusing to hot-push {version_id}: stage is {stage!r}, "
+          f"expected 'stage1' for {self.cfg.device_model_filename}"
+        )
+      if not match.get("gates_passed"):
+        return f"Refusing to hot-push {version_id}: failed 4-gate replay"
     return None
 
   def get_models_payload(self) -> dict[str, Any]:
@@ -2046,7 +2127,7 @@ class FlywheelControlCenter:
     usable = counts.get("approved", 0) + counts.get("hard_negative", 0)
     return {
       "ok": True,
-      "active_model": self.db.get_active_model_version(),
+      "active_model": self.db.get_active_model_version(stage="stage1"),
       "versions": self.db.list_model_versions(limit=100),
       "review_counts": counts,
       "min_approved_for_retrain": int(self.cfg.min_approved_for_retrain),
@@ -2277,7 +2358,9 @@ class FlywheelControlCenter:
   def get_health_payload(self) -> dict[str, Any]:
     return {
       "ok": True,
-      "summary": self.db.get_health_summary(),
+      "summary": self.db.get_health_summary(
+        min_baseline_commit=self.cfg.graduation_min_baseline_commit or None,
+      ),
       "voltage_series": self.db.list_voltage_log(limit=120, ascending=True),
       "segments": self.db.list_segments(limit=50),
       "disks": {

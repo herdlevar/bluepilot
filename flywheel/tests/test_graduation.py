@@ -2,15 +2,20 @@
 from __future__ import annotations
 
 import json
+import os
 from pathlib import Path
 import sqlite3
+import subprocess
 import tempfile
 import unittest
+from unittest import mock
 
+from flywheel.config import FlywheelConfig
 from flywheel.graduation import (
   DEFAULT_MIN_GOLDEN_CLIPS,
   DEFAULT_MIN_RECALL,
   DEFAULT_REQUIRED_MILES,
+  _commit_meets_baseline,
   commits_match,
   evaluate_shadow_graduation,
   import_hil_soak_report,
@@ -321,6 +326,242 @@ class TestStrictSixGateGraduation(unittest.TestCase):
         self.assertEqual(latest["max_stage1_ms"], 119.5)
         self.assertEqual(DEFAULT_REQUIRED_MILES, 100.0)
         self.assertEqual(DEFAULT_MIN_RECALL, 0.98)
+
+  def _init_three_commit_repo(self, repo_dir: Path) -> tuple[str, str, str]:
+    repo_dir.mkdir(parents=True, exist_ok=True)
+    env = dict(os.environ)
+    env["GIT_AUTHOR_NAME"] = "Test"
+    env["GIT_AUTHOR_EMAIL"] = "test@example.com"
+    env["GIT_COMMITTER_NAME"] = "Test"
+    env["GIT_COMMITTER_EMAIL"] = "test@example.com"
+
+    def _git(*args: str) -> str:
+      proc = subprocess.run(
+        ["git", *args],
+        cwd=str(repo_dir),
+        env=env,
+        capture_output=True,
+        text=True,
+        check=True,
+      )
+      return proc.stdout.strip()
+
+    _git("init")
+    f = repo_dir / "state.txt"
+    f.write_text("old\n", encoding="utf-8")
+    _git("add", "state.txt")
+    _git("commit", "-m", "old")
+    c_old = _git("rev-parse", "HEAD")
+
+    f.write_text("base\n", encoding="utf-8")
+    _git("add", "state.txt")
+    _git("commit", "-m", "base")
+    c_base = _git("rev-parse", "HEAD")
+
+    f.write_text("new\n", encoding="utf-8")
+    _git("add", "state.txt")
+    _git("commit", "-m", "new")
+    c_new = _git("rev-parse", "HEAD")
+    return c_old, c_base, c_new
+
+  def test_min_baseline_commit_excludes_pre_fix_miles_faults_and_clips(self) -> None:
+    with tempfile.TemporaryDirectory() as tmp:
+      root = Path(tmp)
+      repo_dir = root / "repo"
+      c_old, c_base, c_new = self._init_three_commit_repo(repo_dir)
+
+      with FlywheelDB(root / "fw.sqlite") as db:
+        # Pre-baseline segment with lots of miles & RT/safety/watchdog faults
+        db.upsert_segment(
+          "seg-old",
+          route_id="r-old",
+          miles=60.0,
+          git_commit=c_old,
+          anticipate_frames=500,
+          controls_mismatch_count=5,
+          process_not_running_count=3,
+          watchdog_disabled_count=10,
+          safety_trip_count=2,
+        )
+        db.add_mined_clip(
+          "clip-old-safety",
+          "seg-old",
+          1,
+          "safety_invariant_trip",
+          str(root / "old.png"),
+          {"watchdog_mode": "DISABLED"},
+        )
+        # Empty-commit segment must also be excluded when baseline is active
+        db.upsert_segment(
+          "seg-empty",
+          route_id="r-empty",
+          miles=20.0,
+          git_commit="",
+          anticipate_frames=200,
+          controls_mismatch_count=1,
+        )
+        # Post-baseline segments (exact match c_base + descendant c_new)
+        db.upsert_segment(
+          "seg-base",
+          route_id="r-base",
+          miles=45.0,
+          git_commit=c_base,
+          anticipate_frames=400,
+        )
+        db.upsert_segment(
+          "seg-new",
+          route_id="r-new",
+          miles=60.0,
+          git_commit=c_new,
+          anticipate_frames=600,
+        )
+        for idx in range(DEFAULT_MIN_GOLDEN_CLIPS):
+          cid = f"clip-g-{idx:02d}"
+          img = str(root / f"{cid}.png")
+          db.add_mined_clip(cid, "seg-new", idx, "osm_hit_vision_miss", img, {"watchdog_mode": "FULL"})
+          db.add_review_item(
+            f"item-{cid}",
+            cid,
+            img,
+            "osm_hit_vision_miss",
+            approved_boxes=[{"cls": "stop_sign", "bbox_norm": [0.4, 0.4, 0.5, 0.5]}],
+            status="approved",
+            split="golden",
+          )
+        db.add_model_version(
+          "v010-wa",
+          onnx_path=str(root / "stage1.onnx"),
+          sha256="deadbeef12345678",
+          metrics={"stop_and_red_recall": 0.991},
+          gates_passed=True,
+          promoted=True,
+          active_on_device=True,
+        )
+        db.add_hil_soak_run(
+          "soak-new",
+          git_commit=c_new,
+          model_sha256="deadbeef12345678",
+          mode="onroad_soak",
+          duration_s=180.0,
+          passed=True,
+          max_stage1_ms=105.0,
+          thread_isolation_ok=True,
+        )
+
+        # Without baseline filter: legacy behavior is 100% unchanged
+        g_no_base = evaluate_shadow_graduation(db)
+        self.assertEqual(g_no_base["min_baseline_commit"], "")
+        self.assertEqual(g_no_base["pre_baseline_segments_excluded"], 0)
+        self.assertEqual(g_no_base["pre_baseline_miles_excluded"], 0.0)
+        self.assertEqual(g_no_base["real_wa_miles"], 185.0)
+        self.assertFalse(g_no_base["gates"]["rt_health_clean"])
+        self.assertFalse(g_no_base["gates"]["safety_and_watchdog_clean"])
+
+        # With baseline = c_base: pre-fix miles, faults, and clips are cleanly excluded
+        g_base = evaluate_shadow_graduation(db, min_baseline_commit=c_base[:10], repo_dir=repo_dir)
+        self.assertEqual(g_base["min_baseline_commit"], c_base[:10])
+        self.assertEqual(g_base["pre_baseline_segments_excluded"], 2)
+        self.assertEqual(g_base["pre_baseline_miles_excluded"], 80.0)
+        self.assertEqual(g_base["real_wa_miles"], 105.0)
+        self.assertTrue(g_base["gates"]["real_wa_miles"])
+        self.assertTrue(g_base["gates"]["rt_health_clean"])
+        self.assertTrue(g_base["gates"]["safety_and_watchdog_clean"])
+        self.assertTrue(g_base["active_ready"], msg=f"Unexpected blockers: {g_base['blockers']}")
+
+        # Post-baseline RT fault MUST still fail Gate 2
+        db.update_segment("seg-new", controls_mismatch_count=1)
+        g_rt_fail = evaluate_shadow_graduation(db, min_baseline_commit=c_base, repo_dir=repo_dir)
+        self.assertFalse(g_rt_fail["gates"]["rt_health_clean"])
+        self.assertFalse(g_rt_fail["active_ready"])
+        db.update_segment("seg-new", controls_mismatch_count=0)
+
+        # Post-baseline clip safety trip MUST still fail Gate 3
+        db.add_mined_clip(
+          "clip-post-safety",
+          "seg-base",
+          9,
+          "safety_invariant_trip",
+          str(root / "post.png"),
+        )
+        g_saf_fail = evaluate_shadow_graduation(db, min_baseline_commit=c_base, repo_dir=repo_dir)
+        self.assertFalse(g_saf_fail["gates"]["safety_and_watchdog_clean"])
+        self.assertFalse(g_saf_fail["active_ready"])
+
+  def test_min_baseline_commit_prevents_pre_fix_miles_from_satisfying_100mi_gate(self) -> None:
+    with tempfile.TemporaryDirectory() as tmp:
+      root = Path(tmp)
+      repo_dir = root / "repo"
+      c_old, c_base, c_new = self._init_three_commit_repo(repo_dir)
+      with FlywheelDB(root / "fw.sqlite") as db:
+        db.upsert_segment("seg-old", route_id="r1", miles=120.0, git_commit=c_old, anticipate_frames=1000)
+        db.upsert_segment("seg-new", route_id="r2", miles=5.0, git_commit=c_new, anticipate_frames=100)
+        g = evaluate_shadow_graduation(db, min_baseline_commit=c_base, repo_dir=repo_dir)
+        self.assertEqual(g["real_wa_miles"], 5.0)
+        self.assertEqual(g["pre_baseline_segments_excluded"], 1)
+        self.assertEqual(g["pre_baseline_miles_excluded"], 120.0)
+        self.assertFalse(g["gates"]["real_wa_miles"])
+        self.assertIn("pre-baseline", g["gate_details"][0]["reason"])
+
+  def test_commit_meets_baseline_and_config_env(self) -> None:
+    self.assertTrue(_commit_meets_baseline("389f40fff448", "389f40f", repo_dir=None))
+    self.assertFalse(_commit_meets_baseline("", "389f40f", repo_dir=None))
+    self.assertFalse(_commit_meets_baseline("abcdef123456", "389f40f", repo_dir=None))
+    with mock.patch.dict(os.environ, {"MAVERICK_GRADUATION_MIN_BASELINE_COMMIT": " d674339 "}):
+      cfg = FlywheelConfig.from_env()
+      self.assertEqual(cfg.graduation_min_baseline_commit, "d674339")
+      self.assertEqual(cfg.to_dict()["graduation_min_baseline_commit"], "d674339")
+
+  def test_stage_scoped_active_models_and_null_recall_block(self) -> None:
+    with tempfile.TemporaryDirectory() as tmp:
+      root = Path(tmp)
+      with FlywheelDB(root / "fw.sqlite") as db:
+        _seed_passing_state(db, root, model_sha="deadbeef12345678")
+        # Activate Stage-2 TL and Stage-2 SL models — MUST NOT clear Stage-1 active_on_device!
+        db.add_model_version(
+          "stage2_tl_20261223_061857",
+          onnx_path=str(root / "stage2_tl_32x64_fp32.onnx"),
+          sha256="a4d56fc1946941b5",
+          metrics={"stage": "stage2_tl", "val_acc": 0.9587},
+          gates_passed=True,
+          promoted=True,
+          active_on_device=True,
+        )
+        db.add_model_version(
+          "stage2_sl_20261223_061939",
+          onnx_path=str(root / "stage2_sl_48x48_fp32.onnx"),
+          sha256="dcd97b359d9e9e59",
+          metrics={"stage": "stage2_sl", "val_acc": 0.8286},
+          gates_passed=True,
+          promoted=True,
+          active_on_device=True,
+        )
+        self.assertEqual(db.get_active_model_version(stage="stage1")["version_id"], "v010-wa")  # type: ignore[index]
+        self.assertEqual(db.get_active_model_version(stage="stage2_tl")["version_id"], "stage2_tl_20261223_061857")  # type: ignore[index]
+        self.assertEqual(db.get_active_model_version(stage="stage2_sl")["version_id"], "stage2_sl_20261223_061939")  # type: ignore[index]
+
+        # Graduation MUST still evaluate Stage-1 (passes both Gate 5 & Gate 6!)
+        g = evaluate_shadow_graduation(db, expected_git_commit="a1b2c3d4e5f6")
+        self.assertTrue(g["active_ready"], msg=f"Unexpected blockers: {g['blockers']}")
+
+        # Replacing Stage-1 keeps both Stage-2 models active
+        db.add_model_version(
+          "v011-wa",
+          onnx_path=str(root / "stage1_v011.onnx"),
+          sha256="deadbeef12345678",
+          metrics={"stop_and_red_recall": None, "recall": 1.0},
+          gates_passed=True,
+          promoted=True,
+          active_on_device=True,
+        )
+        self.assertFalse(db.get_model_version("v010-wa")["active_on_device"])  # type: ignore[index]
+        self.assertTrue(db.get_model_version("stage2_tl_20261223_061857")["active_on_device"])  # type: ignore[index]
+        self.assertTrue(db.get_model_version("stage2_sl_20261223_061939")["active_on_device"])  # type: ignore[index]
+
+        # Explicit stop_and_red_recall=None MUST FAIL Gate 5 (never masked by recall=1.0!)
+        g_null = evaluate_shadow_graduation(db, expected_git_commit="a1b2c3d4e5f6")
+        self.assertFalse(g_null["gates"]["stop_and_red_recall"])
+        self.assertIsNone(g_null["stop_and_red_recall"])
+        self.assertFalse(g_null["active_ready"])
 
 
 if __name__ == "__main__":

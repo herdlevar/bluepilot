@@ -66,6 +66,7 @@ class FlywheelConfig:
   stage2_sl_model_filename: str = "stage2_sl_48x48_fp32.onnx"
   device_osm_filename: str = "maverick_stops.sqlite"
   min_approved_for_retrain: int = 40
+  graduation_min_baseline_commit: str = ""
   upstream_remote: str = "origin"
   upstream_branch: str = "bp-current"
   fork_remote: str = "herdlevar"
@@ -167,6 +168,7 @@ class FlywheelConfig:
       "device_osm_path": self.device_osm_path,
       "stage2_tl_model_filename": self.stage2_tl_model_filename,
       "stage2_sl_model_filename": self.stage2_sl_model_filename,
+      "graduation_min_baseline_commit": self.graduation_min_baseline_commit,
     }
 
   @classmethod
@@ -191,5 +193,7 @@ class FlywheelConfig:
       kwargs["control_center_port"] = int(env_port)
     if env_lock := os.environ.get("MAVERICK_GPU_LOCK_FILE"):
       kwargs["gpu_lock_file"] = Path(env_lock)
+    if env_baseline := os.environ.get("MAVERICK_GRADUATION_MIN_BASELINE_COMMIT"):
+      kwargs["graduation_min_baseline_commit"] = env_baseline.strip()
     kwargs.update(overrides)
     return cls(**kwargs)

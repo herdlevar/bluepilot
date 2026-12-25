@@ -1,6 +1,7 @@
 """SQLite WAL state coordinator and directory manager for the Maverick Flywheel."""
 from __future__ import annotations
 
+from collections.abc import Sequence
 from datetime import datetime, timezone
 import json
 from pathlib import Path
@@ -174,6 +175,49 @@ _SEGMENT_MIGRATION_COLUMNS: tuple[tuple[str, str], ...] = (
 )
 
 
+DEFAULT_HORIZON_ROI = (0.05, 0.22, 0.95, 0.68)
+
+
+def infer_model_stage(
+  version_id: str,
+  onnx_path: str = "",
+  metrics: dict[str, Any] | None = None,
+) -> str:
+  """Infer model pipeline stage (`stage1`, `stage2_tl`, or `stage2_sl`)."""
+  if isinstance(metrics, dict):
+    raw_stage = str(metrics.get("stage") or "").strip().lower()
+    if raw_stage.startswith("stage2_tl"):
+      return "stage2_tl"
+    if raw_stage.startswith("stage2_sl"):
+      return "stage2_sl"
+    if raw_stage.startswith("stage1"):
+      return "stage1"
+  vid = str(version_id or "").strip().lower()
+  fname = Path(str(onnx_path or "")).name.lower()
+  if "stage2_tl" in vid or "stage2_tl" in fname:
+    return "stage2_tl"
+  if "stage2_sl" in vid or "stage2_sl" in fname:
+    return "stage2_sl"
+  return "stage1"
+
+
+def _box_overlaps_horizon_roi(
+  box: dict[str, Any],
+  roi: tuple[float, float, float, float] = DEFAULT_HORIZON_ROI,
+) -> bool:
+  coords = box.get("bbox_norm")
+  if not isinstance(coords, (list, tuple)) or len(coords) != 4:
+    coords = box.get("xyxy")
+  if not isinstance(coords, (list, tuple)) or len(coords) != 4:
+    return False
+  try:
+    x1, y1, x2, y2 = (float(v) for v in coords)
+  except (TypeError, ValueError):
+    return False
+  rx1, ry1, rx2, ry2 = roi
+  return x2 > rx1 and x1 < rx2 and y2 > ry1 and y1 < ry2
+
+
 def utc_now_iso() -> str:
   """Return current UTC timestamp in ISO-8601 format."""
   return datetime.now(timezone.utc).isoformat()
@@ -341,6 +385,7 @@ class FlywheelDB:
     d["gates_passed"] = bool(d["gates_passed"])
     d["promoted"] = bool(d["promoted"])
     d["active_on_device"] = bool(d["active_on_device"])
+    d["stage"] = infer_model_stage(str(d.get("version_id") or ""), str(d.get("onnx_path") or ""), d["metrics"])
     return d
 
   @staticmethod
@@ -801,7 +846,189 @@ class FlywheelDB:
         counts["total"] += cnt
     return counts
 
+  @staticmethod
+  def _clip_route_prefix(clip_id: str) -> str:
+    cid = str(clip_id or "")
+    if "--" in cid:
+      parts = cid.split("--")
+      if len(parts) >= 2:
+        return f"{parts[0]}--{parts[1]}"
+    if "_" in cid:
+      return cid.split("_", 1)[0]
+    return cid
+
+  def curate_golden_split(
+    self,
+    *,
+    target_count: int = 25,
+    priority_classes: Sequence[str] = (
+      "stop_sign",
+      "traffic_light_red",
+      "traffic_light_red_left",
+      "traffic_light_yellow",
+      "traffic_light_green",
+      "speed_limit_sign",
+    ),
+  ) -> dict[str, Any]:
+    """Deterministically promote approved boxed items from train/val into frozen ``golden``.
+
+    Idempotent: if ``golden`` already has ``>= target_count`` approved/hard_negative items,
+    promotes nothing. Never touches ``pending``, ``rejected``, or ``hard_negative`` items.
+    """
+    target = max(0, int(target_count))
+    prio_list = [str(c).strip() for c in priority_classes if str(c).strip()]
+    tier0_classes = prio_list[:3]
+    tier1_classes = prio_list[3:]
+
+    with self._lock:
+      existing_row = self._conn.execute(
+        """
+        SELECT COUNT(*) AS cnt FROM review_items
+        WHERE split = 'golden' AND status IN ('approved', 'hard_negative')
+        """
+      ).fetchone()
+      existing_golden = int(existing_row["cnt"]) if existing_row else 0
+      if existing_golden >= target:
+        return {
+          "ok": True,
+          "target_count": target,
+          "existing_golden_before": existing_golden,
+          "promoted_count": 0,
+          "golden_total": existing_golden,
+          "promoted_item_ids": [],
+          "class_counts": {},
+          "route_counts": {},
+          "already_satisfied": True,
+        }
+
+      needed = target - existing_golden
+      rows = self._conn.execute(
+        """
+        SELECT item_id, clip_id, approved_boxes_json
+        FROM review_items
+        WHERE status = 'approved' AND split IN ('train', 'val')
+        ORDER BY item_id ASC
+        """
+      ).fetchall()
+
+      candidates: list[dict[str, Any]] = []
+      other_classes_set: set[str] = set()
+      prio_set = set(prio_list)
+      for r in rows:
+        boxes = _parse_json(r["approved_boxes_json"], [])
+        if not isinstance(boxes, list) or not boxes:
+          continue
+        valid_classes: list[str] = []
+        roi_classes: set[str] = set()
+        for b in boxes:
+          if not isinstance(b, dict) or not b:
+            continue
+          cls_name = str(b.get("cls") or b.get("class") or "").strip()
+          if cls_name:
+            valid_classes.append(cls_name)
+            if _box_overlaps_horizon_roi(b):
+              roi_classes.add(cls_name)
+        if not valid_classes:
+          continue
+        cls_set = set(valid_classes)
+        for c in cls_set:
+          if c not in prio_set:
+            other_classes_set.add(c)
+        candidates.append({
+          "item_id": str(r["item_id"]),
+          "clip_id": str(r["clip_id"]),
+          "route_prefix": self._clip_route_prefix(str(r["clip_id"])),
+          "classes": cls_set,
+          "roi_classes": roi_classes,
+        })
+
+      selected: list[dict[str, Any]] = []
+      selected_ids: set[str] = set()
+      route_counts: dict[str, int] = {}
+      class_counts: dict[str, int] = {}
+      roi_visible_count = 0
+
+      def _pick_round_robin(class_order: Sequence[str]) -> None:
+        nonlocal roi_visible_count
+        while len(selected) < needed and class_order:
+          picked_any = False
+          for cls_name in class_order:
+            if len(selected) >= needed:
+              break
+            eligible = [
+              c for c in candidates
+              if c["item_id"] not in selected_ids and cls_name in c["classes"]
+            ]
+            if not eligible:
+              continue
+            eligible.sort(
+              key=lambda c: (
+                0 if cls_name in c["roi_classes"] else 1,
+                route_counts.get(c["route_prefix"], 0),
+                c["item_id"],
+              )
+            )
+            chosen = eligible[0]
+            selected.append(chosen)
+            selected_ids.add(chosen["item_id"])
+            rp = chosen["route_prefix"]
+            route_counts[rp] = route_counts.get(rp, 0) + 1
+            class_counts[cls_name] = class_counts.get(cls_name, 0) + 1
+            if cls_name in chosen["roi_classes"]:
+              roi_visible_count += 1
+            picked_any = True
+          if not picked_any:
+            break
+
+      _pick_round_robin(tier0_classes)
+      _pick_round_robin(tier1_classes)
+      _pick_round_robin(sorted(other_classes_set))
+
+      if selected:
+        self._conn.executemany(
+          """
+          UPDATE review_items
+          SET split = 'golden'
+          WHERE item_id = ? AND status = 'approved' AND split IN ('train', 'val')
+          """,
+          [(c["item_id"],) for c in selected],
+        )
+        self._conn.commit()
+
+      return {
+        "ok": True,
+        "target_count": target,
+        "existing_golden_before": existing_golden,
+        "promoted_count": len(selected),
+        "golden_total": existing_golden + len(selected),
+        "promoted_item_ids": [c["item_id"] for c in selected],
+        "class_counts": class_counts,
+        "route_counts": route_counts,
+        "roi_visible_count": roi_visible_count,
+        "already_satisfied": False,
+      }
+
   # --- model_versions ---
+
+  def _clear_active_for_stage_locked(self, target_stage: str) -> None:
+    active_rows = self._conn.execute(
+      "SELECT version_id, onnx_path, metrics_json FROM model_versions WHERE active_on_device = 1"
+    ).fetchall()
+    ids_to_clear = [
+      str(r["version_id"])
+      for r in active_rows
+      if infer_model_stage(
+        str(r["version_id"] or ""),
+        str(r["onnx_path"] or ""),
+        _parse_json(r["metrics_json"], {}),
+      ) == target_stage
+    ]
+    if ids_to_clear:
+      placeholders = ", ".join("?" for _ in ids_to_clear)
+      self._conn.execute(
+        f"UPDATE model_versions SET active_on_device = 0 WHERE version_id IN ({placeholders})",
+        tuple(ids_to_clear),
+      )
 
   def add_model_version(
     self,
@@ -817,9 +1044,11 @@ class FlywheelDB:
   ) -> dict[str, Any]:
     ts = created_at or utc_now_iso()
     metrics_json = _to_json_str(metrics, "{}")
+    parsed_metrics = _parse_json(metrics_json, {})
+    target_stage = infer_model_stage(version_id, str(onnx_path), parsed_metrics)
     with self._lock:
       if active_on_device:
-        self._conn.execute("UPDATE model_versions SET active_on_device = 0")
+        self._clear_active_for_stage_locked(target_stage)
       self._conn.execute(
         """
         INSERT INTO model_versions (
@@ -855,12 +1084,18 @@ class FlywheelDB:
       row = self._conn.execute("SELECT * FROM model_versions WHERE version_id = ?", (version_id,)).fetchone()
       return self._hydrate_model(row)
 
-  def get_active_model_version(self) -> dict[str, Any] | None:
+  def get_active_model_version(self, *, stage: str | None = None) -> dict[str, Any] | None:
     with self._lock:
-      row = self._conn.execute(
-        "SELECT * FROM model_versions WHERE active_on_device = 1 ORDER BY created_at DESC LIMIT 1"
-      ).fetchone()
-      return self._hydrate_model(row)
+      rows = self._conn.execute(
+        "SELECT * FROM model_versions WHERE active_on_device = 1 ORDER BY created_at DESC, rowid DESC"
+      ).fetchall()
+      for r in rows:
+        hydrated = self._hydrate_model(r)
+        if hydrated is None:
+          continue
+        if stage is None or hydrated["stage"] == stage:
+          return hydrated
+      return None
 
   def list_model_versions(self, *, limit: int = 100) -> list[dict[str, Any]]:
     with self._lock:
@@ -872,10 +1107,18 @@ class FlywheelDB:
 
   def set_active_model_version(self, version_id: str, *, promoted: bool = True) -> bool:
     with self._lock:
-      exists = self._conn.execute("SELECT 1 FROM model_versions WHERE version_id = ?", (version_id,)).fetchone()
-      if exists is None:
+      row = self._conn.execute(
+        "SELECT version_id, onnx_path, metrics_json FROM model_versions WHERE version_id = ?",
+        (version_id,),
+      ).fetchone()
+      if row is None:
         return False
-      self._conn.execute("UPDATE model_versions SET active_on_device = 0")
+      target_stage = infer_model_stage(
+        str(row["version_id"] or ""),
+        str(row["onnx_path"] or ""),
+        _parse_json(row["metrics_json"], {}),
+      )
+      self._clear_active_for_stage_locked(target_stage)
       self._conn.execute(
         "UPDATE model_versions SET active_on_device = 1, promoted = ? WHERE version_id = ?",
         (int(bool(promoted)), version_id),
@@ -1371,6 +1614,7 @@ class FlywheelDB:
     expected_git_commit: str | None = None,
     min_soak_duration_s: float = 120.0,
     max_stage1_ms: float = 260.0,
+    min_baseline_commit: str | None = None,
   ) -> dict[str, Any]:
     """Evaluate strict 6-gate Shadow-to-Active graduation readiness from real WA data."""
     from flywheel.graduation import evaluate_shadow_graduation
@@ -1383,11 +1627,12 @@ class FlywheelDB:
       expected_git_commit=expected_git_commit,
       min_soak_duration_s=min_soak_duration_s,
       max_stage1_ms=max_stage1_ms,
+      min_baseline_commit=min_baseline_commit,
     )
 
   # --- Dashboard summary ---
 
-  def get_health_summary(self) -> dict[str, Any]:
+  def get_health_summary(self, *, min_baseline_commit: str | None = None) -> dict[str, Any]:
     with self._lock:
       seg_agg = self._conn.execute(
         """
@@ -1415,5 +1660,7 @@ class FlywheelDB:
       "latest_osm_run": self.get_latest_osm_run(),
       "workers": self.list_workers(limit=20),
       "recent_train_jobs": self.list_train_jobs(limit=10),
-      "shadow_graduation": self.get_shadow_graduation_status(),
+      "shadow_graduation": self.get_shadow_graduation_status(
+        min_baseline_commit=min_baseline_commit,
+      ),
     }

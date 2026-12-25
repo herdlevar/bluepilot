@@ -74,6 +74,12 @@ _AMBIGUOUS_REASONS: frozenset[str] = frozenset({
   "night_glare",
 })
 
+STOP_AND_RED_CLASSES: frozenset[str] = frozenset({
+  "stop_sign",
+  "traffic_light_red",
+  "traffic_light_red_left",
+})
+
 # Type aliases for pluggable backends (enables deterministic offline unit testing)
 TeacherBackendFn = Callable[[Path, dict[str, Any], FlywheelConfig], list[dict[str, Any]]]
 VisualQaHookFn = Callable[[Path, dict[str, Any], list[dict[str, Any]], FlywheelConfig], list[dict[str, Any]]]
@@ -830,6 +836,9 @@ def evaluate_golden_wa_onnx(
   tp = 0
   fp = 0
   fn = 0
+  sr_tp = 0
+  sr_fn = 0
+  gt_outside_roi = 0
   eval_frames = 0
 
   detector = Stage1Detector(Stage1Config(
@@ -841,6 +850,12 @@ def evaluate_golden_wa_onnx(
     conf_threshold=0.30,
   ))
   cropper = HorizonCropper()
+  roi_x1, roi_y1, roi_x2, roi_y2 = (
+    cropper.x_min_norm,
+    cropper.y_min_norm,
+    cropper.x_max_norm,
+    cropper.y_max_norm,
+  )
 
   if golden_imgs.is_dir() and detector.model_loaded:
     exts = {".png", ".jpg", ".jpeg", ".bmp"}
@@ -861,10 +876,15 @@ def evaluate_golden_wa_onnx(
             cid = int(parts[0])
             cx, cy, bw, bh = (float(parts[1]), float(parts[2]), float(parts[3]), float(parts[4]))
             if 0 <= cid < len(cfg.wa_mutcd_classes):
-              gt_boxes.append((
-                cfg.wa_mutcd_classes[cid],
-                (_clamp01(cx - 0.5 * bw), _clamp01(cy - 0.5 * bh), _clamp01(cx + 0.5 * bw), _clamp01(cy + 0.5 * bh)),
-              ))
+              g_box = (
+                _clamp01(cx - 0.5 * bw),
+                _clamp01(cy - 0.5 * bh),
+                _clamp01(cx + 0.5 * bw),
+                _clamp01(cy + 0.5 * bh),
+              )
+              if g_box[2] <= roi_x1 or g_box[0] >= roi_x2 or g_box[3] <= roi_y1 or g_box[1] >= roi_y2:
+                gt_outside_roi += 1
+              gt_boxes.append((cfg.wa_mutcd_classes[cid], g_box))
 
       matched_gt: set[int] = set()
       for pred in sorted(preds, key=lambda d: d.confidence, reverse=True):
@@ -880,29 +900,55 @@ def evaluate_golden_wa_onnx(
         if best_idx >= 0 and best_iou >= iou_threshold:
           matched_gt.add(best_idx)
           tp += 1
+          if gt_boxes[best_idx][0] in STOP_AND_RED_CLASSES:
+            sr_tp += 1
         else:
           fp += 1
-      fn += len(gt_boxes) - len(matched_gt)
+      for gi, (g_cls, _g_box) in enumerate(gt_boxes):
+        if gi not in matched_gt:
+          fn += 1
+          if g_cls in STOP_AND_RED_CLASSES:
+            sr_fn += 1
 
-  precision = tp / max(1, tp + fp) if (tp + fp) > 0 else (1.0 if fn == 0 else 0.0)
-  recall = tp / max(1, tp + fn) if (tp + fn) > 0 else 1.0
-  map50 = (2.0 * precision * recall / (precision + recall)) if (precision + recall) > 0 else 0.0
-  fp_per_frame = fp / max(1, eval_frames)
+  model_loaded = bool(detector.model_loaded)
+  if not model_loaded or eval_frames == 0:
+    precision = 0.0
+    recall = 0.0
+    stop_and_red_recall: float | None = None
+    map50 = 0.0
+    fp_per_frame = 0.0
+    all_gates_passed = False
+    gates_dict: dict[str, Any] = {}
+    replay_fp_rate = 0.0
+    eval_error = "model_not_loaded" if not model_loaded else "no_golden_frames"
+  else:
+    precision = tp / (tp + fp) if (tp + fp) > 0 else 0.0
+    recall = tp / (tp + fn) if (tp + fn) > 0 else 0.0
+    sr_total = sr_tp + sr_fn
+    stop_and_red_recall = round(sr_tp / sr_total, 4) if sr_total > 0 else None
+    map50 = (2.0 * precision * recall / (precision + recall)) if (precision + recall) > 0 else 0.0
+    fp_per_frame = fp / eval_frames
+    eval_error = ""
 
-  gates_dict: dict[str, Any] = {}
-  all_gates_passed = True
-  replay_fp_rate = 0.0
-  if run_replay_gates:
-    report, _ = run_synthetic_suite()
-    gates_dict = {k: asdict(v) for k, v in report.gates.items()}
-    all_gates_passed = report.all_gates_passed
-    replay_fp_rate = float(report.gates["false_positive_rate"].metric_value)
+    gates_dict = {}
+    all_gates_passed = True
+    replay_fp_rate = 0.0
+    if run_replay_gates:
+      report, _ = run_synthetic_suite()
+      gates_dict = {k: asdict(v) for k, v in report.gates.items()}
+      all_gates_passed = report.all_gates_passed
+      replay_fp_rate = float(report.gates["false_positive_rate"].metric_value)
 
-  return {
+  result: dict[str, Any] = {
     "golden_frames": eval_frames,
+    "model_loaded": model_loaded,
     "tp": tp,
     "fp": fp,
     "fn": fn,
+    "gt_outside_roi": gt_outside_roi,
+    "stop_and_red_tp": sr_tp,
+    "stop_and_red_fn": sr_fn,
+    "stop_and_red_recall": stop_and_red_recall,
     "precision": round(precision, 4),
     "recall": round(recall, 4),
     "map50": round(map50, 4),
@@ -911,6 +957,9 @@ def evaluate_golden_wa_onnx(
     "gates_passed": bool(all_gates_passed),
     "gates": gates_dict,
   }
+  if eval_error:
+    result["eval_error"] = eval_error
+  return result
 
 
 def evaluate_promotion_decision(
@@ -1043,7 +1092,7 @@ def train_and_evaluate_student(
     )
 
   combined_metrics = {**train_metrics, **eval_metrics, "input_hw": [int(imgsz[0]), int(imgsz[1])]}
-  active_row = db.get_active_model_version()
+  active_row = db.get_active_model_version(stage="stage1")
   active_metrics = dict(active_row["metrics"]) if (active_row and isinstance(active_row.get("metrics"), dict)) else None
 
   should_promote, gates_passed, strictly_better, zero_fp_reg, reason = evaluate_promotion_decision(

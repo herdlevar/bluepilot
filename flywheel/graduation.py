@@ -24,6 +24,7 @@ from __future__ import annotations
 
 import argparse
 from dataclasses import dataclass
+from functools import lru_cache
 import json
 from pathlib import Path
 import subprocess
@@ -51,6 +52,7 @@ class GraduationThresholds:
   min_soak_duration_s: float = DEFAULT_MIN_SOAK_DURATION_S
   max_stage1_ms: float = DEFAULT_MAX_STAGE1_MS
   expected_git_commit: str | None = None
+  min_baseline_commit: str | None = None
 
 
 def commits_match(commit_a: str | None, commit_b: str | None, *, min_prefix: int = 7) -> bool:
@@ -65,6 +67,44 @@ def commits_match(commit_a: str | None, commit_b: str | None, *, min_prefix: int
   if shorter < min_prefix:
     return False
   return a[:shorter] == b[:shorter]
+
+
+@lru_cache(maxsize=4096)
+def _git_is_ancestor(repo_dir_str: str, ancestor: str, descendant: str) -> bool:
+  try:
+    proc = subprocess.run(
+      ["git", "merge-base", "--is-ancestor", ancestor, descendant],
+      cwd=repo_dir_str,
+      capture_output=True,
+      text=True,
+      timeout=5,
+      check=False,
+    )
+    return proc.returncode == 0
+  except Exception:
+    return False
+
+
+def _commit_meets_baseline(
+  seg_commit: str,
+  min_baseline_commit: str,
+  repo_dir: Path | None = None,
+) -> bool:
+  """Return True when ``seg_commit`` matches or descends from ``min_baseline_commit``."""
+  baseline = str(min_baseline_commit or "").strip()
+  if not baseline:
+    return True
+  seg = str(seg_commit or "").strip()
+  if not seg:
+    return False
+  if commits_match(seg, baseline):
+    return True
+  if repo_dir is None:
+    return False
+  resolved = Path(repo_dir).resolve()
+  if not (resolved / ".git").exists():
+    return False
+  return _git_is_ancestor(str(resolved), baseline, seg)
 
 
 def resolve_repo_git_head(repo_dir: Path | None = None) -> str:
@@ -189,6 +229,8 @@ def evaluate_shadow_graduation(
   expected_git_commit: str | None = None,
   min_soak_duration_s: float | None = None,
   max_stage1_ms: float | None = None,
+  min_baseline_commit: str | None = None,
+  repo_dir: Path | None = None,
 ) -> dict[str, Any]:
   """Evaluate all 6 strict Shadow-to-Active graduation gates from ``FlywheelDB``."""
   base = thresholds or GraduationThresholds()
@@ -198,6 +240,9 @@ def evaluate_shadow_graduation(
   req_soak_s = float(base.min_soak_duration_s if min_soak_duration_s is None else min_soak_duration_s)
   req_s1_ms = float(base.max_stage1_ms if max_stage1_ms is None else max_stage1_ms)
   exp_commit = base.expected_git_commit if expected_git_commit is None else expected_git_commit
+  raw_baseline = base.min_baseline_commit if min_baseline_commit is None else min_baseline_commit
+  baseline_commit = str(raw_baseline or "").strip()
+  effective_repo_dir = Path(repo_dir) if repo_dir is not None else Path(__file__).resolve().parents[1]
 
   # Pull segment aggregates, clip telemetry, review queues, and latest HIL soak atomically.
   with db._lock:
@@ -239,27 +284,38 @@ def evaluate_shadow_graduation(
     ).fetchone()
     golden_count = int(golden_row["cnt"]) if golden_row else 0
 
-  # Aggregate segment mileage & RT telemetry, strictly separating Anticipate vs legacy segments.
+  # Aggregate segment mileage & RT telemetry, strictly separating Anticipate vs legacy
+  # and (when min_baseline_commit is configured) excluding pre-baseline segments from Gates 1-3.
   total_synced_miles = 0.0
   anticipate_miles = 0.0
   total_seg_count = len(seg_rows)
   anticipate_seg_count = 0
   latest_anticipate_commit = ""
+  pre_baseline_segments_excluded = 0
+  pre_baseline_miles_excluded = 0.0
 
   sd_lag_total = 0
   md_lag_total = 0
   cm_total = 0
   pnr_total = 0
 
+  qualifying_seg_ids: set[str] = set()
   seg_safety_by_id: dict[str, int] = {}
   seg_wd_by_id: dict[str, int] = {}
 
   for r in seg_rows:
     seg_id = str(r["segment_id"])
     miles = max(0.0, float(r["miles"] or 0.0))
+    seg_commit = str(r["git_commit"] or "").strip()
     ant_frames = int(r["anticipate_frames"] or 0)
     total_synced_miles += miles
 
+    if baseline_commit and not _commit_meets_baseline(seg_commit, baseline_commit, repo_dir=effective_repo_dir):
+      pre_baseline_segments_excluded += 1
+      pre_baseline_miles_excluded += miles
+      continue
+
+    qualifying_seg_ids.add(seg_id)
     seg_safety_by_id[seg_id] = int(r["safety_trip_count"] or 0)
     seg_wd_by_id[seg_id] = int(r["watchdog_disabled_count"] or 0)
 
@@ -270,8 +326,8 @@ def evaluate_shadow_graduation(
       md_lag_total += int(r["modeld_lag_count"] or 0)
       cm_total += int(r["controls_mismatch_count"] or 0)
       pnr_total += int(r["process_not_running_count"] or 0)
-      if not latest_anticipate_commit and str(r["git_commit"] or "").strip():
-        latest_anticipate_commit = str(r["git_commit"]).strip()
+      if not latest_anticipate_commit and seg_commit:
+        latest_anticipate_commit = seg_commit
 
   # Aggregate clip-level safety trips and watchdog DISABLED drops without double-counting
   # segments that already reported the same incident in segments.safety_trip_count / watchdog_disabled_count.
@@ -279,6 +335,8 @@ def evaluate_shadow_graduation(
   clip_wd_by_seg: dict[str, int] = {}
   for cr in clip_rows:
     sid = str(cr["segment_id"] or "")
+    if baseline_commit and sid not in qualifying_seg_ids:
+      continue
     reason = str(cr["reason"] or "")
     meta = _parse_json_dict(cr["clip_meta_json"])
     if reason == "safety_invariant_trip":
@@ -293,19 +351,25 @@ def evaluate_shadow_graduation(
   anticipate_miles_r = round(anticipate_miles, 2)
   total_synced_miles_r = round(total_synced_miles, 2)
   legacy_miles_r = round(max(0.0, total_synced_miles - anticipate_miles), 2)
+  pre_baseline_miles_excluded_r = round(pre_baseline_miles_excluded, 2)
 
-  # Active model & golden recall verification
-  active_model = db.get_active_model_version()
+  # Active Stage-1 model & golden recall verification (never pick Stage-2 classifiers)
+  active_model = db.get_active_model_version(stage="stage1")
   active_model_gates_ok = bool(active_model and active_model.get("gates_passed"))
   active_model_sha = str((active_model or {}).get("sha256") or "").strip()
   recall_val: float | None = None
   if active_model is not None and golden_count > 0:
     m = active_model.get("metrics") or {}
-    for key in ("stop_and_red_recall", "stop_red_recall", "golden_recall", "recall"):
-      raw = m.get(key)
-      if isinstance(raw, (int, float)):
-        recall_val = round(float(raw), 4)
-        break
+    if "stop_and_red_recall" in m:
+      raw_sr = m.get("stop_and_red_recall")
+      if isinstance(raw_sr, (int, float)) and not isinstance(raw_sr, bool):
+        recall_val = round(float(raw_sr), 4)
+    else:
+      for key in ("stop_red_recall", "golden_recall", "recall"):
+        raw = m.get(key)
+        if isinstance(raw, (int, float)) and not isinstance(raw, bool):
+          recall_val = round(float(raw), 4)
+          break
 
   # Latest onroad HIL soak check
   target_commit = str(exp_commit or "").strip() or latest_anticipate_commit
@@ -351,11 +415,21 @@ def evaluate_shadow_graduation(
 
   # Structured per-gate details and human-readable blockers
   if miles_ok:
-    miles_reason = f"{anticipate_miles_r:.1f} / {req_miles:.1f} mi with Anticipate active"
+    miles_reason = (
+      f"{anticipate_miles_r:.1f} / {req_miles:.1f} mi with Anticipate active"
+      + (f" since baseline {baseline_commit[:12]}" if baseline_commit else "")
+    )
   else:
     miles_reason = (
       f"Only {anticipate_miles_r:.1f} / {req_miles:.1f} mi with Anticipate active "
-      f"({legacy_miles_r:.1f} legacy mi excluded)"
+      f"({legacy_miles_r:.1f} legacy mi excluded"
+      + (
+        f"; {pre_baseline_segments_excluded} pre-baseline segs / "
+        f"{pre_baseline_miles_excluded_r:.1f} mi excluded before {baseline_commit[:12]}"
+        if baseline_commit and pre_baseline_segments_excluded > 0
+        else ""
+      )
+      + ")"
     )
 
   if anticipate_seg_count == 0:
@@ -461,6 +535,9 @@ def evaluate_shadow_graduation(
     "miles_progress_pct": miles_pct,
     "segment_count": total_seg_count,
     "anticipate_segment_count": anticipate_seg_count,
+    "min_baseline_commit": baseline_commit,
+    "pre_baseline_segments_excluded": pre_baseline_segments_excluded,
+    "pre_baseline_miles_excluded": pre_baseline_miles_excluded_r,
     "phantom_stop_count": phantom_stops,
     "pending_review_count": pending_reviews,
     "golden_clip_count": golden_count,
@@ -537,14 +614,20 @@ def main(argv: list[str] | None = None) -> int:
   parser.add_argument("--db", type=Path, default=None, help="Path to flywheel.sqlite")
   parser.add_argument("--import-soak", type=Path, default=None, help="Optional HIL soak JSON report to ingest first")
   parser.add_argument("--git-commit", type=str, default=None, help="Expected git HEAD commit SHA")
+  parser.add_argument("--min-baseline-commit", type=str, default=None, help="Only evaluate segments at or descending from this commit")
   args = parser.parse_args(argv)
 
   cfg = FlywheelConfig.from_env()
+  baseline = args.min_baseline_commit if args.min_baseline_commit is not None else (cfg.graduation_min_baseline_commit or None)
   db_path = args.db or cfg.db_path
   with FlywheelDB(db_path) as db:
     if args.import_soak is not None:
       import_hil_soak_report(db, args.import_soak)
-    result = evaluate_shadow_graduation(db, expected_git_commit=args.git_commit)
+    result = evaluate_shadow_graduation(
+      db,
+      expected_git_commit=args.git_commit,
+      min_baseline_commit=baseline,
+    )
   print(json.dumps(result, indent=2))
   return 0 if result["active_ready"] else 1
 
