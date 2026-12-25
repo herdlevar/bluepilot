@@ -4,8 +4,11 @@ from __future__ import annotations
 from datetime import datetime, timedelta, timezone
 import json
 from pathlib import Path
+import sys
 import tempfile
+import types
 import unittest
+from unittest import mock
 from zoneinfo import ZoneInfo, ZoneInfoNotFoundError
 
 import numpy as np
@@ -15,6 +18,8 @@ from flywheel.config import FlywheelConfig
 from flywheel.gpu_lock import GpuBusyError, NightOwlWindowError, PoliteGpuGuard
 from flywheel.storage import FlywheelDB, ensure_directories
 from flywheel.teacher_trainer import (
+  DatasetExportResult,
+  _default_ultralytics_student_train,
   box_norm_to_yolo_line,
   evaluate_promotion_decision,
   export_approved_dataset,
@@ -535,6 +540,49 @@ class TestNightOwlCycleAndHelpers(unittest.TestCase):
     self.assertEqual([b["cls"] for b in kept], ["stop_sign", "vehicle_rear"])
     self.assertEqual(kept[1]["bbox_norm"], [0.45, 0.48, 0.58, 0.68])
     self.assertEqual(dropped, {"ego_hood": 1, "oncoming_left_lane": 1})
+
+  def test_default_ultralytics_student_train_uses_zero_workers_on_windows(self) -> None:
+    with tempfile.TemporaryDirectory() as tmp:
+      root = Path(tmp)
+      cfg = _make_test_cfg(root)
+      ver_dir = root / "ver"
+      weights_dir = ver_dir / "train" / "weights"
+      weights_dir.mkdir(parents=True, exist_ok=True)
+      (weights_dir / "best.pt").write_bytes(b"pt")
+      ds = DatasetExportResult(
+        dataset_dir=str(root / "ds"),
+        dataset_yaml=str(root / "ds" / "dataset.yaml"),
+        train_count=1,
+        val_count=1,
+        golden_count=0,
+        approved_count=1,
+        hard_negative_count=0,
+        replay_buffer_count=0,
+        total_boxes=1,
+        skipped_missing_images=0,
+      )
+
+      calls: list[dict[str, object]] = []
+
+      class _FakeYOLO:
+        def __init__(self, _weights: str) -> None:
+          pass
+
+        def train(self, **kwargs: object) -> object:
+          calls.append(kwargs)
+          return types.SimpleNamespace(results_dict={"metrics/mAP50(B)": 0.5})
+
+      fake_ultralytics = types.SimpleNamespace(YOLO=_FakeYOLO)
+      fake_torch = types.SimpleNamespace(cuda=types.SimpleNamespace(is_available=lambda: False))
+
+      with mock.patch.dict(sys.modules, {"ultralytics": fake_ultralytics, "torch": fake_torch}), \
+           mock.patch("flywheel.teacher_trainer.export_yolo_to_onnx", return_value=ver_dir / cfg.device_model_filename), \
+           mock.patch("flywheel.teacher_trainer.os.name", "nt"):
+        _default_ultralytics_student_train(ds, ver_dir, cfg, COMMA4_STAGE1_INPUT_HW, 2)
+        _default_ultralytics_student_train(ds, ver_dir, cfg, COMMA4_STAGE1_INPUT_HW, 2, workers=3)
+
+      self.assertEqual(calls[0]["workers"], 0)
+      self.assertEqual(calls[1]["workers"], 3)
 
 
 if __name__ == "__main__":

@@ -756,6 +756,7 @@ def _default_ultralytics_student_train(
   *,
   base_weights: str | Path = "yolo11n.pt",
   batch: int = 16,
+  workers: int | None = None,
 ) -> tuple[Path, dict[str, Any]]:
   """Fine-tune `yolo11n.pt` on RTX 5080 and export `opset 12` FP32 ONNX for comma four cv2.dnn."""
   try:
@@ -774,12 +775,16 @@ def _default_ultralytics_student_train(
   except ImportError:
     pass
 
+  # Use workers=0 on Windows to prevent pythonw.exe multiprocessing.spawn deadlocks.
+  num_workers = (0 if os.name == "nt" else 4) if workers is None else int(workers)
+
   model = YOLO(str(base_weights))
   train_res = model.train(
     data=dataset.dataset_yaml,
     imgsz=[int(imgsz[0]), int(imgsz[1])],
     epochs=int(epochs),
     batch=int(batch),
+    workers=num_workers,
     device=device,
     project=str(version_dir),
     name="train",
