@@ -25,6 +25,7 @@ from dataclasses import asdict, dataclass, field
 import hashlib
 import json
 import logging
+import math
 import os
 from pathlib import Path
 import shutil
@@ -79,6 +80,174 @@ STOP_AND_RED_CLASSES: frozenset[str] = frozenset({
   "traffic_light_red",
   "traffic_light_red_left",
 })
+
+RARE_SAFETY_CLASSES: tuple[str, ...] = (
+  "stop_sign",
+  "traffic_light_red",
+  "traffic_light_red_left",
+  "traffic_light_yellow",
+  "traffic_light_green",
+  "speed_limit_sign",
+  "stop_ahead_w3_1",
+)
+DEFAULT_STAGE1_EPOCHS: int = 60
+DEFAULT_MIN_STOP_AND_RED_RECALL_PROMOTE: float = 0.50
+
+
+def remap_box_to_horizon_crop(
+  box: dict[str, Any],
+  cfg: FlywheelConfig,
+  *,
+  x_min: float = 0.05,
+  x_max: float = 0.95,
+  y_min: float = 0.22,
+  y_max: float = 0.68,
+  min_visible_frac: float = 0.25,
+) -> dict[str, Any] | None:
+  """Clip and remap a full-frame normalized box dict into `HorizonCropper` crop coordinates."""
+  norm = normalize_box_dict(box, cfg)
+  if norm is None:
+    return None
+  bx1, by1, bx2, by2 = (float(v) for v in norm["bbox_norm"])
+  orig_area = max(0.0, bx2 - bx1) * max(0.0, by2 - by1)
+  if orig_area <= 0.0:
+    return None
+
+  cx1 = max(float(x_min), bx1)
+  cy1 = max(float(y_min), by1)
+  cx2 = min(float(x_max), bx2)
+  cy2 = min(float(y_max), by2)
+  inter_w = cx2 - cx1
+  inter_h = cy2 - cy1
+  if inter_w <= 0.0 or inter_h <= 0.0:
+    return None
+  if (inter_w * inter_h) / orig_area < float(min_visible_frac):
+    return None
+
+  crop_w = max(1e-6, float(x_max) - float(x_min))
+  crop_h = max(1e-6, float(y_max) - float(y_min))
+  rx1 = max(0.0, min(1.0, (cx1 - float(x_min)) / crop_w))
+  ry1 = max(0.0, min(1.0, (cy1 - float(y_min)) / crop_h))
+  rx2 = max(0.0, min(1.0, (cx2 - float(x_min)) / crop_w))
+  ry2 = max(0.0, min(1.0, (cy2 - float(y_min)) / crop_h))
+  if (rx2 - rx1) < 0.004 or (ry2 - ry1) < 0.004:
+    return None
+
+  out = dict(norm)
+  out["bbox_norm"] = [round(rx1, 6), round(ry1, 6), round(rx2, 6), round(ry2, 6)]
+  return out
+
+
+def crop_image_to_horizon_roi(
+  src_img: Path,
+  dst_img: Path,
+  *,
+  target_hw: tuple[int, int] = COMMA4_STAGE1_INPUT_HW,
+) -> bool:
+  """Crop an image with `HorizonCropper` and resize directly to `target_hw` (H, W) matching `Stage1Detector`."""
+  src = Path(src_img)
+  dst = Path(dst_img)
+  dst.parent.mkdir(parents=True, exist_ok=True)
+  rgb = _load_rgb_array(src)
+  if rgb is None:
+    if src.resolve() != dst.resolve():
+      shutil.copy2(src, dst)
+    return False
+
+  crop, _meta = HorizonCropper().crop(rgb)
+  out_h, out_w = int(target_hw[0]), int(target_hw[1])
+  try:
+    import cv2  # type: ignore[import-not-found]
+    resized = cv2.resize(crop, (out_w, out_h), interpolation=cv2.INTER_LINEAR)
+    bgr = cv2.cvtColor(resized, cv2.COLOR_RGB2BGR)
+    if not cv2.imwrite(str(dst), bgr):
+      raise RuntimeError(f"cv2.imwrite failed for {dst}")
+    return True
+  except ImportError:
+    pass
+
+  from PIL import Image  # type: ignore[import-not-found]
+  im = Image.fromarray(crop).resize((out_w, out_h), Image.Resampling.BILINEAR)
+  im.save(dst)
+  return True
+
+
+def oversample_rare_train_split(
+  img_dir: Path,
+  lbl_dir: Path,
+  cfg: FlywheelConfig,
+  *,
+  target_per_class: int = 80,
+  max_repeat_per_image: int = 15,
+  rare_classes: Sequence[str] = RARE_SAFETY_CLASSES,
+) -> dict[str, Any]:
+  """Duplicate rare safety-class images strictly inside `train` to counter vehicle_rear imbalance."""
+  rare_cids = {cfg.class_to_id[c] for c in rare_classes if c in cfg.class_to_id}
+  if not rare_cids or not lbl_dir.is_dir() or not img_dir.is_dir():
+    return {"added_copies": 0, "rare_class_counts_before": {}, "rare_class_counts_after": {}}
+
+  img_by_stem: dict[str, Path] = {}
+  for p in sorted(img_dir.iterdir()):
+    if p.is_file() and p.suffix.lower() in {".png", ".jpg", ".jpeg", ".bmp"}:
+      img_by_stem[p.stem] = p
+
+  class_counts_before: dict[int, int] = {}
+  img_rare_cids: dict[str, set[int]] = {}
+  for lbl_path in sorted(lbl_dir.glob("*.txt")):
+    stem = lbl_path.stem
+    if stem not in img_by_stem:
+      continue
+    present: set[int] = set()
+    for line in lbl_path.read_text(encoding="utf-8").splitlines():
+      parts = line.strip().split()
+      if len(parts) != 5:
+        continue
+      try:
+        cid = int(parts[0])
+      except ValueError:
+        continue
+      if cid in rare_cids:
+        present.add(cid)
+    if present:
+      img_rare_cids[stem] = present
+      for cid in present:
+        class_counts_before[cid] = class_counts_before.get(cid, 0) + 1
+
+  repeat_by_cid: dict[int, int] = {}
+  for cid, cnt in class_counts_before.items():
+    if 0 < cnt < int(target_per_class):
+      repeat_by_cid[cid] = min(
+        int(max_repeat_per_image),
+        max(0, int(math.ceil(float(target_per_class) / float(cnt))) - 1),
+      )
+
+  class_counts_after = dict(class_counts_before)
+  added_copies = 0
+  for stem, present in sorted(img_rare_cids.items()):
+    repeats = max((repeat_by_cid.get(cid, 0) for cid in present), default=0)
+    if repeats <= 0:
+      continue
+    src_img = img_by_stem[stem]
+    src_lbl = lbl_dir / f"{stem}.txt"
+    for k in range(1, repeats + 1):
+      copy_stem = f"{stem}_os{k}"
+      dst_img = img_dir / f"{copy_stem}{src_img.suffix}"
+      dst_lbl = lbl_dir / f"{copy_stem}.txt"
+      if not dst_img.exists():
+        shutil.copy2(src_img, dst_img)
+        shutil.copy2(src_lbl, dst_lbl)
+        added_copies += 1
+        for cid in present:
+          class_counts_after[cid] = class_counts_after.get(cid, 0) + 1
+
+  def _named(counts: dict[int, int]) -> dict[str, int]:
+    return {cfg.wa_mutcd_classes[cid]: cnt for cid, cnt in sorted(counts.items()) if 0 <= cid < len(cfg.wa_mutcd_classes)}
+
+  return {
+    "added_copies": added_copies,
+    "rare_class_counts_before": _named(class_counts_before),
+    "rare_class_counts_after": _named(class_counts_after),
+  }
 
 # Type aliases for pluggable backends (enables deterministic offline unit testing)
 TeacherBackendFn = Callable[[Path, dict[str, Any], FlywheelConfig], list[dict[str, Any]]]
@@ -621,6 +790,9 @@ def export_approved_dataset(
   seed: int = 42,
   replay_buffer_dir: Path | None = None,
   max_replay_samples: int = 200,
+  crop_to_horizon_roi: bool = False,
+  oversample_rare_classes: bool = False,
+  oversample_target_per_class: int = 80,
 ) -> DatasetExportResult:
   """Export `approved` + `hard_negative` reviews into YOLO `dataset.yaml` preserving frozen `golden`."""
   ensure_directories(cfg, include_cold=False)
@@ -682,7 +854,10 @@ def export_approved_dataset(
       dst_img = img_splits[split_name] / f"{stem}{src_img.suffix or '.png'}"
       dst_lbl = lbl_splits[split_name] / f"{stem}.txt"
 
-      shutil.copy2(src_img, dst_img)
+      use_crop = bool(crop_to_horizon_roi and split_name in ("train", "val"))
+      cropped_ok = crop_image_to_horizon_roi(src_img, dst_img, target_hw=COMMA4_STAGE1_INPUT_HW) if use_crop else False
+      if not use_crop:
+        shutil.copy2(src_img, dst_img)
       status = str(item["status"])
       if status == "hard_negative":
         # Empty .txt label file explicitly trains YOLO negative suppression
@@ -690,11 +865,27 @@ def export_approved_dataset(
         hard_neg_exported += 1
       else:
         boxes = item.get("approved_boxes") or []
-        lines = [line for b in boxes if (line := box_norm_to_yolo_line(b, cfg)) is not None]
+        lines: list[str] = []
+        for b in boxes:
+          eff_box = remap_box_to_horizon_crop(b, cfg) if cropped_ok else b
+          if eff_box is None:
+            continue
+          line = box_norm_to_yolo_line(eff_box, cfg)
+          if line is not None:
+            lines.append(line)
         dst_lbl.write_text(("\n".join(lines) + "\n") if lines else "", encoding="utf-8")
         total_boxes += len(lines)
         approved_exported += 1
       counts[split_name] += 1
+
+  if oversample_rare_classes:
+    os_stats = oversample_rare_train_split(
+      img_splits["train"],
+      lbl_splits["train"],
+      cfg,
+      target_per_class=oversample_target_per_class,
+    )
+    counts["train"] += int(os_stats["added_copies"])
 
   # Mix optional replay-buffer samples into train split to prevent catastrophic forgetting
   replay_dir = Path(replay_buffer_dir) if replay_buffer_dir is not None else (ds_dir / "replay_buffer")
@@ -783,11 +974,16 @@ def _default_ultralytics_student_train(
 
   # Use workers=0 on Windows to prevent pythonw.exe multiprocessing.spawn deadlocks.
   num_workers = (0 if os.name == "nt" else 4) if workers is None else int(workers)
+  close_mosaic = min(15, max(1, int(epochs) // 4))
 
   model = YOLO(str(base_weights))
   train_res = model.train(
     data=dataset.dataset_yaml,
-    imgsz=[int(imgsz[0]), int(imgsz[1])],
+    imgsz=max(int(imgsz[0]), int(imgsz[1])),
+    rect=True,
+    fliplr=0.0,
+    cos_lr=True,
+    close_mosaic=close_mosaic,
     epochs=int(epochs),
     batch=int(batch),
     workers=num_workers,
@@ -965,8 +1161,14 @@ def evaluate_golden_wa_onnx(
 def evaluate_promotion_decision(
   candidate_metrics: dict[str, Any],
   active_metrics: dict[str, Any] | None,
+  *,
+  min_stop_and_red_recall: float = DEFAULT_MIN_STOP_AND_RED_RECALL_PROMOTE,
 ) -> tuple[bool, bool, bool, bool, str]:
   """Decide promotion: `strictly_better AND zero_fp_regression AND all_4_gates_pass`.
+
+  When ``stop_and_red_recall`` is explicitly present in ``candidate_metrics``, also
+  requires a valid numeric value ``>= min_stop_and_red_recall`` so a 0% or missing
+  stop/red model can never auto-promote.
 
   Returns `(should_promote, gates_passed, strictly_better, zero_fp_regression, reason)`.
   """
@@ -977,6 +1179,20 @@ def evaluate_promotion_decision(
 
   if not gates_passed:
     return False, False, False, False, "replay_gates_failed"
+
+  if "stop_and_red_recall" in candidate_metrics:
+    sr_raw = candidate_metrics.get("stop_and_red_recall")
+    if isinstance(sr_raw, bool) or not isinstance(sr_raw, (int, float)):
+      return False, gates_passed, False, True, "stop_and_red_recall_below_min (missing)"
+    sr_val = float(sr_raw)
+    if sr_val < float(min_stop_and_red_recall):
+      return (
+        False,
+        gates_passed,
+        False,
+        True,
+        f"stop_and_red_recall_below_min ({sr_val:.4f} < {float(min_stop_and_red_recall):.4f})",
+      )
 
   if not active_metrics:
     zero_fp_reg = cand_fp < 1.0

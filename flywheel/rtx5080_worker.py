@@ -45,11 +45,15 @@ from bluepilot.selfdrive.anticipate.model_tools import COMMA4_STAGE1_INPUT_HW, c
 from flywheel.config import FlywheelConfig
 from flywheel.gpu_lock import GpuGuardError, PoliteGpuGuard, _resolve_timezone
 from flywheel.teacher_trainer import (
+  DEFAULT_STAGE1_EPOCHS,
   DatasetExportResult,
   _default_ultralytics_student_train,
   box_norm_to_yolo_line,
+  crop_image_to_horizon_roi,
   evaluate_golden_wa_onnx,
   evaluate_promotion_decision,
+  oversample_rare_train_split,
+  remap_box_to_horizon_crop,
 )
 
 logger = logging.getLogger(__name__)
@@ -240,6 +244,9 @@ def materialize_dataset_from_manifest(
   http_client: HttpControlCenterClient | None = None,
   val_ratio: float = 0.15,
   seed: int = 42,
+  crop_to_horizon_roi: bool = True,
+  oversample_rare_classes: bool = True,
+  oversample_target_per_class: int = 80,
 ) -> DatasetExportResult:
   """Materialize YOLO dataset locally from `/api/dataset/approved` + static `Y:\\` PNGs."""
   ds_dir = Path(work_dir) / "dataset"
@@ -310,17 +317,38 @@ def materialize_dataset_from_manifest(
         skipped_missing += 1
         continue
 
+      # Keep golden split strictly full-frame (never cropped or oversampled) so
+      # evaluate_golden_wa_onnx exercises the exact on-device HorizonCropper pipeline.
+      use_crop = bool(crop_to_horizon_roi and split_name in ("train", "val"))
+      cropped_ok = crop_image_to_horizon_roi(dst_img, dst_img, target_hw=COMMA4_STAGE1_INPUT_HW) if use_crop else False
+
       status = str(item.get("status", "approved"))
       if status == "hard_negative":
         dst_lbl.write_text("", encoding="utf-8")
         hard_neg_exported += 1
       else:
         boxes = item.get("approved_boxes") or []
-        lines = [line for b in boxes if (line := box_norm_to_yolo_line(b, cfg)) is not None]
+        lines: list[str] = []
+        for b in boxes:
+          eff_box = remap_box_to_horizon_crop(b, cfg) if cropped_ok else b
+          if eff_box is None:
+            continue
+          line = box_norm_to_yolo_line(eff_box, cfg)
+          if line is not None:
+            lines.append(line)
         dst_lbl.write_text(("\n".join(lines) + "\n") if lines else "", encoding="utf-8")
         total_boxes += len(lines)
         approved_exported += 1
       counts[split_name] += 1
+
+  if oversample_rare_classes:
+    os_stats = oversample_rare_train_split(
+      img_splits["train"],
+      lbl_splits["train"],
+      cfg,
+      target_per_class=oversample_target_per_class,
+    )
+    counts["train"] += int(os_stats["added_copies"])
 
   yaml_path = ds_dir / "dataset.yaml"
   yaml_lines = [
@@ -461,7 +489,7 @@ class Rtx5080Worker:
     hostname: str | None = None,
     auto_train_min_new: int | None = None,
     auto_fail_cooldown_s: float = 3600.0,
-    stage1_epochs: int = 25,
+    stage1_epochs: int = DEFAULT_STAGE1_EPOCHS,
     stage2_epochs: int = 10,
     sleep_fn: Callable[[float], None] = time.sleep,
   ) -> None:

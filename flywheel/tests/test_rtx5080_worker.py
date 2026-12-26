@@ -21,6 +21,7 @@ from flywheel.rtx5080_worker import (
   HttpControlCenterClient,
   Rtx5080Worker,
   is_in_night_owl_window_precise,
+  materialize_dataset_from_manifest,
 )
 from flywheel.storage import FlywheelDB, ensure_directories
 from flywheel.teacher_daemon import (
@@ -464,6 +465,96 @@ class TestRtx5080Worker(unittest.TestCase):
         res3 = worker.run_once()
         self.assertEqual(res3.status, "succeeded")
         self.assertNotIn("last_auto_fail_ts", worker._state)
+
+  def test_materialize_dataset_crops_train_val_keeps_golden_full_and_oversamples_train_only(self) -> None:
+    try:
+      from PIL import Image  # type: ignore[import-not-found]
+    except ImportError:
+      self.skipTest("PIL not installed")
+    with tempfile.TemporaryDirectory() as td:
+      tmp = Path(td)
+      cfg = FlywheelConfig(
+        hot_root=tmp / "hot",
+        cold_routes_root=tmp / "cold",
+        gpu_lock_file=tmp / "gpu_work.lock",
+        miner_guard_dir=tmp / "no_guard",
+      )
+      ensure_directories(cfg, include_cold=False)
+
+      def _make_full_png(name: str) -> Path:
+        p = cfg.mined_dir / name
+        Image.fromarray(np.full((760, 1344, 3), (70, 90, 110), dtype=np.uint8)).save(p)
+        return p
+
+      p_stop = _make_full_png("train_stop.png")
+      p_veh = _make_full_png("train_veh.png")
+      p_val = _make_full_png("val_stop.png")
+      p_gold = _make_full_png("gold_stop.png")
+
+      manifest = {
+        "items": [
+          {
+            "item_id": "t_stop",
+            "split": "train",
+            "status": "approved",
+            "relative_image_path": str(p_stop.relative_to(cfg.hot_root)),
+            "approved_boxes": [{"cls": "stop_sign", "confidence": 1.0, "bbox_norm": [0.50, 0.45, 0.59, 0.542]}],
+          },
+          {
+            "item_id": "t_veh",
+            "split": "train",
+            "status": "approved",
+            "relative_image_path": str(p_veh.relative_to(cfg.hot_root)),
+            "approved_boxes": [{"cls": "vehicle_rear", "confidence": 1.0, "bbox_norm": [0.45, 0.45, 0.55, 0.55]}],
+          },
+          {
+            "item_id": "v_stop",
+            "split": "val",
+            "status": "approved",
+            "relative_image_path": str(p_val.relative_to(cfg.hot_root)),
+            "approved_boxes": [{"cls": "stop_sign", "confidence": 1.0, "bbox_norm": [0.50, 0.45, 0.59, 0.542]}],
+          },
+          {
+            "item_id": "g_stop",
+            "split": "golden",
+            "status": "approved",
+            "relative_image_path": str(p_gold.relative_to(cfg.hot_root)),
+            "approved_boxes": [{"cls": "stop_sign", "confidence": 1.0, "bbox_norm": [0.50, 0.45, 0.59, 0.542]}],
+          },
+        ],
+      }
+
+      ds = materialize_dataset_from_manifest(
+        manifest,
+        cfg,
+        tmp / "work",
+        val_ratio=0.0,
+        crop_to_horizon_roi=True,
+        oversample_rare_classes=True,
+        oversample_target_per_class=4,
+      )
+      ds_dir = Path(ds.dataset_dir)
+      # Train stop_sign oversampled 1 -> 4; train vehicle_rear untouched (1); val & golden untouched (1 each)
+      self.assertEqual(len(list((ds_dir / "images" / "train").glob("t_stop*.png"))), 4)
+      self.assertEqual(len(list((ds_dir / "images" / "train").glob("t_veh*.png"))), 1)
+      self.assertEqual(len(list((ds_dir / "images" / "val").glob("*.png"))), 1)
+      self.assertEqual(len(list((ds_dir / "images" / "golden").glob("*.png"))), 1)
+
+      # Train/val cropped to 192x384; golden stays full-frame 760x1344
+      tr_img = np.asarray(Image.open(next((ds_dir / "images" / "train").glob("t_stop*.png"))))
+      va_img = np.asarray(Image.open(next((ds_dir / "images" / "val").glob("*.png"))))
+      go_img = np.asarray(Image.open(next((ds_dir / "images" / "golden").glob("*.png"))))
+      self.assertEqual(tr_img.shape[:2], (192, 384))
+      self.assertEqual(va_img.shape[:2], (192, 384))
+      self.assertEqual(go_img.shape[:2], (760, 1344))
+
+      # Golden label stays full-frame (cx=0.545, cy=0.496), train label remapped (cx=0.55, cy=0.60)
+      g_lbl = next((ds_dir / "labels" / "golden").glob("*.txt")).read_text(encoding="utf-8").strip().split()
+      t_lbl = next((ds_dir / "labels" / "train").glob("t_stop_train_stop.txt")).read_text(encoding="utf-8").strip().split()
+      self.assertAlmostEqual(float(g_lbl[1]), 0.545, places=3)
+      self.assertAlmostEqual(float(g_lbl[2]), 0.496, places=3)
+      self.assertAlmostEqual(float(t_lbl[1]), 0.55, places=3)
+      self.assertAlmostEqual(float(t_lbl[2]), 0.60, places=3)
 
 
 if __name__ == "__main__":

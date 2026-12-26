@@ -22,6 +22,7 @@ from flywheel.teacher_trainer import (
   STOP_AND_RED_CLASSES,
   _default_ultralytics_student_train,
   box_norm_to_yolo_line,
+  crop_image_to_horizon_roi,
   evaluate_golden_wa_onnx,
   evaluate_promotion_decision,
   export_approved_dataset,
@@ -29,7 +30,9 @@ from flywheel.teacher_trainer import (
   hot_push_model,
   is_ego_hood_box,
   normalize_box_dict,
+  oversample_rare_train_split,
   probe_device_voltage_v,
+  remap_box_to_horizon_crop,
   rollback_model,
   run_night_owl_cycle,
   run_teacher_pass,
@@ -585,6 +588,11 @@ class TestNightOwlCycleAndHelpers(unittest.TestCase):
 
       self.assertEqual(calls[0]["workers"], 0)
       self.assertEqual(calls[1]["workers"], 3)
+      self.assertEqual(calls[0]["imgsz"], 384)
+      self.assertTrue(calls[0]["rect"])
+      self.assertEqual(calls[0]["fliplr"], 0.0)
+      self.assertTrue(calls[0]["cos_lr"])
+      self.assertEqual(calls[0]["close_mosaic"], 1)
 
   def test_evaluate_golden_wa_onnx_explicit_stop_and_red_recall(self) -> None:
     self.assertEqual(
@@ -695,6 +703,84 @@ class TestNightOwlCycleAndHelpers(unittest.TestCase):
       self.assertEqual(m_empty["recall"], 0.0)
       self.assertIsNone(m_empty["stop_and_red_recall"])
       self.assertEqual(m_empty["eval_error"], "no_golden_frames")
+
+  def test_horizon_crop_remap_and_image_resize(self) -> None:
+    cfg = FlywheelConfig()
+    # Centered inside ROI [0.05..0.95] x [0.22..0.68] -> exact remap
+    remapped = remap_box_to_horizon_crop({"cls": "stop_sign", "confidence": 0.9, "bbox_norm": [0.50, 0.45, 0.59, 0.542]}, cfg)
+    assert remapped is not None
+    self.assertAlmostEqual(remapped["bbox_norm"][0], 0.50, places=4)
+    self.assertAlmostEqual(remapped["bbox_norm"][1], 0.50, places=4)
+    self.assertAlmostEqual(remapped["bbox_norm"][2], 0.60, places=4)
+    self.assertAlmostEqual(remapped["bbox_norm"][3], 0.70, places=4)
+
+    # Mostly visible partial clip (>= 25% area) -> kept & clamped to crop edges
+    partial = remap_box_to_horizon_crop({"cls": "traffic_light_red", "confidence": 0.8, "bbox_norm": [0.40, 0.18, 0.50, 0.28]}, cfg)
+    assert partial is not None
+    self.assertEqual(partial["bbox_norm"][1], 0.0)
+
+    # Mostly outside ROI (< 25% visible) -> dropped
+    self.assertIsNone(remap_box_to_horizon_crop({"cls": "stop_sign", "confidence": 0.9, "bbox_norm": [0.40, 0.05, 0.50, 0.23]}, cfg))
+    self.assertIsNone(remap_box_to_horizon_crop({"cls": "vehicle_rear", "confidence": 0.9, "bbox_norm": [0.40, 0.75, 0.60, 0.90]}, cfg))
+
+    with tempfile.TemporaryDirectory() as tmp:
+      root = Path(tmp)
+      src = root / "full.png"
+      dst = root / "crop.png"
+      try:
+        from PIL import Image  # type: ignore[import-not-found]
+        Image.fromarray(np.full((760, 1344, 3), (60, 80, 100), dtype=np.uint8)).save(src)
+        ok = crop_image_to_horizon_roi(src, dst, target_hw=COMMA4_STAGE1_INPUT_HW)
+        self.assertTrue(ok)
+        out_arr = np.asarray(Image.open(dst))
+        self.assertEqual(out_arr.shape[:2], COMMA4_STAGE1_INPUT_HW)
+      except ImportError:
+        self.skipTest("PIL not installed")
+
+  def test_oversample_rare_train_split_balances_only_rare_classes(self) -> None:
+    with tempfile.TemporaryDirectory() as tmp:
+      root = Path(tmp)
+      cfg = _make_test_cfg(root)
+      img_dir = root / "images" / "train"
+      lbl_dir = root / "labels" / "train"
+      img_dir.mkdir(parents=True, exist_ok=True)
+      lbl_dir.mkdir(parents=True, exist_ok=True)
+
+      cid_stop = cfg.class_to_id["stop_sign"]
+      cid_veh = cfg.class_to_id["vehicle_rear"]
+      _write_dummy_png(img_dir / "stop0.png")
+      (lbl_dir / "stop0.txt").write_text(f"{cid_stop} 0.5 0.5 0.1 0.2\n", encoding="utf-8")
+      _write_dummy_png(img_dir / "veh0.png")
+      (lbl_dir / "veh0.txt").write_text(f"{cid_veh} 0.5 0.5 0.2 0.2\n", encoding="utf-8")
+
+      stats = oversample_rare_train_split(img_dir, lbl_dir, cfg, target_per_class=5, max_repeat_per_image=10)
+      self.assertEqual(stats["added_copies"], 4)
+      self.assertEqual(stats["rare_class_counts_before"], {"stop_sign": 1})
+      self.assertEqual(stats["rare_class_counts_after"], {"stop_sign": 5})
+      self.assertEqual(len(list(img_dir.glob("stop0*.png"))), 5)
+      self.assertEqual(len(list(img_dir.glob("veh0*.png"))), 1)
+
+  def test_evaluate_promotion_decision_blocks_low_or_missing_stop_and_red_recall(self) -> None:
+    ok0, _, _, _, reason0 = evaluate_promotion_decision(
+      {"gates_passed": True, "map50": 0.85, "recall": 0.80, "fp_rate": 0.0, "stop_and_red_recall": 0.0},
+      None,
+    )
+    self.assertFalse(ok0)
+    self.assertIn("stop_and_red_recall_below_min", reason0)
+
+    ok_none, _, _, _, reason_none = evaluate_promotion_decision(
+      {"gates_passed": True, "map50": 0.85, "recall": 0.80, "fp_rate": 0.0, "stop_and_red_recall": None},
+      None,
+    )
+    self.assertFalse(ok_none)
+    self.assertIn("stop_and_red_recall_below_min", reason_none)
+
+    ok_pass, _, _, _, reason_pass = evaluate_promotion_decision(
+      {"gates_passed": True, "map50": 0.85, "recall": 0.80, "fp_rate": 0.0, "stop_and_red_recall": 0.50},
+      None,
+    )
+    self.assertTrue(ok_pass)
+    self.assertEqual(reason_pass, "initial_promoted")
 
 
 if __name__ == "__main__":
